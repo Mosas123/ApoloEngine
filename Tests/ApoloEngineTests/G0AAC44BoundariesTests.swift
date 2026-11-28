@@ -125,6 +125,57 @@ final class G0AAC44BoundariesTests: XCTestCase {
         try require(rampMismatch==0 && deliveryMismatch==0 && counterMismatch==0,"ramp/PCM delivery")
         print("G0_4B10777_OBSERVATION ordinal=\(ordinal) target=\(target) targetPTS=\(targetPTS) mapTargetMatch=\(mapTargetMatch) status=\(status) buffers=\(buffers) captures=\(d.g0RampRecords.count) frames=\(frames) firstPTS=\(firstPTS ?? Int.min) compared=\(compared) mismatch=\(mismatch) ptsErrors=\(ptsErrors) rampMismatch=\(rampMismatch) deliveryMismatch=\(deliveryMismatch) unsupported=\(unsupported) eligible=\(d.g0TimelineEligible) rawEligible=\(d.g0RawEligible) coordinate=\(tagged ? "audible":"decoded") cursorAligned=\(cursorAligned) rawExact=\(rawExact) exact=\(exact) endExact=\(endExact) firstNanos=\(firstNanos) packets=\(d.g0WorkPackets) discarded=\(d.g0WorkDiscarded)")
     }
+    private func verifyRuntimeLimit(url: URL, end: Int, reference: [Float], mode: String) throws {
+        let linear = configured()
+        defer { linear.close() }
+        try linear.open(url: url, httpHeaders: [:])
+        linear.g0ExperimentalEnd = Int64(end)
+        var emitted = 0
+        while let buffer = try linear.readNextBuffer() {
+            let values = try pcm(buffer)
+            let frames = values.count / channels
+            try require(tick(buffer) == emitted && emitted + frames <= end, "runtime linear PTS or count")
+            let expected = reference[(emitted * channels)..<((emitted + frames) * channels)]
+            try require(zip(values, expected).allSatisfy { $0.0.bitPattern == $0.1.bitPattern }, "runtime linear PCM")
+            emitted += frames
+        }
+        try require(emitted == end && linear.g0TimelineCursor == Int64(end) &&
+                    linear.g0TimelineUnsupported == 0, "runtime linear EOF")
+        print("G0_4B10778_LINEAR frames=\(emitted) end=\(end)")
+
+        guard mode == "freshAll" || mode == "fromStart" else { return }
+        for target in [end - 1, end, end + 1] {
+            let decoder = configured()
+            defer { decoder.close() }
+            try decoder.open(url: url, httpHeaders: [:])
+            decoder.g0ExperimentalEnd = Int64(end)
+            if mode == "freshAll" {
+                _ = try XCTUnwrap(decoder.readNextBuffer())
+                try decoder.g0SeekDecodedOrdinal(Int64(target))
+            } else {
+                try decoder.g0ArmFromStart(target: Int64(target))
+            }
+            let first = try decoder.readNextBuffer()
+            if target < end {
+                let buffer = try XCTUnwrap(first)
+                let record = try XCTUnwrap(decoder.g0RampRecords.first)
+                let values = try pcm(buffer)
+                let expected = reference[(target * channels)..<(end * channels)]
+                let gain = 1 / Float(Int((Double(rate) * 0.003).rounded()))
+                try require(tick(buffer) == target && values.count == channels &&
+                            decoder.g0TimelineCursor == Int64(end), "runtime last sample count or PTS")
+                try require(record.pre.map { $0.bitPattern } == expected.map { $0.bitPattern } &&
+                            values.map { $0.bitPattern } == expected.map { ($0 * gain).bitPattern },
+                            "runtime last sample before and after ramp")
+            } else {
+                try require(first == nil && decoder.g0RampRecords.isEmpty, "runtime PCM beyond EOF")
+            }
+            let eof = try decoder.readNextBuffer()
+            try require(eof == nil && decoder.g0TimelineUnsupported == 0, "runtime EOF stability")
+            print("G0_4B10778_LIMIT target=\(target) end=\(end) frames=\(target < end ? 1 : 0)")
+        }
+    }
+
     private func run(_ key:String,_ profile:String) throws {
         let scenario=key+profile
         let env=ProcessInfo.processInfo.environment
@@ -182,6 +233,13 @@ final class G0AAC44BoundariesTests: XCTestCase {
                     tailCandidate(100,544,100,1024,0,1123,true,false)==nil &&
                     tailCandidate(100,544,100,1024,0,1123,true,true)==644,"tail candidate controls")
         print("G0_4B10777_EFFECTIVE eligible=\(effective != nil) candidate=\(effective ?? -1) hostFrames=\(hostFrames) rawFrames=\(timeline.count) hostMatch=\(effective == hostFrames) removed=\(effective.map{timeline.count-$0} ?? -1) negativeControls=true")
+        if aac && profile == "Edges" {
+            let end = try XCTUnwrap(effective)
+            try require(end == hostFrames && end > 0 && timeline.first == 0, "runtime limit preconditions")
+            print("G0_4B10778_BEGIN")
+            try verifyRuntimeLimit(url: url, end: end, reference: ref, mode: mode)
+            print("G0_4B10778_END")
+        }
         let projectedEnd=key.hasPrefix("AAC44") ? effective:nil
         if key.hasPrefix("AAC44") {
             let end=try XCTUnwrap(projectedEnd)

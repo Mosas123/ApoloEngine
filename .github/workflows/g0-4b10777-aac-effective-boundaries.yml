@@ -1,8 +1,8 @@
-name: G0 4B10777 AAC effective-domain PCM and boundaries
+name: G0 4B10778 AAC runtime output limit
 
 on:
   pull_request:
-    branches: [diag/g0-4b10776-aac-duration-state-20261128]
+    branches: [diag/g0-4b10777-aac-effective-boundaries-20261128]
     paths: [".github/workflows/g0-4b10777-aac-effective-boundaries.yml", "Tests/ApoloEngineTests/G0AAC44BoundariesTests.swift"]
 
 permissions:
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   paired:
-    if: github.head_ref == 'diag/g0-4b10777-aac-effective-boundaries-20261128'
+    if: github.head_ref == 'diag/g0-4b10778-aac-runtime-limit-20261128'
     runs-on: macos-26
     timeout-minutes: 180
     steps:
@@ -182,6 +182,31 @@ jobs:
           new="        if g0FreshCodec && !g0IsOpus && g0RawCandidate {\n            guard let stream=formatContext.pointee.streams[Int(streamIndex)],\n                  let params=stream.pointee.codecpar,\n                  let codec=avcodec_find_decoder(params.pointee.codec_id),\n                  let fresh=avcodec_alloc_context3(codec) else {throw ApoloError.unsupportedFormat}\n            var allocated:UnsafeMutablePointer<AVCodecContext>?=fresh\n            guard avcodec_parameters_to_context(fresh,params)>=0, avcodec_open2(fresh,codec,nil)>=0 else {\n                avcodec_free_context(&allocated)\n                throw ApoloError.unsupportedFormat\n            }\n            var previous:UnsafeMutablePointer<AVCodecContext>?=codecContext\n            self.codecContext=fresh\n            avcodec_free_context(&previous)\n            print(\"G0_4B10777_CODEC_RESET seek=\\(g0LosslessSeek) mode=fresh\")\n        } else {\n            avcodec_flush_buffers(codecContext)\n            print(\"G0_4B10777_CODEC_RESET seek=\\(g0LosslessSeek) mode=flush\")\n        }"
           assert s.count(old)==1,(str(p),old)
           s=s.replace(old,new)
+          old="    private var seekTargetTicks: Int64?"
+          new=old+"\n    var g0ExperimentalEnd: Int64?"
+          assert s.count(old)==1
+          s=s.replace(old,new)
+          old="        let retained=Int(converted)-trimCount"
+          new="""        var retained = Int(converted) - trimCount
+                  if let end = g0ExperimentalEnd {
+                      guard !g0IsOpus, g0RawEligible, validPTS, rawTick >= 0,
+                            frame.pointee.sample_rate == sampleRate,
+                            frame.pointee.ch_layout.nb_channels == channels,
+                            frame.pointee.format == Int32(AV_SAMPLE_FMT_FLTP.rawValue),
+                            converted == samples, swr_get_delay(resampler, Int64(sampleRate)) == 0 else {
+                          g0TimelineUnsupported += 1
+                          free(memory)
+                          return
+                      }
+                      let start = rawTick + Int64(trimCount)
+                      retained = Int(max(0, min(Int64(retained), end - start)))
+                      guard retained > 0 else {
+                          free(memory)
+                          return
+                      }
+                  }"""
+          assert s.count(old)==1
+          s=s.replace(old,new)
           p.write_text(s)
           PY
           git diff -- Sources/ApoloEngine | tee g0-4b10777-route-overlay.patch
@@ -256,6 +281,24 @@ jobs:
               pids.add(pid)
               tagged=p["tagged"]=="true"
               assert not tagged and mode in (("autoAAC","fresh192","freshAll","fromStart") if fixture.startswith("AAC44") else ("autoAAC",) if fixture.startswith("AAC") else ("autoOpus",))
+              runtime=re.findall(r"G0_4B10778_LINEAR (.*)",log)
+              limits=[fields(x) for x in re.findall(r"G0_4B10778_LIMIT (.*)",log)]
+              runtime_expected=fixture.startswith("AAC") and key.endswith("Edges")
+              assert len(runtime)==int(runtime_expected),path.name
+              if runtime_expected:
+                  sample=fields(runtime[0])
+                  end=int(sample["end"])
+                  assert int(sample["frames"])==end,path.name
+                  assert len(limits)==(3 if mode in ("freshAll","fromStart") else 0),path.name
+                  if limits:
+                      assert [(int(x["target"])-end,int(x["frames"])) for x in limits]==[(-1,1),(0,0),(1,0)],path.name
+                      assert all(int(x["end"])==end for x in limits),path.name
+                  # Runtime verification runs between the tail candidate and the original observations.
+                  start=log.index("G0_4B10778_BEGIN")
+                  finish=log.index("G0_4B10778_END",start)
+                  log=log[:start]+log[finish:]
+              else:
+                  assert not limits,path.name
               obs=re.findall(r"G0_4B10777_OBSERVATION (.*)",log)
               cs=re.findall(r"G0_4B10777_CONTROL (.*)",log)
               demux=re.findall(r"G0_4B10777_DEMUX (.*)",log)
