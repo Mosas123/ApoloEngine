@@ -236,7 +236,9 @@ final class G0AAC44BoundariesTests: XCTestCase {
         if aac && profile == "Edges" {
             let end = try XCTUnwrap(effective)
             try require(end == hostFrames && end > 0 && timeline.first == 0, "runtime limit preconditions")
+            print("G0_4B10778_BEGIN")
             try verifyRuntimeLimit(url: url, end: end, reference: ref, mode: mode)
+            print("G0_4B10778_END")
         }
         let projectedEnd=key.hasPrefix("AAC44") ? effective:nil
         if key.hasPrefix("AAC44") {

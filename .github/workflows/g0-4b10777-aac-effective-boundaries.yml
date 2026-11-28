@@ -281,6 +281,24 @@ jobs:
               pids.add(pid)
               tagged=p["tagged"]=="true"
               assert not tagged and mode in (("autoAAC","fresh192","freshAll","fromStart") if fixture.startswith("AAC44") else ("autoAAC",) if fixture.startswith("AAC") else ("autoOpus",))
+              runtime=re.findall(r"G0_4B10778_LINEAR (.*)",log)
+              limits=[fields(x) for x in re.findall(r"G0_4B10778_LIMIT (.*)",log)]
+              runtime_expected=fixture.startswith("AAC") and key.endswith("Edges")
+              assert len(runtime)==int(runtime_expected),path.name
+              if runtime_expected:
+                  sample=fields(runtime[0])
+                  end=int(sample["end"])
+                  assert int(sample["frames"])==end,path.name
+                  assert len(limits)==(3 if mode in ("freshAll","fromStart") else 0),path.name
+                  if limits:
+                      assert [(int(x["target"])-end,int(x["frames"])) for x in limits]==[(-1,1),(0,0),(1,0)],path.name
+                      assert all(int(x["end"])==end for x in limits),path.name
+                  # Runtime verification runs between the tail candidate and the original observations.
+                  start=log.index("G0_4B10778_BEGIN")
+                  finish=log.index("G0_4B10778_END",start)
+                  log=log[:start]+log[finish:]
+              else:
+                  assert not limits,path.name
               obs=re.findall(r"G0_4B10777_OBSERVATION (.*)",log)
               cs=re.findall(r"G0_4B10777_CONTROL (.*)",log)
               demux=re.findall(r"G0_4B10777_DEMUX (.*)",log)
