@@ -1,3 +1,4 @@
+import AVFoundation
 import AudioToolbox
 import CoreMedia
 import CryptoKit
@@ -176,6 +177,93 @@ final class G0AAC44BoundariesTests: XCTestCase {
         }
     }
 
+    private final class RendererEvents: @unchecked Sendable {
+        private let lock = NSLock()
+        private var values: [String] = []
+
+        func add(_ value: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            values.append(value)
+        }
+
+        func snapshot() -> [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            return values
+        }
+    }
+
+    private func verifyRenderer(url: URL, limit: Int?, timeline: [Int]) throws {
+        let next = url.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+            .appendingPathExtension(url.pathExtension)
+        try FileManager.default.copyItem(at: url, to: next)
+        defer { try? FileManager.default.removeItem(at: next) }
+
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playback)
+        try session.setActive(true)
+        defer { try? session.setActive(false) }
+
+        let events = RendererEvents()
+        let finished = expectation(description: "renderer publishes terminal state")
+        let diagnostics = AudioDiagnostics()
+        diagnostics.setHandler { event in
+            if event.hasPrefix("g0.lossy.") { events.add(event) }
+        }
+        let host = LibavcodecAudioHost(
+            onState: { state, epoch in
+                if state == .finished {
+                    events.add("finished \(epoch)")
+                    finished.fulfill()
+                }
+                if case .failed(let detail) = state { events.add("failed \(detail)") }
+            },
+            onTime: { _, _ in },
+            onTrackChange: { track, epoch in
+                events.add(track.url == next && epoch == 1 ? "switched" : "unexpected switch")
+            },
+            diagnostics: diagnostics
+        )
+        defer { host.stop() }
+        host.g0LossyEffectiveEnd = limit.map { Int64($0) }
+        host.load(url: url, httpHeaders: [:], epoch: 1)
+        host.enqueueNext(ApoloTrack(url: next))
+        try require(XCTWaiter.wait(for: [finished], timeout: 30) == .completed, "renderer did not finish")
+
+        // Observe duplicate terminal callbacks beyond one finish scheduling interval.
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        let snapshot = events.snapshot()
+        try require(snapshot.filter { $0 == "switched" }.count == 1 &&
+                    snapshot.filter { $0 == "finished 1" }.count == 1 &&
+                    !snapshot.contains { $0.hasPrefix("failed ") || $0 == "unexpected switch" },
+                    "unexpected renderer transition or terminal state")
+        let switchIndex = try XCTUnwrap(snapshot.firstIndex(of: "switched"))
+        let firstTrack = snapshot[..<switchIndex].filter { $0.hasPrefix("g0.lossy.enqueue ") }
+        let secondTrack = snapshot[(switchIndex + 1)...].filter { $0.hasPrefix("g0.lossy.enqueue ") }
+        let last = try XCTUnwrap(firstTrack.last).split(separator: " ")
+        let nextFirst = try XCTUnwrap(secondTrack.first).split(separator: " ")
+        let nextLast = try XCTUnwrap(secondTrack.last).split(separator: " ")
+        let tailPTS = try XCTUnwrap(Double(last[1]))
+        let tailFrames = try XCTUnwrap(Int(last[2]))
+        let firstEnd = try XCTUnwrap(Double(last[3]))
+        let nextStart = try XCTUnwrap(Double(nextFirst[1]))
+        let nextEnd = try XCTUnwrap(Double(nextLast[3]))
+        let frameScale = Double(rate)
+        let validEnd = try limit ?? (XCTUnwrap(timeline.last) + 1)
+        try require(abs(tailPTS * frameScale + Double(tailFrames) - Double(validEnd)) < 0.01,
+                    "renderer first track final sample PTS")
+        let expectedNextStart = CMTime(seconds: firstEnd, preferredTimescale: 600).seconds
+            + Double(try XCTUnwrap(timeline.first)) / frameScale
+        let expectedDuration = Double(validEnd - (try XCTUnwrap(timeline.first))) / frameScale
+        try require(abs((nextEnd - nextStart) - expectedDuration) < 0.01 / frameScale,
+                    "renderer second track final sample PTS")
+        let finishLine = try XCTUnwrap(snapshot.last { $0.hasPrefix("g0.lossy.finish ") })
+        let finishClock = try XCTUnwrap(Double(finishLine.split(separator: " ")[1]))
+        try require(finishClock >= nextEnd, "terminal event before final buffer end")
+        print("G0_LOSSY_RENDERER_RESULT switches=1 finishes=1 tailFrames=\(tailFrames) firstEnd=\(firstEnd) nextStart=\(nextStart) expectedNextStart=\(expectedNextStart) transitionDelta=\(nextStart-firstEnd) finalEnd=\(nextEnd) finishClock=\(finishClock)")
+    }
+
     private func run(_ key:String,_ profile:String) throws {
         let scenario=key+profile
         let env=ProcessInfo.processInfo.environment
@@ -316,6 +404,11 @@ final class G0AAC44BoundariesTests: XCTestCase {
                 print("G0_4B10777_FRESH ordinal=\(i+1) openNanos=\(DispatchTime.now().uptimeNanoseconds-openStart)")
                 try inspect(fresh,ref,timeline,target,i+1,certifiedMap,true,tagged,false,projectedEnd,true)
             } else {try inspect(d,ref,timeline,target,i+1,certifiedMap && (!autonomous || modelMismatch==0),false,tagged,autonomous,projectedEnd,mode=="freshAll")}
+        }
+        if profile == "Edges" && (mode == "autoAAC" || mode == "autoOpus") {
+            print("G0_LOSSY_RENDERER_BEGIN")
+            try verifyRenderer(url: url, limit: effective, timeline: timeline)
+            print("G0_LOSSY_RENDERER_END")
         }
         try require(negativeRejected,"negative controls")
         print("G0_4B10777_CONTROL scenario=\(scenario) mode=\(mode) observations=\(targets.count) metadataOff=true")
