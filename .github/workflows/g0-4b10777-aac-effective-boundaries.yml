@@ -1,8 +1,8 @@
-name: G0 4B10778 AAC runtime output limit
+name: G0 Lossy renderer and queued EOF
 
 on:
   pull_request:
-    branches: [diag/g0-4b10777-aac-effective-boundaries-20261128]
+    branches: [diag/g0-4b10778-aac-runtime-limit-20261128]
     paths: [".github/workflows/g0-4b10777-aac-effective-boundaries.yml", "Tests/ApoloEngineTests/G0AAC44BoundariesTests.swift"]
 
 permissions:
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   paired:
-    if: github.head_ref == 'diag/g0-4b10778-aac-runtime-limit-20261128'
+    if: github.head_ref == 'diag/g0-lossy-renderer-20261128'
     runs-on: macos-26
     timeout-minutes: 180
     steps:
@@ -208,6 +208,25 @@ jobs:
           assert s.count(old)==1
           s=s.replace(old,new)
           p.write_text(s)
+          host=Path("Sources/ApoloEngine/LibavcodecAudioHost.swift")
+          source=host.read_text()
+          def replace_host(old,new,count=1):
+              global source
+              assert source.count(old)==count,old
+              source=source.replace(old,new)
+          replace_host("    private let renderer = AVSampleBufferAudioRenderer()",
+                       "    var g0LossyEffectiveEnd: Int64?\n    private let renderer = AVSampleBufferAudioRenderer()")
+          replace_host("let decoder = AudioDecoder()\n                decoder.processingSettings",
+                       "let decoder = AudioDecoder()\n                decoder.g0ExperimentalEnd = self.g0LossyEffectiveEnd\n                decoder.processingSettings",2)
+          replace_host("let decoder = AudioDecoder()\n            decoder.processingSettings",
+                       "let decoder = AudioDecoder()\n            decoder.g0ExperimentalEnd = g0LossyEffectiveEnd\n            decoder.processingSettings")
+          replace_host("        renderer.enqueue(buffer)", r"""        renderer.enqueue(buffer)
+                  let pts = CMSampleBufferGetPresentationTimeStamp(buffer).seconds
+                  let frames = CMSampleBufferGetNumSamples(buffer)
+                  diagnostics.emit("g0.lossy.enqueue \(pts) \(frames) \(Self.endSeconds(of: buffer))")""")
+          replace_host("            self.publish(.finished)",r"""            self.diagnostics.emit("g0.lossy.finish \(self.synchronizer.currentTime().seconds)")
+                      self.publish(.finished)""")
+          host.write_text(source)
           PY
           git diff -- Sources/ApoloEngine | tee g0-4b10777-route-overlay.patch
           for variant in baseline a1; do
@@ -281,6 +300,15 @@ jobs:
               pids.add(pid)
               tagged=p["tagged"]=="true"
               assert not tagged and mode in (("autoAAC","fresh192","freshAll","fromStart") if fixture.startswith("AAC44") else ("autoAAC",) if fixture.startswith("AAC") else ("autoOpus",))
+              renderer_expected=key.endswith("Edges") and mode in ("autoAAC","autoOpus")
+              renderer=re.findall(r"G0_LOSSY_RENDERER_RESULT (.*)",log)
+              assert len(renderer)==int(renderer_expected),path.name
+              if renderer_expected:
+                  data=fields(renderer[0])
+                  assert data["switches"]==data["finishes"]=="1",path.name
+                  start=log.index("G0_LOSSY_RENDERER_BEGIN")
+                  finish=log.index("G0_LOSSY_RENDERER_END",start)
+                  log=log[:start]+log[finish:]
               runtime=re.findall(r"G0_4B10778_LINEAR (.*)",log)
               limits=[fields(x) for x in re.findall(r"G0_4B10778_LIMIT (.*)",log)]
               runtime_expected=fixture.startswith("AAC") and key.endswith("Edges")
