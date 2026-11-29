@@ -105,7 +105,17 @@ final class B10AcceptanceWindowTests: XCTestCase {
             switch mode {
             case "control": return events.contains { $0.hasPrefix("g0.b10u.fire ") && self.fields($0)["id"] == id }
             case "clear": return events.contains { $0 == "g0.b10u.clear" }
-            case "stop": return events.contains { $0.hasPrefix("g0.b10u.reset ") && self.fields($0)["epoch"] != String(epoch) }
+            case "stop":
+                // The host retains its last playback epoch during Stop; the
+                // public epoch is invalidated independently. Require closure
+                // of this exact decoder and reset after releasing the PCM gate.
+                guard let release = events.firstIndex(where: {
+                    $0.hasPrefix("g0.b10u.releaseOpen ") && self.fields($0)["id"] == id
+                }), let close = events.indices.dropFirst(release + 1).first(where: {
+                    events[$0].hasPrefix("g0.b10u.close ") && self.fields(events[$0])["id"] == id
+                }) else { return false }
+                return events.dropFirst(close + 1).contains { $0.hasPrefix("g0.b10u.reset ") }
+                    && engine.loadEpoch != epoch && engine.currentTrack == nil
             default: return false
             }
         }
