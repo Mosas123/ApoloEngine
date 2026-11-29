@@ -5806,7 +5806,7 @@ final class G0FLACSeekMatrixTests: XCTestCase {
 
 /// Serialized fixture state for the R15A URLProtocol endpoint. Each
 /// case has a fresh URLSession; the laboratory runs tests serially.
-private final class G0R15EndpointState: @unchecked Sendable {
+final class G0R15EndpointState: @unchecked Sendable {
     struct Event {
         let requestStart: Int
         let start: Int
@@ -5821,17 +5821,19 @@ private final class G0R15EndpointState: @unchecked Sendable {
     private let lock = NSLock()
     private var payload = Data()
     private var range = true
+    private var responseLimit: Int?
     private var failures = 0
     private var failureStatus = 0
     private var malformed = false
     private var events: [Event] = []
 
     func configure(payload: Data, range: Bool, failures: Int = 0,
-                   failureStatus: Int = 0, malformed: Bool = false) {
+                   failureStatus: Int = 0, malformed: Bool = false, responseLimit: Int? = nil) {
         lock.lock()
         defer { lock.unlock() }
         self.payload = payload
         self.range = range
+        self.responseLimit = responseLimit
         self.failures = failures
         self.failureStatus = failureStatus
         self.malformed = malformed
@@ -5868,7 +5870,8 @@ private final class G0R15EndpointState: @unchecked Sendable {
             } else {
                 status = 206
                 responseStart = start
-                let end = min(requestedEnd, payload.count - 1)
+                let availableEnd = min(requestedEnd, payload.count - 1)
+                let end = responseLimit.map { start + min(availableEnd - start, $0 - 1) } ?? availableEnd
                 body = payload.subdata(in: start..<(end + 1))
                 let reportedStart = malformed ? start + 1 : start
                 headers["Content-Range"] = "bytes \(reportedStart)-\(end)/\(payload.count)"
@@ -5914,11 +5917,11 @@ private final class G0R15URLProtocol: URLProtocol, @unchecked Sendable {
 /// Test-only HTTP/1.1 server bound exclusively to IPv4 loopback. One
 /// request per connection, bounded header, no external endpoints or TLS.
 /// Response body metrics are bytes selected by the server, not TCP counters.
-private final class G0R15LoopbackServer: @unchecked Sendable {
+final class G0R15LoopbackServer: @unchecked Sendable {
     private let listener: NWListener
     let url: URL
 
-    init(endpoint: G0R15EndpointState, delayMS: Int = 0) throws {
+    init(endpoint: G0R15EndpointState, delayMS: Int = 0, path: String = "fixture.flac") throws {
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         let listener = try NWListener(using: parameters)
@@ -5932,12 +5935,12 @@ private final class G0R15LoopbackServer: @unchecked Sendable {
         }
         listener.newConnectionHandler = { connection in
             connection.start(queue: queue)
-            Self.receive(connection, endpoint: endpoint, delayMS: delayMS, queue: queue, accumulated: Data())
+            Self.receive(connection, endpoint: endpoint, path: path, delayMS: delayMS, queue: queue, accumulated: Data())
         }
         listener.start(queue: queue)
         guard ready.wait(timeout: .now() + 5) == .success,
               let port = listener.port, port.rawValue != 0,
-              let url = URL(string: "http://127.0.0.1:\(port.rawValue)/fixture.flac")
+              let url = URL(string: "http://127.0.0.1:\(port.rawValue)/\(path)")
         else {
             listener.cancel()
             throw URLError(.cannotConnectToHost)
@@ -5950,7 +5953,7 @@ private final class G0R15LoopbackServer: @unchecked Sendable {
     deinit { listener.cancel() }
 
     private static func receive(
-        _ connection: NWConnection, endpoint: G0R15EndpointState,
+        _ connection: NWConnection, endpoint: G0R15EndpointState, path: String,
         delayMS: Int, queue: DispatchQueue, accumulated: Data
     ) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) {
@@ -5962,9 +5965,9 @@ private final class G0R15LoopbackServer: @unchecked Sendable {
                 guard let text = String(data: header.prefix(upTo: end.lowerBound), encoding: .utf8)
                 else { connection.cancel(); return }
                 let lines = text.components(separatedBy: "\r\n")
-                guard let first = lines.first, first.hasPrefix("GET /fixture.flac ")
+                guard let first = lines.first, first.hasPrefix("GET /\(path) ")
                 else { connection.cancel(); return }
-                var request = URLRequest(url: URL(string: "http://127.0.0.1/fixture.flac")!)
+                var request = URLRequest(url: URL(string: "http://127.0.0.1/\(path)")!)
                 for line in lines.dropFirst() {
                     let parts = line.split(separator: ":", maxSplits: 1)
                     if parts.count == 2 && parts[0].lowercased() == "range" {
@@ -5996,7 +5999,7 @@ private final class G0R15LoopbackServer: @unchecked Sendable {
             } else if complete {
                 connection.cancel()
             } else {
-                Self.receive(connection, endpoint: endpoint, delayMS: delayMS, queue: queue, accumulated: header)
+                Self.receive(connection, endpoint: endpoint, path: path, delayMS: delayMS, queue: queue, accumulated: header)
             }
         }
     }

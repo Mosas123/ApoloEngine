@@ -1,9 +1,9 @@
-name: G0 Lossy renderer and queued EOF
+name: G0 Lossy seek over HTTP
 
 on:
   pull_request:
-    branches: [diag/g0-4b10778-aac-runtime-limit-20261128]
-    paths: [".github/workflows/g0-4b10777-aac-effective-boundaries.yml", "Tests/ApoloEngineTests/G0AAC44BoundariesTests.swift"]
+    branches: [diag/g0-lossy-renderer-20261128]
+    paths: [".github/workflows/g0-4b10777-aac-effective-boundaries.yml", "Tests/ApoloEngineTests/G0AAC44BoundariesTests.swift", "Tests/ApoloEngineTests/G0FLACSeekMatrixTests.swift"]
 
 permissions:
   contents: read
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   paired:
-    if: github.head_ref == 'diag/g0-lossy-renderer-20261128'
+    if: github.head_ref == 'diag/g0-lossy-http-seek-20261128'
     runs-on: macos-26
     timeout-minutes: 180
     steps:
@@ -284,7 +284,7 @@ jobs:
             done
             done
           done
-          python3 - <<'PY' | tee g0-4b10777-control-comparison.txt
+          python3 - <<'PY' 2>&1 | tee g0-4b10777-control-comparison.txt
           import pathlib,re,collections
           paths=sorted(pathlib.Path(".").glob("g0-4b10777-[0-9][0-9][0-9]-*-output.log"))
           assert len(paths)==132,len(paths)
@@ -301,6 +301,15 @@ jobs:
               tagged=p["tagged"]=="true"
               assert not tagged and mode in (("autoAAC","fresh192","freshAll","fromStart") if fixture.startswith("AAC44") else ("autoAAC",) if fixture.startswith("AAC") else ("autoOpus",))
               renderer_expected=key.endswith("Edges") and mode in ("autoAAC","autoOpus")
+              http=[fields(x) for x in re.findall(r"G0_HTTP_SEEK_RESULT (.*)",log)]
+              assert len(http)==(2 if renderer_expected else 0),path.name
+              if renderer_expected:
+                  assert [x["status"] for x in http]==["206","200"],path.name
+                  assert all(x["seeks"]=="4" and x["buffers"]=="16" for x in http),path.name
+                  print("G0_HTTP_SEEK_PAIRED",pin,fixture,http)
+                  start=log.index("G0_HTTP_SEEK_BEGIN")
+                  finish=log.index("G0_HTTP_SEEK_END",start)
+                  log=log[:start]+log[finish:]
               renderer=re.findall(r"G0_LOSSY_RENDERER_RESULT (.*)",log)
               assert len(renderer)==int(renderer_expected),path.name
               if renderer_expected:
@@ -430,6 +439,38 @@ jobs:
           print("G0_4B10777_PAIRED processes=132 controls=132 linear=132 observations=668 pairs=66")
           PY
           exit "$failed"
+      - name: Summarize HTTP seek diagnostics
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          selected = re.compile(r"G0_HTTP_SEEK_RESULT|Test Case .*failed|error:|timed out")
+          with Path("http-seek-summary.txt").open("w") as report:
+              for log in sorted(Path().glob("g0-4b10777-*-output.log")):
+                  rows = []
+                  with log.open(errors="replace") as stream:
+                      for line in stream:
+                          if selected.search(line):
+                              rows.append(line[:1000].rstrip())
+                              if len(rows) == 30:
+                                  break
+                  if rows:
+                      print(log.name, *rows, sep="\n", file=report)
+              comparison = Path("g0-4b10777-control-comparison.txt")
+              if comparison.exists():
+                  from collections import deque
+                  with comparison.open(errors="replace") as stream:
+                      print("".join(deque(stream, maxlen=35)), file=report)
+          PY
+      - name: Preserve lightweight HTTP seek summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: http-seek-summary-${{ github.run_id }}
+          path: http-seek-summary.txt
+          if-no-files-found: error
       - name: Preserve both diagnostic outputs
         if: always()
         uses: actions/upload-artifact@v4

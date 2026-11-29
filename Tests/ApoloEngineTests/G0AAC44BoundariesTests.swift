@@ -264,6 +264,59 @@ final class G0AAC44BoundariesTests: XCTestCase {
         print("G0_LOSSY_RENDERER_RESULT switches=1 finishes=1 tailFrames=\(tailFrames) firstEnd=\(firstEnd) nextStart=\(nextStart) expectedNextStart=\(expectedNextStart) transitionDelta=\(nextStart-firstEnd) finalEnd=\(nextEnd) finishClock=\(finishClock)")
     }
 
+    private func verifyHTTPSeek(file: URL, data: Data) throws {
+        let targets = [rate * 6, rate, rate * 7, rate * 3]
+        func open(_ url: URL) throws -> AudioDecoder {
+            let decoder = configured()
+            try decoder.open(url: url, httpHeaders: [:])
+            _ = try XCTUnwrap(decoder.readNextBuffer())
+            _ = try XCTUnwrap(decoder.g0DecodedMap)
+            return decoder
+        }
+
+        for range in [true, false] {
+            let local = try open(file)
+            defer { local.close() }
+            let endpoint = G0R15EndpointState()
+            // Short valid 206s ensure the compressed fixtures cross cache windows.
+            endpoint.configure(payload: data, range: range, responseLimit: 16 * 1024)
+            let server = try G0R15LoopbackServer(endpoint: endpoint, path: "fixture." + file.pathExtension)
+            defer { server.stop() }
+            let remote = try open(server.url)
+            defer { remote.close() }
+            try require(local.g0DecodedMap == remote.g0DecodedMap, "HTTP initial timeline differs")
+            let requestsBefore = endpoint.snapshot().count
+            for target in targets {
+                try local.g0SeekDecodedOrdinal(Int64(target))
+                try remote.g0SeekDecodedOrdinal(Int64(target))
+                for _ in 0..<4 {
+                    let a = try XCTUnwrap(local.readNextBuffer())
+                    let b = try XCTUnwrap(remote.readNextBuffer())
+                    let first = try pcm(a)
+                    let second = try pcm(b)
+                    try require(tick(a) != nil && tick(a) == tick(b) && first.count == second.count,
+                                "HTTP seek PTS or sample count differs")
+                    try require(zip(first, second).allSatisfy { $0.0.bitPattern == $0.1.bitPattern },
+                                "HTTP seek PCM differs from local control")
+                }
+                try require(local.g0TimelineCursor == remote.g0TimelineCursor &&
+                            local.g0TimelineUnsupported == remote.g0TimelineUnsupported,
+                            "HTTP seek cursor or eligibility differs")
+            }
+            let requests = endpoint.snapshot()
+            try require(!requests.isEmpty && requests.allSatisfy { $0.status == (range ? 206 : 200) },
+                        "unexpected HTTP transport response")
+            if range {
+                try require(requests.contains { $0.requestStart > 0 }, "no nonzero HTTP range")
+            } else {
+                try require(requests.count == 1 && requests[0].bytes == data.count,
+                            "HTTP 200 fallback did not reuse full body")
+            }
+            let seekRequests = requests.dropFirst(requestsBefore).filter { $0.requestStart > 0 }.count
+            print("G0_HTTP_SEEK_RESULT status=\(range ? 206 : 200) seeks=\(targets.count) buffers=\(targets.count * 4) requests=\(requests.count) nonzeroAfterOpen=\(seekRequests)")
+        }
+    }
+
     private func run(_ key:String,_ profile:String) throws {
         let scenario=key+profile
         let env=ProcessInfo.processInfo.environment
@@ -409,6 +462,11 @@ final class G0AAC44BoundariesTests: XCTestCase {
             print("G0_LOSSY_RENDERER_BEGIN")
             try verifyRenderer(url: url, limit: effective, timeline: timeline)
             print("G0_LOSSY_RENDERER_END")
+        }
+        if profile == "Edges" && (mode == "autoAAC" || mode == "autoOpus") {
+            print("G0_HTTP_SEEK_BEGIN")
+            try verifyHTTPSeek(file: url, data: data)
+            print("G0_HTTP_SEEK_END")
         }
         try require(negativeRejected,"negative controls")
         print("G0_4B10777_CONTROL scenario=\(scenario) mode=\(mode) observations=\(targets.count) metadataOff=true")
