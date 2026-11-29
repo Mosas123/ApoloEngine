@@ -17,7 +17,7 @@ permissions:
   contents: read
 
 jobs:
-  paired:
+  baseline-failure:
     if: github.head_ref == 'diag/g0-real-seek-failure-20261129'
     runs-on: macos-26
     timeout-minutes: 35
@@ -36,40 +36,30 @@ jobs:
           ece54cee75d2a1650c4bd42d124470e0918f4aa85054221c7f2bdcde09343034  Tests/ApoloEngineTests/Fixtures/G0/RealSeek/seek_200_no_table.flac
           HASHES
           shasum -a 256 -c real-seek-fixture-sha.txt
-      - name: Run strict demux controls and record public state
+      - name: Verify the outstanding Baseline failure case
         env:
+          TEST_RUNNER_APOLO_G0_REAL_SEEK_FAILURE_ONLY: '1'
           TEST_RUNNER_APOLO_G0_LAB: '1'
         run: |
           set -euo pipefail
           ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["name"].startswith("iPhone")))')
-          failed=0
-          for pin in baseline a1; do
-            python3 scripts/g0_select_dependency.py "$pin"
-            if [[ "$pin" == baseline ]]; then
-              python3 - <<'PY'
+          python3 scripts/g0_select_dependency.py baseline
+          python3 - <<'PY'
           from pathlib import Path
-          p=Path("Package.swift")
-          text=p.read_text()
-          old='branch: "apolo-union"'
-          assert text.count(old)==1
-          p.write_text(text.replace(old,'revision: "c12701ebf9b51fab0940948dd630c22f041fcfe9"'))
+          p = Path("Package.swift")
+          text = p.read_text()
+          old = 'branch: "apolo-union"'
+          assert text.count(old) == 1
+          p.write_text(text.replace(old, 'revision: "c12701ebf9b51fab0940948dd630c22f041fcfe9"'))
           PY
-            fi
-            if ! xcodebuild test -scheme ApoloEngine \
-                -destination "platform=iOS Simulator,id=$ID" \
-                -derivedDataPath ".build/real-seek-$pin" \
-                -only-testing:ApoloEngineTests/G0FLACSeekMatrixTests/testG0RealSeekFailurePublicState \
-                -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO \
-                2>&1 | tee "real-seek-$pin.log"; then
-              failed=1
-            fi
-            git restore Package.swift
-          done
-          for pin in baseline a1; do
-            grep 'G0_REAL_SEEK_RESULT' "real-seek-$pin.log" | tee "real-seek-$pin-results.txt"
-            test "$(wc -l < "real-seek-$pin-results.txt" | tr -d ' ')" = 2
-          done
-          exit "$failed"
+          xcodebuild test -scheme ApoloEngine \
+              -destination "platform=iOS Simulator,id=$ID" \
+              -derivedDataPath ".build/real-seek-baseline" \
+              -only-testing:ApoloEngineTests/G0FLACSeekMatrixTests/testG0RealSeekFailurePublicState \
+              -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO \
+              2>&1 | tee real-seek-baseline.log
+          grep 'G0_REAL_SEEK_RESULT case=failure' real-seek-baseline.log | tee real-seek-baseline-results.txt
+          test "$(wc -l < real-seek-baseline-results.txt | tr -d ' ')" = 1
       - name: Preserve diagnostic results
         if: always()
         uses: actions/upload-artifact@v4

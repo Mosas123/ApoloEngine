@@ -354,7 +354,8 @@ final class G0FLACSeekMatrixTests: XCTestCase {
             ("failure", "200", 1.8, true),
             ("control", "1000", 9, false)
         ]
-        for scenario in cases {
+        let failureOnly = ProcessInfo.processInfo.environment["APOLO_G0_REAL_SEEK_FAILURE_ONLY"] == "1"
+        for scenario in cases where !failureOnly || scenario.rawFailure {
             let url = try XCTUnwrap(Bundle.module.url(
                 forResource: "seek_\(scenario.fixture)_no_table",
                 withExtension: "flac",
@@ -363,17 +364,17 @@ final class G0FLACSeekMatrixTests: XCTestCase {
             let raw = try rawSeek(url: url, seconds: scenario.target, useAvSeekFrame: false)
             let engine = ApoloEngine(managesSystemMediaControls: false, managesAudioSession: false)
             defer { engine.stop() }
+            let primed = expectation(description: "First PCM reached the renderer")
+            primed.assertForOverFulfill = false
+            engine.setDiagnosticHandler { event in
+                if event.hasPrefix("renderer.firstPCM ") {
+                    primed.fulfill()
+                }
+            }
             try await engine.load(url: url)
             XCTAssertEqual(engine.diagnostics.route, .libavcodec)
-            engine.play()
-            for _ in 0..<100 {
-                if engine.currentTime > 0.03 { break }
-                try await Task.sleep(for: .milliseconds(20))
-            }
-            guard engine.currentTime > 0.03 else {
-                XCTFail("Renderer clock did not advance before the probe")
-                continue
-            }
+            await fulfillment(of: [primed], timeout: 3)
+            engine.setDiagnosticHandler(nil)
             engine.pause()
             for _ in 0..<100 {
                 if engine.state == .paused { break }
@@ -405,7 +406,9 @@ final class G0FLACSeekMatrixTests: XCTestCase {
             print("G0_REAL_SEEK_RESULT case=\(scenario.name) raw=\(raw.code) failed=\(failed) sameEpoch=\(sameEpoch) clockDeltaSamples=\(clockDelta) publishedDeltaSamples=\(publishedDelta) targetErrorSamples=\(targetError)")
             XCTAssertEqual(raw.code < 0, scenario.rawFailure, "Independent raw demux control")
             XCTAssertTrue(sameEpoch)
-            if !scenario.rawFailure {
+            if scenario.rawFailure {
+                XCTAssertTrue(failed, "Host must report the real seek failure")
+            } else {
                 XCTAssertFalse(failed)
                 XCTAssertGreaterThan(after, before)
             }
