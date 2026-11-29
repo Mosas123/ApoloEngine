@@ -84,8 +84,9 @@ final class B10RendererSuccessorTests: XCTestCase {
             await engine.enqueueNext(ApoloTrack(url: other))
             queued = engine.nextTracks.map { $0.url.lastPathComponent }
             exercised = await wait(20) {
-                trace.contains("g0.b10l.success epoch=\(initialEpoch) ") &&
-                trace.contains("renderer.finishFired epoch=\(initialEpoch) ")
+                let events = trace.all()
+                guard let index = events.lastIndex(where: { $0.hasPrefix("g0.b10l.success epoch=\(initialEpoch) ") }) else { return false }
+                return events.dropFirst(index+1).contains { $0.hasPrefix("renderer.finishFired epoch=\(initialEpoch) ") }
             }
         } else {
             let initialEOF = await wait { trace.contains("renderer.finishScheduled epoch=\(initialEpoch) ") }
@@ -118,7 +119,7 @@ final class B10RendererSuccessorTests: XCTestCase {
                 engine.stop()
                 exercised = await wait { trace.contains("g0.b10l.reset epoch=\(initialEpoch) ", after: mark) }
                 XCTAssertTrue(exercised)
-                try? await Task.sleep(for: .seconds(2))
+                try? await Task.sleep(for: .seconds(3))
                 XCTAssertEqual(engine.state, .idle)
                 XCTAssertNil(engine.currentTrack)
             case "replace":
@@ -130,6 +131,7 @@ final class B10RendererSuccessorTests: XCTestCase {
                 XCTAssertEqual(engine.currentTrack?.url, good)
                 let finished = await wait { trace.contains("renderer.finishFired epoch=\(newEpoch) ", after: mark) }
                 XCTAssertTrue(finished)
+                try? await Task.sleep(for: .seconds(3))
             default:
                 XCTFail("unknown scenario")
             }
@@ -174,13 +176,22 @@ final class B10RendererSuccessorTests: XCTestCase {
             XCTAssertEqual(successes.count, 1)
             XCTAssertEqual(accepted.count, 1)
         }
-        let staleFinish = snapshot.enumerated().filter { $0.element.hasPrefix("g0.b10l.reset epoch=") }.contains { reset in
-            let resetEpoch = fields(reset.element)["epoch"] ?? ""
-            return reset.offset > 0 && snapshot.dropFirst(reset.offset+1).contains {
-                $0.hasPrefix("renderer.finishFired epoch=\(initialEpoch) ") && (mode == "replace" ? resetEpoch != String(initialEpoch) : mode == "stop" && resetEpoch == String(initialEpoch) && snapshot[..<reset.offset].contains { $0.hasPrefix("renderer.finishScheduled epoch=\(initialEpoch) ") })
+        var staleFinish = false
+        var invalidationExercised = false
+        if mode == "stop" || mode == "replace" {
+            if let scheduleIndex = snapshot.firstIndex(where: { $0.hasPrefix("renderer.finishScheduled epoch=\(initialEpoch) ") }),
+               let token = fields(snapshot[scheduleIndex])["token"],
+               let resetIndex = snapshot.indices.dropFirst(scheduleIndex+1).first(where: { snapshot[$0].hasPrefix("g0.b10l.reset ") }) {
+                let alreadyFired = snapshot[(scheduleIndex+1)..<resetIndex].contains {
+                    $0.hasPrefix("renderer.finishFired ") && fields($0)["token"] == token
+                }
+                invalidationExercised = !alreadyFired
+                staleFinish = snapshot.dropFirst(resetIndex+1).contains {
+                    $0.hasPrefix("renderer.finishFired ") && fields($0)["token"] == token
+                }
             }
+            XCTAssertFalse(staleFinish)
         }
-        if mode == "stop" || mode == "replace" { XCTAssertFalse(staleFinish) }
         let row: [String: Any] = [
             "schema": "apolo.b10.renderer.v1", "case": mode, "initialPCM": initialPCM,
             "exercised": exercised, "recovered": recovered, "initialEpoch": initialEpoch, "finalEpoch": finalEpoch,
@@ -192,7 +203,7 @@ final class B10RendererSuccessorTests: XCTestCase {
             "failureGainAfter": failures.compactMap { $0["after"].flatMap(Double.init) },
             "failureDecoderGain": failures.compactMap { $0["decoderGain"].flatMap(Double.init) },
             "frameCounts": frameCounts.values.sorted(), "boundaries": boundaries,
-            "sameTrackDiscontinuities": sameTrackDiscontinuities, "staleFinish": staleFinish,
+            "sameTrackDiscontinuities": sameTrackDiscontinuities, "staleFinish": staleFinish, "invalidationExercised": invalidationExercised,
             "closeEvents": snapshot.filter { $0.hasPrefix("g0.b10l.close ") }.count
         ]
         try emit(row, trace: snapshot)
