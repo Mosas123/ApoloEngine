@@ -2,7 +2,7 @@ name: G0 Real seek failure and public state
 
 on:
   pull_request:
-    branches: [diag/g0-seek-protection-20261128]
+    branches: [diag/g0-playback-state-policy-20261129]
     paths:
       - '.github/workflows/g0-real-seek-failure.yml'
       - 'Tests/ApoloEngineTests/G0FLACSeekMatrixTests.swift'
