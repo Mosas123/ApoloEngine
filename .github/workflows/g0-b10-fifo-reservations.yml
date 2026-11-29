@@ -1,0 +1,233 @@
+name: G0 B10 FIFO reservation audit
+
+on:
+  pull_request:
+    branches: [diag/g0-b10-renderer-successors-20261129]
+    paths:
+      - '.github/workflows/g0-b10-fifo-reservations.yml'
+      - 'Tests/ApoloEngineTests/B10FIFOReservationTests.swift'
+
+concurrency:
+  group: apolo-b10-fifo-reservations-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fixtures:
+    if: github.head_ref == 'diag/g0-b10-fifo-reservations-20261129'
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - name: Generate synthetic conventional audio, never JOC
+        run: |
+          set -euo pipefail
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          mkdir -p B10MulticodecReopen
+          ffmpeg -version > B10MulticodecReopen/generator.txt
+          for spec in first:2:-4:440 good:1:-9:550 other:1:-6:660 late:1:-12:770 long:8:-4:330; do
+            IFS=: read -r name duration gain freq <<< "$spec"
+            ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=$freq:sample_rate=48000:duration=$duration" -ac 2 -c:a flac -metadata "REPLAYGAIN_TRACK_GAIN=$gain dB" -y "B10MulticodecReopen/b10l-$name.flac"
+          done
+          cd B10MulticodecReopen
+          shasum -a 256 *.* | grep -v 'generator.txt' > SHA256SUMS
+          for file in *.flac; do ffprobe -v error -show_streams -show_packets -show_data_hash sha256 -of json "$file" > "$file.json"; done
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: b10-fifo-reservations-fixtures-${{ github.run_id }}
+          path: B10MulticodecReopen/
+          if-no-files-found: error
+
+  paired:
+    needs: fixtures
+    runs-on: macos-26
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        pin: [baseline, a1]
+        reset: [slot, fifo]
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: '26.6'
+      - uses: actions/download-artifact@v4
+        with:
+          name: b10-fifo-reservations-fixtures-${{ github.run_id }}
+          path: Tests/ApoloEngineTests/Fixtures/G0/B10MulticodecReopen
+      - name: Verify same fixture bytes for both pins
+        run: |
+          cd Tests/ApoloEngineTests/Fixtures/G0/B10MulticodecReopen
+          shasum -a 256 -c SHA256SUMS
+      - name: Audit FIFO reservations with renderer active
+        env:
+          PIN: ${{ matrix.pin }}
+          RESET: ${{ matrix.reset }}
+          TEST_RUNNER_APOLO_G0_LAB: '1'
+          TEST_RUNNER_APOLO_G0_B10_FIFO_RESERVATIONS: '1'
+        run: |
+          set -euo pipefail
+          ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["name"].startswith("iPhone")))')
+          python3 scripts/g0_select_dependency.py "$PIN"
+          if [[ "$PIN" == baseline ]]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          p = Path("Package.swift")
+          text = p.read_text()
+          old = 'branch: "apolo-union"'
+          assert text.count(old) == 1
+          p.write_text(text.replace(old, 'revision: "c12701ebf9b51fab0940948dd630c22f041fcfe9"'))
+          PY
+          fi
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          reset = os.environ["RESET"]
+          assert reset in {"slot", "fifo"}
+          def once(s,old,new):
+              assert s.count(old)==1, old
+              return s.replace(old,new)
+          p=Path("Sources/ApoloEngine/AudioDecoder.swift")
+          s=p.read_text()
+          old="    func close() {\n        seekTargetTicks = nil"
+          s=once(s,old,"    let g0AuditID = UUID().uuidString\n    var g0AuditFailConfigure = false\n\n"+old)
+          old="        sampleRate = codecpar.pointee.sample_rate > 0"
+          s=once(s,old,"        if g0AuditFailConfigure { throw ApoloError.unsupportedFormat }\n\n"+old)
+          p.write_text(s)
+          p=Path("Sources/ApoloEngine/LibavcodecAudioHost.swift")
+          s=p.read_text()
+          # Same gain candidate in both arms isolates FIFO behavior.
+          s=once(s,"            self.trackGainDB = track.effectiveGainDB\n","")
+          s=once(s,"            self.decoder?.close()\n            self.decoder = decoder","            self.trackGainDB = track.effectiveGainDB\n            self.decoder?.close()\n            self.decoder = decoder")
+          s=once(s,"    private func start(next track: ApoloTrack) -> Bool {\n        do {","    private func start(next track: ApoloTrack) -> Bool {\n        let auditGainBefore = trackGainDB\n        let auditClock = synchronizer.currentTime().seconds\n        let auditPriorEnd = timelineEnd\n        diagnostics.emit(\"g0.b10m.attempt epoch=\\(currentPlaybackEpoch) reservation=\\(track.g0Reservation)\")\n        do {")
+          s=once(s,"            decoder.trackGainDB = track.effectiveGainDB\n","            decoder.trackGainDB = track.effectiveGainDB\n            decoder.g0AuditFailConfigure = track.url.lastPathComponent == \"b10l-late.flac\"\n")
+          s=once(s,"            self.decoder?.close()\n            self.decoder = decoder",r'''            if let previous = self.decoder {
+                          diagnostics.emit("g0.b10m.close epoch=\(currentPlaybackEpoch) id=\(previous.g0AuditID)")
+                      }
+                      self.decoder?.close()
+                      self.decoder = decoder''')
+          s=once(s,"            onTrackChange(track, currentPlaybackEpoch)",r'''            diagnostics.emit("g0.b10m.success epoch=\(currentPlaybackEpoch) track=\(track.url.lastPathComponent) reservation=\(track.g0Reservation) id=\(decoder.g0AuditID) gain=\(trackGainDB) offset=\(decoder.startOffsetSeconds) clock=\(auditClock) priorEnd=\(auditPriorEnd)")
+                      onTrackChange(track, currentPlaybackEpoch)''')
+          s=once(s,"        } catch {\n            return false\n        }\n    }\n\n    private func reset()",r'''        } catch {
+                      diagnostics.emit("g0.b10m.failure epoch=\(currentPlaybackEpoch) track=\(track.url.lastPathComponent) reservation=\(track.g0Reservation) before=\(auditGainBefore) after=\(trackGainDB) decoderGain=\(decoder?.trackGainDB ?? 0)")
+                      return false
+                  }
+              }
+
+              private func reset()''')
+          s=once(s,"            self.nextTrack = track",r'''            self.diagnostics.emit("g0.b10m.queued epoch=\(self.currentPlaybackEpoch) track=\(track.url.lastPathComponent) reservation=\(track.g0Reservation) previous=\(self.nextTrack?.url.lastPathComponent ?? "none")")
+                      self.nextTrack = track''')
+          s=once(s,"        renderer.enqueue(buffer)",r'''        renderer.enqueue(buffer)
+                  diagnostics.emit("g0.b10m.buffer epoch=\(currentPlaybackEpoch) id=\(decoder?.g0AuditID ?? "none") pts=\(CMSampleBufferGetPresentationTimeStamp(buffer).seconds) end=\(Self.endSeconds(of: buffer)) frames=\(CMSampleBufferGetNumSamples(buffer))")''')
+          s=once(s,"        decoder?.close()\n        decoder = nil",r'''        if let previous = decoder {
+                      diagnostics.emit("g0.b10m.close epoch=\(currentPlaybackEpoch) id=\(previous.g0AuditID)")
+                  }
+                  decoder?.close()
+                  decoder = nil''')
+          s=once(s,"        setTrackStart(0)\n        finishToken &+= 1",r'''        setTrackStart(0)
+                  finishToken &+= 1
+                  diagnostics.emit("g0.b10m.reset epoch=\(currentPlaybackEpoch) token=\(finishToken)")''')
+          s=once(s,"            self?.nextTrack = nil",r'''            self?.nextTrack = nil
+                      self?.diagnostics.emit("g0.b10m.clear")''')
+          if reset=="fifo":
+              s=once(s,"    private var nextTrack: ApoloTrack?","    private var nextTrack: [ApoloTrack] = []")
+              s=once(s,"if let next = nextTrack, start(next: next) {\n            nextTrack = nil","if let next = nextTrack.first, start(next: next) {\n            nextTrack.removeFirst()")
+              s=once(s,"self.nextTrack?.url.lastPathComponent","self.nextTrack.first?.url.lastPathComponent")
+              s=once(s,"self.nextTrack = track","self.nextTrack.append(track)")
+              s=once(s,"self?.nextTrack = nil","self?.nextTrack.removeAll()")
+              s=once(s,"        nextTrack = nil\n        timelineEnd = 0","        nextTrack.removeAll()\n        timelineEnd = 0")
+          p.write_text(s)
+          p=Path("Sources/ApoloEngine/ApoloEngine.swift")
+          s=p.read_text()
+          s=once(s,"    private func advance(to track: ApoloTrack) {",r'''    private func advance(to track: ApoloTrack) {
+                  diagnosticEvents.emit("g0.b10m.advance epoch=\(loadEpoch) track=\(track.url.lastPathComponent) reservation=\(track.g0Reservation)")''')
+          s=once(s,"    private var queue = PlayQueue()","    private var queue = PlayQueue()\n    private var g0ReservationSequence: UInt64 = 0")
+          s=once(s,"        queue.enqueue(track)\n\n        var prepared = track","        var track = track\n        g0ReservationSequence &+= 1\n        track.g0Reservation = g0ReservationSequence\n        queue.enqueue(track)\n\n        var prepared = track")
+          # Snapshot the mutable reservation before crossing the detached-task boundary.
+          s=once(s,"                info = try? await Task.detached(priority: .utility) {\n                    try MediaProbe.probe(\n                        url: track.url,\n                        httpHeaders: track.httpHeaders\n                    )\n                }.value","                let probeURL = track.url\n                let probeHeaders = track.httpHeaders\n                info = try? await Task.detached(priority: .utility) {\n                    try MediaProbe.probe(\n                        url: probeURL,\n                        httpHeaders: probeHeaders\n                    )\n                }.value")
+          p.write_text(s)
+          p=Path("Sources/ApoloEngine/Models.swift")
+          s=p.read_text()
+          s=once(s,"    var effectiveGainDB: Double = 0","    var effectiveGainDB: Double = 0\n    var g0Reservation: UInt64 = 0")
+          p.write_text(s)
+          if reset=="fifo":
+              p=Path("Sources/ApoloEngine/PlayQueue.swift")
+              s=p.read_text()
+              assert s.count("upcoming.firstIndex(of: track)")==2
+              s=s.replace("upcoming.firstIndex(of: track)","upcoming.firstIndex(where: { track.g0Reservation == 0 ? $0 == track : $0.g0Reservation == track.g0Reservation })")
+              s=once(s,"        if current == track {","        if let active = current, (track.g0Reservation == 0 ? active == track : active.g0Reservation == track.g0Reservation) {")
+              s=once(s,"        } else if current != track {\n            return false\n        }","        } else {\n            return false\n        }")
+              s=once(s,"        if let current, current != track {","        if let current, (track.g0Reservation == 0 ? current != track : current.g0Reservation != track.g0Reservation) {")
+              p.write_text(s)
+              p=Path("Sources/ApoloEngine/ApoloEngine.swift")
+              s=p.read_text()
+              s=once(s,"        if !queue.consume(track) {\n            queue.start(track)\n        }","        guard queue.consume(track) else { return }")
+              event=r'''        diagnosticEvents.emit("g0.b10m.advance epoch=\(loadEpoch) track=\(track.url.lastPathComponent) reservation=\(track.g0Reservation)")'''
+              s=once(s,event+"\n        guard queue.consume(track) else { return }","        guard queue.consume(track) else { return }\n"+event)
+          p.write_text(s)
+          PY
+          git diff -- Sources/ApoloEngine/AudioDecoder.swift Sources/ApoloEngine/LibavcodecAudioHost.swift Sources/ApoloEngine/ApoloEngine.swift Sources/ApoloEngine/Models.swift Sources/ApoloEngine/PlayQueue.swift > b10-reset.patch
+          test -s b10-reset.patch
+          git diff -- Package.swift | tee "b10-$PIN-pin.patch"
+          rc=0
+          xcodebuild test -scheme ApoloEngine \
+            -destination "platform=iOS Simulator,id=$ID" \
+            -derivedDataPath ".build/b10-$PIN" \
+            -resultBundlePath "b10-$PIN.xcresult" \
+            -only-testing:ApoloEngineTests/B10FIFOReservationTests \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee "b10-$PIN.log" || rc=$?
+          mkdir -p b10-attachments
+          xcrun xcresulttool export attachments --path "b10-$PIN.xcresult" --output-path b10-attachments
+          python3 - <<'PY'
+          import json, pathlib, os
+          rows=[]
+          for p in pathlib.Path("b10-attachments").rglob("*"):
+              if not p.is_file() or p.stat().st_size > 1000000:
+                  continue
+              try:
+                  r=json.loads(p.read_text())
+              except (ValueError, UnicodeError):
+                  continue
+              if isinstance(r,dict) and r.get("schema")=="apolo.b10.fifo.v1":
+                  rows.append(r)
+          rows.sort(key=lambda r:r["case"])
+          assert len(rows)==6
+          assert {r["case"] for r in rows}=={"single","distinct","duplicate","missingHead","lateHead","clear"}
+          for r in rows:
+              assert r["initialPCM"] and r["finished"] and r["allQueued"] and r["frameCounts"]
+              assert r["playedIDs"]==r["acceptedIDs"]
+              assert len(set(r["enqueuedIDs"]))==len(r["expectedTracks"])
+              assert r["failureGainBefore"]==r["failureGainAfter"]
+              if r["case"]=="single":
+                  assert r["playedIDs"]==r["enqueuedIDs"] and not r["remaining"]
+              elif r["case"]=="clear":
+                  assert not r["remaining"]
+              elif r["queuedBeforeAttempt"]==len(r["expectedTracks"]) and os.environ["RESET"]=="fifo":
+                  if r["case"] in {"distinct","duplicate"}:
+                      assert r["playedIDs"]==r["enqueuedIDs"] and not r["remaining"]
+                  else:
+                      assert not r["playedIDs"] and r["failedIDs"]==r["enqueuedIDs"][:1]
+                      assert r["remaining"]==r["expectedTracks"]
+          pathlib.Path("b10-results.json").write_text(json.dumps(rows,indent=2)+"\n")
+          print(json.dumps(rows,indent=2))
+          PY
+          if [[ "$rc" != 0 ]]; then exit "$rc"; fi
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: b10-fifo-reservations-${{ matrix.pin }}-${{ matrix.reset }}-${{ github.run_id }}
+          path: |
+            b10-*.log
+            b10-*.txt
+            b10-*.patch
+            b10-results.json
+            b10-attachments/
+          if-no-files-found: warn
