@@ -2,7 +2,7 @@ name: G0 B10 native audio mix audit
 
 on:
   pull_request:
-    branches: [diag/g0-b10-native-integrity-20261129]
+    branches: [diag/g0-b10-packet-integrity-20261129]
     paths:
       - '.github/workflows/g0-b10-native-mix.yml'
       - 'Tests/ApoloEngineTests/B10NativeMixAuditTests.swift'
