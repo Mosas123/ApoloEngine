@@ -348,6 +348,104 @@ final class G0FLACSeekMatrixTests: XCTestCase {
             + "nextPacketPTS=\(packetPTS) nextPacketPos=\(packetPosition)"
     }
 
+    @MainActor
+    func testG0RealSeekFailurePublicState() async throws {
+        let cases: [(name: String, fixture: String, target: Double, rawFailure: Bool)] = [
+            ("failure", "200", 1.8, true),
+            ("control", "1000", 9, false)
+        ]
+        let failureOnly = ProcessInfo.processInfo.environment["APOLO_G0_REAL_SEEK_FAILURE_ONLY"] == "1"
+        for scenario in cases where !failureOnly || scenario.rawFailure {
+            let url = try XCTUnwrap(Bundle.module.url(
+                forResource: "seek_\(scenario.fixture)_no_table",
+                withExtension: "flac",
+                subdirectory: "Fixtures/G0/RealSeek"
+            ))
+            let raw = try rawSeek(url: url, seconds: scenario.target, useAvSeekFrame: false)
+            let engine = ApoloEngine(managesSystemMediaControls: false, managesAudioSession: false)
+            defer { engine.stop() }
+            // Observe actual renderer callbacks, not merely the public loading state.
+            // Pause before awaiting PCM so a two-second fixture cannot finish
+            // while the simulator is still bringing up its audio device.
+            final class SeekTrace: @unchecked Sendable {
+                private let lock = NSLock()
+                private var firstPCM = false
+                func record(_ event: String) {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    if event.hasPrefix("renderer.firstPCM ") { firstPCM = true }
+                    print("G0_REAL_SEEK_EVENT ns=\(DispatchTime.now().uptimeNanoseconds) \(event)")
+                }
+                func hasFirstPCM() -> Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return firstPCM
+                }
+            }
+            let trace = SeekTrace()
+            engine.setDiagnosticHandler { event in trace.record(event) }
+            defer { engine.setDiagnosticHandler(nil) }
+            func snapshot(_ phase: String) {
+                print("G0_REAL_SEEK_PHASE case=\(scenario.name) phase=\(phase) ns=\(DispatchTime.now().uptimeNanoseconds) epoch=\(engine.loadEpoch) state=\(engine.state) clock=\(engine.currentTime) elapsed=\(engine.elapsed) firstPCM=\(trace.hasFirstPCM())")
+            }
+            print("G0_REAL_SEEK_RAW case=\(scenario.name) raw=\(raw.code)")
+            XCTAssertEqual(raw.code < 0, scenario.rawFailure, "Independent raw demux control")
+            try await engine.load(url: url)
+            XCTAssertEqual(engine.diagnostics.route, .libavcodec)
+            snapshot("loaded")
+            engine.pause()
+            snapshot("pauseRequested")
+            // Bounded observation, not a fixed sleep used as proof of readiness.
+            for _ in 0..<750 {
+                if trace.hasFirstPCM() && engine.state == .paused { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            snapshot("readiness")
+            guard trace.hasFirstPCM(), engine.state == .paused else {
+                XCTFail("Renderer/Pause prerequisite failed; no qualified seek observation")
+                continue
+            }
+            let epoch = engine.loadEpoch
+            let pausedClock = engine.currentTime
+            try await Task.sleep(for: .milliseconds(100))
+            let before = engine.currentTime
+            let beforeElapsed = engine.elapsed
+            snapshot("beforeSeek")
+            guard engine.state == .paused, engine.loadEpoch == epoch,
+                  engine.currentTrack?.url == url,
+                  abs(before - pausedClock) <= 1.0 / 44100.0 else {
+                XCTFail("Paused clock/epoch prerequisite failed; no qualified seek observation")
+                continue
+            }
+            await engine.seek(to: scenario.target)
+            snapshot("seekReturned")
+            for _ in 0..<100 {
+                if case .failed = engine.state { break }
+                if !scenario.rawFailure && engine.currentTime >= scenario.target { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try await Task.sleep(for: .milliseconds(300))
+            snapshot("settled")
+            let after = engine.currentTime
+            let elapsed = engine.elapsed
+            let failed: Bool
+            if case .failed = engine.state { failed = true } else { failed = false }
+            let clockDelta = Int(((after - before) * 44100).rounded())
+            let publishedDelta = Int(((elapsed - beforeElapsed) * 44100).rounded())
+            let targetError = Int(((after - scenario.target) * 44100).rounded())
+            let sameEpoch = engine.loadEpoch == epoch && engine.currentTrack?.url == url
+            print("G0_REAL_SEEK_RESULT case=\(scenario.name) raw=\(raw.code) failed=\(failed) sameEpoch=\(sameEpoch) clockDeltaSamples=\(clockDelta) publishedDeltaSamples=\(publishedDelta) targetErrorSamples=\(targetError)")
+            XCTAssertEqual(raw.code < 0, scenario.rawFailure, "Independent raw demux control")
+            XCTAssertTrue(sameEpoch)
+            if scenario.rawFailure {
+                XCTAssertTrue(failed, "Host must report the real seek failure")
+            } else {
+                XCTAssertFalse(failed)
+                XCTAssertGreaterThan(after, before)
+            }
+        }
+    }
+
     /// Targeted failing timestamps plus a positive 10-second seek control.
     /// This is intentionally an OBSERVATION: the existing 32-case test
     /// remains the strict failure gate. No alternate seek path is a fix.
