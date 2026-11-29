@@ -31,10 +31,10 @@ final class B10AVFoundationIsolationAuditTests: XCTestCase {
     private func audit(file: String, mode: String, repetition: Int) async throws {
         let url = try XCTUnwrap(Bundle.module.url(forResource: file, withExtension: "mp4", subdirectory: "Fixtures/G0/B10Resilience"))
         let expectedChannels = file == "eac3-surround" ? 6 : 2
-        var host: AVPlayerHost?
+        var host: AVPlayerHost? = nil
         defer { host?.stop() }
         let asset: AVURLAsset
-        var item: AVPlayerItem?
+        var item: AVPlayerItem? = nil
         let assetMs: Double
         let itemMs: Double
         let tracksMs: Double
