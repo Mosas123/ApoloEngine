@@ -108,7 +108,11 @@ final class B10RendererSuccessorTests: XCTestCase {
                 await engine.enqueueNext(ApoloTrack(url: good))
                 recovered = await wait { engine.currentTrack?.url == good }
                 XCTAssertTrue(recovered)
-                let finished = await wait { trace.contains("renderer.finishScheduled epoch=\(initialEpoch) ", after: mark) && trace.contains("g0.b10l.success epoch=\(initialEpoch) ", after: mark) }
+                let finished = await wait {
+                    let events = trace.all()
+                    guard let index = events.lastIndex(where: { $0.hasPrefix("g0.b10l.success epoch=\(initialEpoch) ") }) else { return false }
+                    return events.dropFirst(index+1).contains { $0.hasPrefix("renderer.finishScheduled epoch=\(initialEpoch) ") }
+                }
                 XCTAssertTrue(finished)
             case "stop":
                 engine.stop()
@@ -183,6 +187,7 @@ final class B10RendererSuccessorTests: XCTestCase {
             "queueAfterEnqueue": queued, "currentBeforeStop": beforeStopTrack, "queueBeforeStop": beforeStopQueue,
             "successTracks": successes.compactMap { $0["track"] }, "failureTracks": failures.compactMap { $0["track"] },
             "acceptedTracks": accepted.compactMap { $0["track"] },
+            "hostEnqueues": snapshot.filter { $0.hasPrefix("g0.b10l.queued ") }.map(fields),
             "failureGainBefore": failures.compactMap { $0["before"].flatMap(Double.init) },
             "failureGainAfter": failures.compactMap { $0["after"].flatMap(Double.init) },
             "failureDecoderGain": failures.compactMap { $0["decoderGain"].flatMap(Double.init) },
