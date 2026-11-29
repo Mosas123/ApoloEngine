@@ -218,7 +218,7 @@ jobs:
               s=once(s,"        queue.clearUpcoming()\n        host.clearUpcoming()","        queue.clearUpcoming()\n        g0Prepared.removeAll()\n        g0Sent.removeAll()\n        host.clearUpcoming()")
               s=once(s,"            libavHost?.enqueueNext(prepared)","            guard auditEpoch == loadEpoch, queue.upcoming.contains(where: { $0.g0Reservation == track.g0Reservation }) else {\n                diagnosticEvents.emit(\"g0.b10p.drop reservation=\\(track.g0Reservation)\")\n                return\n            }\n            g0Prepared[track.g0Reservation] = prepared\n            for entry in queue.upcoming {\n                let id = entry.g0Reservation\n                if g0Sent.contains(id) { continue }\n                guard let ready = g0Prepared.removeValue(forKey: id) else { break }\n                g0Sent.insert(id)\n                libavHost?.enqueueNext(ready)\n            }")
           # Both arms retain the ordered candidate and share a route/epoch guard.
-          s=once(s,"        switch route {\n                  case .avPlayer:\n                      await host.enqueueNext(prepared)",r'''        guard auditEpoch == loadEpoch, queue.upcoming.contains(where: { $0.g0Reservation == track.g0Reservation }), route == .libavcodec else {
+          s=once(s,"        switch route {\n        case .avPlayer:\n            await host.enqueueNext(prepared)",r'''        guard auditEpoch == loadEpoch, queue.upcoming.contains(where: { $0.g0Reservation == track.g0Reservation }), route == .libavcodec else {
                       diagnosticEvents.emit("g0.b10p.drop reservation=\(track.g0Reservation)")
                       g0Bookkeeping("drop")
                       return
@@ -237,7 +237,7 @@ jobs:
                   g0Bookkeeping("epoch")
               }''')
           if reset=="bounded":
-              s=once(s,'    private func g0EpochBoundary() {\n                  g0Bookkeeping("epoch")', '    private func g0EpochBoundary() {\n                  g0Prepared.removeAll()\n                  g0Sent.removeAll()\n                  g0Bookkeeping("epoch")')
+              s=once(s,'    private func g0EpochBoundary() {\n        g0Bookkeeping("epoch")', '    private func g0EpochBoundary() {\n        g0Prepared.removeAll()\n        g0Sent.removeAll()\n        g0Bookkeeping("epoch")')
           assert s.count("        loadEpoch &+= 1\n")==5
           s=s.replace("        loadEpoch &+= 1\n","        loadEpoch &+= 1\n        g0EpochBoundary()\n")
           s=once(s,"            self.loadEpoch &+= 1\n","            self.loadEpoch &+= 1\n            self.g0EpochBoundary()\n")
@@ -287,12 +287,15 @@ jobs:
               assert r["finalPrepared"]==0
               if r["case"]!="consume":
                   assert r["droppedIDs"]==["1"]
+                  assert any(s["reason"]=="dispatch" and s["prepared"]=="1" and s["sent"]=="0" for s in r["snapshots"])
               if os.environ["RESET"]=="bounded":
                   assert r["finalSent"]==0
                   assert all(x==0 for x in r["resetPrepared"]+r["resetSent"])
                   assert all(int(s["sent"])<=int(s["upcoming"]) for s in r["snapshots"] if s["reason"]=="consume")
               else:
                   assert r["finalSent"]==(12 if r["case"]=="consume" else 1)
+                  if r["case"] in {"stop","load"}:
+                      assert any(s["reason"]=="epoch" and s["prepared"]=="1" for s in r["snapshots"])
           PY
           if [[ "$rc" != 0 ]]; then exit "$rc"; fi
       - name: Preserve evidence
