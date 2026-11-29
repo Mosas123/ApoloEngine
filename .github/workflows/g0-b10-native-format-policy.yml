@@ -2,9 +2,9 @@ name: G0 B10 native format policy audit
 
 on:
   pull_request:
-    branches: [diag/g0-b10-format-mix-20261129]
+    branches: [diag/g0-b10-native-mix-20261129]
     paths:
-      - '.github/workflows/g0-b10-format-format-policy.yml'
+      - '.github/workflows/g0-b10-native-format-policy.yml'
       - 'Tests/ApoloEngineTests/B10NativeFormatPolicyAuditTests.swift'
 
 concurrency:
@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   fixtures:
-    if: github.head_ref == 'diag/g0-b10-format-format-policy-20261129'
+    if: github.head_ref == 'diag/g0-b10-native-format-policy-20261129'
     runs-on: macos-26
     timeout-minutes: 25
     steps:
@@ -90,12 +90,6 @@ jobs:
           from pathlib import Path
           p = Path("Sources/ApoloEngine/AVPlayerHost.swift")
           text = p.read_text()
-          old = """        observeEnd(of: item)
-                  observeFailure(of: item)
-                  if !(track.isAtmos || Self.isSpatialCompressed(track.sourceMIMEType)) {
-                      attachTap(to: item, track: audioTrack)
-                  }"""
-          # Construct exact indentation rather than relying on textwrap.
           old = "\n".join(["        observeEnd(of: item)", "        observeFailure(of: item)", "        if !(track.isAtmos || Self.isSpatialCompressed(track.sourceMIMEType)) {", "            attachTap(to: item, track: audioTrack)", "        }"])
           new = "\n".join(["        let formats = try? await audioTrack.load(.formatDescriptions)", "        guard generation == loadGeneration else { return }", "        let formatRequiresBypass = formats?.isEmpty != false || formats?.contains {", "            let subtype = CMFormatDescriptionGetMediaSubType($0)", "            return subtype == kAudioFormatAC3 || subtype == kAudioFormatEnhancedAC3", "        } == true", "        observeEnd(of: item)", "        observeFailure(of: item)", "        if !(track.isAtmos || Self.isSpatialCompressed(track.sourceMIMEType) || formatRequiresBypass) {", "            attachTap(to: item, track: audioTrack)", "        }"])
           assert text.count(old) == 2
