@@ -1,0 +1,109 @@
+name: G0 B10 Dolby entry audit
+
+on:
+  pull_request:
+    branches: [diag/g0-finite-state-matrix-20261129]
+    paths:
+      - '.github/workflows/g0-b10-atmos-entry.yml'
+      - 'Tests/ApoloEngineTests/B10AtmosEntryAuditTests.swift'
+
+concurrency:
+  group: apolo-b10-entry-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fixtures:
+    if: github.head_ref == 'diag/g0-b10-atmos-entry-20261129'
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - name: Generate synthetic conventional audio, never JOC
+        run: |
+          set -euo pipefail
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          mkdir -p B10Entry
+          ffmpeg -version > B10Entry/generator.txt
+          ffmpeg -hide_banner -loglevel error -f lavfi -i 'aevalsrc=0.1*sin(2*PI*440*t)|0.1*sin(2*PI*660*t):s=48000:d=1:c=stereo' -c:a eac3 -b:a 192k -y B10Entry/eac3-stereo.mkv
+          for codec in eac3 ac3; do
+            ffmpeg -hide_banner -loglevel error -f lavfi -i 'aevalsrc=0.1*sin(2*PI*220*t)|0.1*sin(2*PI*330*t)|0.1*sin(2*PI*440*t)|0.1*sin(2*PI*60*t)|0.1*sin(2*PI*550*t)|0.1*sin(2*PI*660*t):s=48000:d=1:c=5.1' -c:a "$codec" -b:a 448k -y "B10Entry/$codec-surround.mkv"
+          done
+          cd B10Entry
+          for file in *.mkv; do ffprobe -v error -show_streams -show_format -of json "$file" > "$file.json"; done
+          shasum -a 256 *.mkv > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: b10-conventional-fixtures-${{ github.run_id }}
+          path: B10Entry/
+          if-no-files-found: error
+
+  paired:
+    needs: fixtures
+    runs-on: macos-26
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        pin: [baseline, a1]
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: '26.6'
+      - uses: actions/download-artifact@v4
+        with:
+          name: b10-conventional-fixtures-${{ github.run_id }}
+          path: Tests/ApoloEngineTests/Fixtures/G0/B10Entry
+      - name: Verify same fixture bytes for both pins
+        run: |
+          cd Tests/ApoloEngineTests/Fixtures/G0/B10Entry
+          shasum -a 256 -c SHA256SUMS
+      - name: Run signaling, fallback and policy controls
+        env:
+          PIN: ${{ matrix.pin }}
+          TEST_RUNNER_APOLO_G0_LAB: '1'
+          TEST_RUNNER_APOLO_G0_B10_ENTRY: '1'
+        run: |
+          set -euo pipefail
+          ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["name"].startswith("iPhone")))')
+          python3 scripts/g0_select_dependency.py "$PIN"
+          if [[ "$PIN" == baseline ]]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          p = Path("Package.swift")
+          text = p.read_text()
+          old = 'branch: "apolo-union"'
+          assert text.count(old) == 1
+          p.write_text(text.replace(old, 'revision: "c12701ebf9b51fab0940948dd630c22f041fcfe9"'))
+          PY
+          fi
+          git diff -- Package.swift | tee "b10-$PIN-pin.patch"
+          rc=0
+          xcodebuild test -scheme ApoloEngine \
+            -destination "platform=iOS Simulator,id=$ID" \
+            -derivedDataPath ".build/b10-$PIN" \
+            -only-testing:ApoloEngineTests/B10AtmosEntryAuditTests \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee "b10-$PIN.log" || rc=$?
+          grep '^G0_B10_' "b10-$PIN.log" | tee "b10-$PIN-results.txt" || true
+          if [[ "$rc" != 0 ]]; then exit "$rc"; fi
+          test "$(grep -c '^G0_B10_SIGNAL ' "b10-$PIN-results.txt")" = 6
+          test "$(grep -c '^G0_B10_BUFFER ' "b10-$PIN-results.txt")" = 3
+          test "$(grep -c '^G0_B10_ROUTE ' "b10-$PIN-results.txt")" = 5
+          test "$(grep -c '^G0_B10_HINT ' "b10-$PIN-results.txt")" = 5
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: b10-entry-${{ matrix.pin }}-${{ github.run_id }}
+          path: |
+            b10-*.log
+            b10-*.txt
+            b10-*.patch
+          if-no-files-found: warn
