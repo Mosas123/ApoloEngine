@@ -77,7 +77,7 @@ final class B10FIFOReservationTests: XCTestCase {
         XCTAssertTrue(allQueued)
         if mode == "clear" {
             engine.clearQueue()
-            let cleared = await wait(3) { trace.all().contains { $0.hasPrefix("g0.b10m.clear ") } }
+            let cleared = await wait(3) { trace.all().contains { $0 == "g0.b10m.clear" } }
             XCTAssertTrue(cleared)
         }
         let finished = await wait {
@@ -121,6 +121,14 @@ final class B10FIFOReservationTests: XCTestCase {
         XCTAssertEqual(Set(reservations).count, targets.count)
         XCTAssertEqual(played, acceptedIDs)
         if mode == "single" { XCTAssertEqual(played, reservations) }
+        if mode == "clear" {
+            XCTAssertTrue(played.isEmpty)
+            XCTAssertTrue(acceptedIDs.isEmpty)
+            XCTAssertTrue(failed.isEmpty)
+            XCTAssertTrue(engine.nextTracks.isEmpty)
+            XCTAssertEqual(engine.currentTrack?.url, first)
+            XCTAssertEqual(frames, [384000])
+        }
         let a = XCTAttachment(data: try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]), uniformTypeIdentifier: "public.json")
         a.name = "B10-FIFO-\(mode).json"; a.lifetime = .keepAlways; add(a)
         let log = XCTAttachment(string: snapshot.joined(separator: "\n"))
