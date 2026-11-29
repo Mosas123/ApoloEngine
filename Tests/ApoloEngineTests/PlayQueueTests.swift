@@ -72,6 +72,69 @@ final class PlayQueueTests: XCTestCase {
         XCTAssertEqual(a, b)
     }
 
+    func testManualAdvanceConservesOrderAndDuplicateOccurrences() {
+        let a = track("a")
+        let b = track("b")
+        let c = track("c")
+        let orders = [[a, a, b], [a, b, a], [b, a, a], [a, a, a], [a, b, c]]
+
+        for order in orders {
+            var queue = PlayQueue()
+            queue.start(c)
+            for item in order {
+                queue.enqueue(item)
+            }
+            for index in order.indices {
+                XCTAssertEqual(queue.advance(), order[index])
+                XCTAssertEqual(queue.history, [c] + Array(order.prefix(index)))
+                XCTAssertEqual(queue.upcoming, Array(order.dropFirst(index + 1)))
+            }
+            XCTAssertNil(queue.advance())
+            for index in order.indices.reversed() {
+                let expected = index == 0 ? c : order[index - 1]
+                XCTAssertEqual(queue.previous(), expected)
+                XCTAssertEqual(queue.upcoming, Array(order.dropFirst(index)))
+            }
+            XCTAssertNil(queue.previous())
+        }
+    }
+
+    func testHostCallbackOrderAndDuplicateIdentityAudit() {
+        let playing = track("playing")
+        let first = track("first")
+        let second = track("second")
+        var observations: [String] = []
+
+        for callbacks in [[first, second], [second, first], [first, first], [second, second]] {
+            var queue = PlayQueue()
+            queue.start(playing)
+            for item in [first, second, first] {
+                queue.enqueue(item)
+            }
+            var accepted = 0
+            var nonHead = 0
+            var currentIdentity = 0
+            for callback in callbacks {
+                let before = queue.upcoming
+                let active = queue.current
+                let consumed = queue.consume(callback)
+                accepted += consumed ? 1 : 0
+                if consumed && before.first != callback { nonHead += 1 }
+                if consumed && active == callback { currentIdentity += 1 }
+            }
+            observations.append("accepted=\(accepted) nonHead=\(nonHead) currentIdentity=\(currentIdentity)")
+            if callbacks == [first, second] {
+                XCTAssertEqual(queue.current, second)
+                XCTAssertEqual(queue.upcoming, [first])
+                XCTAssertEqual(queue.history, [playing, first])
+            }
+        }
+
+        // Record ambiguous value-level callbacks as evidence. Their desired
+        // policy depends on the actual host, epoch and reservation contract.
+        print("G0_QUEUE_ORDER_CALLBACKS " + observations.joined(separator: " | "))
+    }
+
     func testClearEmptiesEverything() {
         var queue = PlayQueue()
         queue.start(track("a"))

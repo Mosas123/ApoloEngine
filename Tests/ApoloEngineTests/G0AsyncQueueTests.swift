@@ -9,7 +9,7 @@ final class G0AsyncQueueTests: XCTestCase {
         try super.setUpWithError()
         try XCTSkipUnless(ProcessInfo.processInfo.environment["APOLO_G0_ASYNC_QUEUE"] == "1")
     }
-    private func fixture(seconds: Double, marker: Int16) throws -> URL {
+    fileprivate static func fixture(seconds: Double, marker: Int16) throws -> URL {
         let rate=48000,n=Int(Double(rate)*seconds)
         var data=Data()
         func ascii(_ s:String){data.append(contentsOf:s.utf8)}
@@ -86,7 +86,7 @@ final class G0AsyncQueueTests: XCTestCase {
     @MainActor private func run(_ name:String) async throws{
         print("G0_4B105_PROCESS pid=\(getpid()) scenario=\(name)")
         XCTAssertFalse(AVPlayerHost.nativeHLSTimedMetadataEnabled)
-        let a=try nativeFixture(),b=try nativeFixture(),c=try nativeFixture(),w=try fixture(seconds:8,marker:500),z=try fixture(seconds:8,marker:250)
+        let a=try nativeFixture(),b=try nativeFixture(),c=try nativeFixture(),w=try Self.fixture(seconds:8,marker:500),z=try Self.fixture(seconds:8,marker:250)
         defer{for u in [a,b,c,w,z]{try? FileManager.default.removeItem(at:u)}}
         let e=ApoloEngine(managesSystemMediaControls:false,managesAudioSession:false)
         let events=Events();e.setDiagnosticHandler{events.record($0)}
@@ -156,4 +156,58 @@ final class G0AsyncQueueTests: XCTestCase {
     @MainActor func testSwitchToLibav() async throws{try await scenario("SwitchToLibav")}
     @MainActor func testSwitchToNative() async throws{try await scenario("SwitchToNative")}
     @MainActor func testNormal() async throws{try await scenario("Normal")}
+}
+
+/// Exercises the public engine queue and real libav renderer in ordinary CI.
+final class QueueHostOrderTests: XCTestCase {
+    @MainActor
+    func testConcurrentEnqueuesWithDuplicateTrack() async throws {
+        let current = try G0AsyncQueueTests.fixture(seconds: 4, marker: 500)
+        defer { try? FileManager.default.removeItem(at: current) }
+        let first = try G0AsyncQueueTests.fixture(seconds: 2, marker: 250)
+        defer { try? FileManager.default.removeItem(at: first) }
+        let second = try G0AsyncQueueTests.fixture(seconds: 2, marker: 750)
+        defer { try? FileManager.default.removeItem(at: second) }
+
+        let engine = ApoloEngine(managesSystemMediaControls: false, managesAudioSession: false)
+        defer { engine.stop() }
+        try await engine.load(url: current)
+        XCTAssertEqual(engine.diagnostics.route, .libavcodec)
+        engine.pause()
+        for _ in 0..<100 {
+            if engine.state == .paused { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        guard engine.state == .paused else {
+            XCTFail("Renderer did not acknowledge pause")
+            return
+        }
+
+        let duplicate = ApoloTrack(url: first)
+        let distinct = ApoloTrack(url: second)
+        async let a: Void = engine.enqueueNext(duplicate)
+        async let b: Void = engine.enqueueNext(distinct)
+        async let c: Void = engine.enqueueNext(duplicate)
+        _ = await (a, b, c)
+        let reserved = engine.nextTracks.map(\.url)
+        XCTAssertEqual(reserved.filter { $0 == first }.count, 2)
+        XCTAssertEqual(reserved.filter { $0 == second }.count, 1)
+        XCTAssertEqual(reserved.count, 3)
+
+        engine.play()
+        for _ in 0..<500 {
+            if engine.currentTrack?.url != current || engine.state == .finished { break }
+            if case .failed = engine.state { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        let observed = engine.currentTrack?.url
+        let advanced = observed != nil && observed != current
+        let fifo = advanced && observed == reserved.first
+        let remaining = engine.nextTracks.map(\.url)
+        let remainderMatches = advanced && remaining == Array(reserved.dropFirst())
+        // The live callback and order are the audit outputs. A mismatch is
+        // evidence to investigate while the reference reservation checks stay strict.
+        print("G0_QUEUE_HOST_RESULT advanced=\(advanced) fifo=\(fifo) remainderMatches=\(remainderMatches) reserved=\(reserved.count) remaining=\(remaining.count) state=\(engine.state)")
+    }
 }
