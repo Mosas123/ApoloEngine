@@ -355,12 +355,25 @@ final class G0FLACSeekMatrixTests: XCTestCase {
             ("control", "1000", 9, false)
         ]
         for scenario in cases {
-            let url = try fixture(scenario.fixture, withSeektable: false)
+            let url = try XCTUnwrap(Bundle.module.url(
+                forResource: "seek_\(scenario.fixture)_no_table",
+                withExtension: "flac",
+                subdirectory: "Fixtures/G0/RealSeek"
+            ))
             let raw = try rawSeek(url: url, seconds: scenario.target, useAvSeekFrame: false)
             let engine = ApoloEngine(managesSystemMediaControls: false, managesAudioSession: false)
             defer { engine.stop() }
             try await engine.load(url: url)
             XCTAssertEqual(engine.diagnostics.route, .libavcodec)
+            engine.play()
+            for _ in 0..<100 {
+                if engine.currentTime > 0.03 { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            guard engine.currentTime > 0.03 else {
+                XCTFail("Renderer clock did not advance before the probe")
+                continue
+            }
             engine.pause()
             for _ in 0..<100 {
                 if engine.state == .paused { break }

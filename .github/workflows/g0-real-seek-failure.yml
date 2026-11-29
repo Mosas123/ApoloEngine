@@ -6,7 +6,7 @@ on:
     paths:
       - '.github/workflows/g0-real-seek-failure.yml'
       - 'Tests/ApoloEngineTests/G0FLACSeekMatrixTests.swift'
-      - 'scripts/g0_generate_flac_matrix.py'
+      - 'Tests/ApoloEngineTests/Fixtures/G0/RealSeek/**'
       - 'scripts/g0_select_dependency.py'
 
 concurrency:
@@ -29,16 +29,13 @@ jobs:
       - uses: maxim-lobanov/setup-xcode@v1.7.0
         with:
           xcode-version: '26.6'
-      - name: Generate one fixture set for both dependencies
+      - name: Verify original synthetic fixtures from B03
         run: |
-          set -euo pipefail
-          for tool in ffmpeg flac metaflac; do
-            if ! command -v "$tool" >/dev/null; then
-              if [[ "$tool" == "metaflac" ]]; then brew install flac; else brew install "$tool"; fi
-            fi
-          done
-          python3 scripts/g0_generate_flac_matrix.py Tests/ApoloEngineTests/Fixtures/G0 | tee real-seek-fixtures.log
-          shasum -a 256 Tests/ApoloEngineTests/Fixtures/G0/seek_{200,1000}_no_table.flac | tee real-seek-fixture-sha.txt
+          cat > real-seek-fixture-sha.txt <<'HASHES'
+          237488c1819481b89d1806c502e6eb14e9129ad245362cc4b0a9baf7ebb6ca4a  Tests/ApoloEngineTests/Fixtures/G0/RealSeek/seek_1000_no_table.flac
+          ece54cee75d2a1650c4bd42d124470e0918f4aa85054221c7f2bdcde09343034  Tests/ApoloEngineTests/Fixtures/G0/RealSeek/seek_200_no_table.flac
+          HASHES
+          shasum -a 256 -c real-seek-fixture-sha.txt
       - name: Run strict demux controls and record public state
         env:
           TEST_RUNNER_APOLO_G0_LAB: '1'
