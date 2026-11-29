@@ -277,3 +277,78 @@ final class HostProbeCancellationTests: XCTestCase {
         print("G0_HOST_PROBE_RESULT replace=\(replace) normalReturn=\(returnedNormally) settleMS=\(settleMS) requests=\(endpoint.snapshot().count)")
     }
 }
+
+final class HostInterruptionTests: XCTestCase {
+    @MainActor
+    func testSystemResumeRestoresInterruptedPlayback() async throws {
+        try await observeInterruption(userPauses: false)
+    }
+
+    @MainActor
+    func testUserPauseOverridesSystemResume() async throws {
+        try await observeInterruption(userPauses: true)
+    }
+
+    @MainActor
+    private func observeInterruption(userPauses: Bool) async throws {
+        let file = try G0AsyncQueueTests.fixture(seconds: 8, marker: 375)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let engine = ApoloEngine(managesSystemMediaControls: false)
+        defer { engine.stop() }
+        try await engine.load(url: file)
+        XCTAssertEqual(engine.diagnostics.route, .libavcodec)
+        engine.play()
+        guard try await waitUntil({ engine.state == .playing && engine.currentTime > 0.1 }) else {
+            XCTFail("Playback did not start before interruption")
+            return
+        }
+
+        let epoch = engine.loadEpoch
+        post(.began)
+        guard try await waitUntil({ engine.state == .paused }) else {
+            XCTFail("Interruption did not pause playback")
+            return
+        }
+        let pausedAt = engine.currentTime
+        if userPauses { engine.pause() }
+        post(.ended, options: .shouldResume)
+
+        if userPauses {
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertEqual(engine.state, .paused)
+            XCTAssertLessThan(abs(engine.currentTime - pausedAt), 0.05)
+        } else {
+            let resumed = try await waitUntil({
+                engine.state == .playing && engine.currentTime > pausedAt + 0.1
+            })
+            XCTAssertTrue(resumed)
+        }
+        XCTAssertEqual(engine.currentTrack?.url, file)
+        XCTAssertEqual(engine.loadEpoch, epoch)
+        print("G0_HOST_INTERRUPTION_RESULT userPauses=\(userPauses) state=\(engine.state) sameEpoch=\(engine.loadEpoch == epoch)")
+    }
+
+    @MainActor
+    private func waitUntil(_ predicate: () -> Bool) async throws -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        while !predicate() && ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        return predicate()
+    }
+
+    @MainActor
+    private func post(
+        _ type: AVAudioSession.InterruptionType,
+        options: AVAudioSession.InterruptionOptions = []
+    ) {
+        NotificationCenter.default.post(
+            name: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            userInfo: [
+                AVAudioSessionInterruptionTypeKey: type.rawValue,
+                AVAudioSessionInterruptionOptionKey: options.rawValue
+            ]
+        )
+    }
+}
