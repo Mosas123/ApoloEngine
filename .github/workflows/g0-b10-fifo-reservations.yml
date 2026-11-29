@@ -166,7 +166,7 @@ jobs:
               p=Path("Sources/ApoloEngine/ApoloEngine.swift")
               s=p.read_text()
               s=once(s,"        if !queue.consume(track) {\n            queue.start(track)\n        }","        guard queue.consume(track) else { return }")
-              event=r'''                  diagnosticEvents.emit("g0.b10m.advance epoch=\(loadEpoch) track=\(track.url.lastPathComponent) reservation=\(track.g0Reservation)")'''
+              event=r'''        diagnosticEvents.emit("g0.b10m.advance epoch=\(loadEpoch) track=\(track.url.lastPathComponent) reservation=\(track.g0Reservation)")'''
               s=once(s,event+"\n        guard queue.consume(track) else { return }","        guard queue.consume(track) else { return }\n"+event)
           p.write_text(s)
           PY
