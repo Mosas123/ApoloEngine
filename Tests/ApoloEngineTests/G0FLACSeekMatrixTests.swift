@@ -348,6 +348,57 @@ final class G0FLACSeekMatrixTests: XCTestCase {
             + "nextPacketPTS=\(packetPTS) nextPacketPos=\(packetPosition)"
     }
 
+    @MainActor
+    func testG0RealSeekFailurePublicState() async throws {
+        let cases: [(name: String, fixture: String, target: Double, rawFailure: Bool)] = [
+            ("failure", "200", 1.8, true),
+            ("control", "1000", 9, false)
+        ]
+        for scenario in cases {
+            let url = try fixture(scenario.fixture, withSeektable: false)
+            let raw = try rawSeek(url: url, seconds: scenario.target, useAvSeekFrame: false)
+            let engine = ApoloEngine(managesSystemMediaControls: false, managesAudioSession: false)
+            defer { engine.stop() }
+            try await engine.load(url: url)
+            XCTAssertEqual(engine.diagnostics.route, .libavcodec)
+            engine.pause()
+            for _ in 0..<100 {
+                if engine.state == .paused { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            guard engine.state == .paused else {
+                XCTFail("Pause prerequisite failed")
+                continue
+            }
+
+            let epoch = engine.loadEpoch
+            let before = engine.currentTime
+            let beforeElapsed = engine.elapsed
+            await engine.seek(to: scenario.target)
+            for _ in 0..<100 {
+                if case .failed = engine.state { break }
+                if !scenario.rawFailure && engine.currentTime >= scenario.target { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try await Task.sleep(for: .milliseconds(300))
+            let after = engine.currentTime
+            let elapsed = engine.elapsed
+            let failed: Bool
+            if case .failed = engine.state { failed = true } else { failed = false }
+            let clockDelta = Int(((after - before) * 44100).rounded())
+            let publishedDelta = Int(((elapsed - beforeElapsed) * 44100).rounded())
+            let targetError = Int(((after - scenario.target) * 44100).rounded())
+            let sameEpoch = engine.loadEpoch == epoch && engine.currentTrack?.url == url
+            print("G0_REAL_SEEK_RESULT case=\(scenario.name) raw=\(raw.code) failed=\(failed) sameEpoch=\(sameEpoch) clockDeltaSamples=\(clockDelta) publishedDeltaSamples=\(publishedDelta) targetErrorSamples=\(targetError)")
+            XCTAssertEqual(raw.code < 0, scenario.rawFailure, "Independent raw demux control")
+            XCTAssertTrue(sameEpoch)
+            if !scenario.rawFailure {
+                XCTAssertFalse(failed)
+                XCTAssertGreaterThan(after, before)
+            }
+        }
+    }
+
     /// Targeted failing timestamps plus a positive 10-second seek control.
     /// This is intentionally an OBSERVATION: the existing 32-case test
     /// remains the strict failure gate. No alternate seek path is a fix.
