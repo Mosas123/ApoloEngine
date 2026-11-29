@@ -135,7 +135,7 @@ jobs:
                   diagnostics.emit("g0.b10o.reset epoch=\(currentPlaybackEpoch) token=\(finishToken)")''')
           s=once(s,"            self?.nextTrack = nil",r'''            self?.nextTrack = nil
                       self?.diagnostics.emit("g0.b10o.clear")''')
-          if reset in {"fifo", "ordered"}
+          if reset in {"fifo", "ordered"}:
               s=once(s,"    private var nextTrack: ApoloTrack?","    private var nextTrack: [ApoloTrack] = []")
               s=once(s,"if let next = nextTrack, start(next: next) {\n            nextTrack = nil","if let next = nextTrack.first, start(next: next) {\n            nextTrack.removeFirst()")
               s=once(s,"self.nextTrack?.url.lastPathComponent","self.nextTrack.first?.url.lastPathComponent")
@@ -175,7 +175,7 @@ jobs:
           s=p.read_text()
           s=once(s,"    var effectiveGainDB: Double = 0","    var effectiveGainDB: Double = 0\n    var g0Reservation: UInt64 = 0")
           p.write_text(s)
-          if reset in {"fifo", "ordered"}
+          if reset in {"fifo", "ordered"}:
               p=Path("Sources/ApoloEngine/PlayQueue.swift")
               s=p.read_text()
               assert s.count("upcoming.firstIndex(of: track)")==2
@@ -212,63 +212,11 @@ jobs:
                       return
                   }''')
           s=once(s,"                    self.advance(to: track)",r'''                    self.advance(to: track)''')
-          old=r'''            onTrackChange: { [weak self] track, epoch in
-                          Task { @MainActor [weak self] in
-                              guard let self, Self.acceptsDecoderCallback(
-                                  callbackEpoch: epoch,
-                                  engineEpoch: self.loadEpoch,
-                                  route: self.route
-                              ) else { return }
-                              self.advance(to: track)
-                          }
-                      },'''
-          old="\n".join([old.splitlines()[0]]+[line[10:] for line in old.splitlines()[1:]])
-          new=r'''            onTrackChange: { [weak self] track, epoch in
-                          Task { @MainActor [weak self] in
-                              guard let self else { return }
-                              self.diagnosticEvents.emit("g0.b10o.callback epoch=\(epoch) reservation=\(track.g0Reservation)")
-                              guard Self.acceptsDecoderCallback(
-                                  callbackEpoch: epoch,
-                                  engineEpoch: self.loadEpoch,
-                                  route: self.route
-                              ) else {
-                                  self.diagnosticEvents.emit("g0.b10o.reject kind=epoch reservation=\(track.g0Reservation)")
-                                  return
-                              }
-                              self.advance(to: track)
-                          }
-                      },'''
-          new="\n".join([new.splitlines()[0]]+[line[10:] for line in new.splitlines()[1:]])
-          s=once(s,old,new)
+          s=once(s,"            onTrackChange: { [weak self] track, epoch in\n                Task { @MainActor [weak self] in\n                    guard let self, Self.acceptsDecoderCallback(\n                        callbackEpoch: epoch,\n                        engineEpoch: self.loadEpoch,\n                        route: self.route\n                    ) else { return }\n                    self.advance(to: track)\n                }\n            },","            onTrackChange: { [weak self] track, epoch in\n                Task { @MainActor [weak self] in\n                    guard let self else { return }\n                    self.diagnosticEvents.emit(\"g0.b10o.callback epoch=\\(epoch) reservation=\\(track.g0Reservation)\")\n                    guard Self.acceptsDecoderCallback(\n                        callbackEpoch: epoch,\n                        engineEpoch: self.loadEpoch,\n                        route: self.route\n                    ) else {\n                        self.diagnosticEvents.emit(\"g0.b10o.reject kind=epoch reservation=\\(track.g0Reservation)\")\n                        return\n                    }\n                    self.advance(to: track)\n                }\n            },")
           if reset=="ordered":
               s=once(s,"    private var g0ReservationSequence: UInt64 = 0","    private var g0ReservationSequence: UInt64 = 0\n    private var g0Prepared: [UInt64: ApoloTrack] = [:]\n    private var g0Sent: Set<UInt64> = []")
               s=once(s,"        queue.clearUpcoming()\n        host.clearUpcoming()","        queue.clearUpcoming()\n        g0Prepared.removeAll()\n        g0Sent.removeAll()\n        host.clearUpcoming()")
-              old=r'''        case .libavcodec:
-                          libavHost?.enqueueNext(prepared)
-                      }
-                  }
-
-                  public func clearQueue()'''
-              old="\n".join([old.splitlines()[0]]+[line[10:] for line in old.splitlines()[1:]])
-              new=r'''        case .libavcodec:
-                          guard auditEpoch == loadEpoch, queue.upcoming.contains(where: { $0.g0Reservation == track.g0Reservation }) else {
-                              diagnosticEvents.emit("g0.b10o.drop reservation=\(track.g0Reservation)")
-                              return
-                          }
-                          g0Prepared[track.g0Reservation] = prepared
-                          for entry in queue.upcoming {
-                              let id = entry.g0Reservation
-                              if g0Sent.contains(id) { continue }
-                              guard let ready = g0Prepared.removeValue(forKey: id) else { break }
-                              g0Sent.insert(id)
-                              libavHost?.enqueueNext(ready)
-                          }
-                      }
-                  }
-
-                  public func clearQueue()'''
-              new="\n".join([new.splitlines()[0]]+[line[10:] for line in new.splitlines()[1:]])
-              s=once(s,old,new)
+              s=once(s,"            libavHost?.enqueueNext(prepared)","            guard auditEpoch == loadEpoch, queue.upcoming.contains(where: { $0.g0Reservation == track.g0Reservation }) else {\n                diagnosticEvents.emit(\"g0.b10o.drop reservation=\\(track.g0Reservation)\")\n                return\n            }\n            g0Prepared[track.g0Reservation] = prepared\n            for entry in queue.upcoming {\n                let id = entry.g0Reservation\n                if g0Sent.contains(id) { continue }\n                guard let ready = g0Prepared.removeValue(forKey: id) else { break }\n                g0Sent.insert(id)\n                libavHost?.enqueueNext(ready)\n            }")
           p.write_text(s)
           PY
           git diff -- Sources/ApoloEngine/AudioDecoder.swift Sources/ApoloEngine/LibavcodecAudioHost.swift Sources/ApoloEngine/ApoloEngine.swift Sources/ApoloEngine/Models.swift Sources/ApoloEngine/PlayQueue.swift > b10-reset.patch
