@@ -211,3 +211,144 @@ final class QueueHostOrderTests: XCTestCase {
         print("G0_QUEUE_HOST_RESULT advanced=\(advanced) fifo=\(fifo) remainderMatches=\(remainderMatches) reserved=\(reserved.count) remaining=\(remaining.count) state=\(engine.state)")
     }
 }
+
+final class HostProbeCancellationTests: XCTestCase {
+    @MainActor
+    func testStopDuringPendingRemoteProbe() async throws {
+        try await observePendingProbe(replace: false)
+    }
+
+    @MainActor
+    func testReplaceDuringPendingRemoteProbe() async throws {
+        try await observePendingProbe(replace: true)
+    }
+
+    @MainActor
+    private func observePendingProbe(replace: Bool) async throws {
+        let local = try G0AsyncQueueTests.fixture(seconds: 4, marker: 250)
+        defer { try? FileManager.default.removeItem(at: local) }
+        let endpoint = G0R15EndpointState()
+        endpoint.configure(payload: try Data(contentsOf: local), range: false)
+        // Hold the first response long enough to invalidate the load while
+        // the finite-source probe is still waiting for its bytes.
+        let server = try G0R15LoopbackServer(endpoint: endpoint, delayMS: 1000)
+        defer { server.stop() }
+        let engine = ApoloEngine(managesSystemMediaControls: false, managesAudioSession: false)
+        defer { engine.stop() }
+        let old = Task { @MainActor in
+            do {
+                try await engine.load(url: server.url)
+                return (true, ProcessInfo.processInfo.systemUptime)
+            } catch {
+                return (false, ProcessInfo.processInfo.systemUptime)
+            }
+        }
+        defer { old.cancel() }
+
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        while endpoint.snapshot().isEmpty && ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard !endpoint.snapshot().isEmpty else {
+            server.stop()
+            _ = await old.value
+            XCTFail("Remote probe never requested the fixture")
+            return
+        }
+
+        let epoch = engine.loadEpoch
+        let commandTime = ProcessInfo.processInfo.systemUptime
+        old.cancel()
+        if replace {
+            try await engine.load(url: local)
+        } else {
+            engine.stop()
+        }
+        let (returnedNormally, finishedAt) = await old.value
+        XCTAssertNotEqual(engine.loadEpoch, epoch)
+        XCTAssertEqual(engine.currentTrack?.url, replace ? local : nil)
+        if !replace {
+            XCTAssertEqual(engine.state, .idle)
+            XCTAssertTrue(engine.nextTracks.isEmpty)
+        }
+        // Measure late completion separately from stale state publication.
+        // A worker may finish even though its result was discarded by epoch.
+        let settleMS = (finishedAt - commandTime) * 1000
+        print("G0_HOST_PROBE_RESULT replace=\(replace) normalReturn=\(returnedNormally) settleMS=\(settleMS) requests=\(endpoint.snapshot().count)")
+    }
+}
+
+final class HostInterruptionTests: XCTestCase {
+    @MainActor
+    func testSystemResumeRestoresInterruptedPlayback() async throws {
+        try await observeInterruption(userPauses: false)
+    }
+
+    @MainActor
+    func testUserPauseOverridesSystemResume() async throws {
+        try await observeInterruption(userPauses: true)
+    }
+
+    @MainActor
+    private func observeInterruption(userPauses: Bool) async throws {
+        let file = try G0AsyncQueueTests.fixture(seconds: 8, marker: 375)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let engine = ApoloEngine(managesSystemMediaControls: false)
+        defer { engine.stop() }
+        try await engine.load(url: file)
+        XCTAssertEqual(engine.diagnostics.route, .libavcodec)
+        engine.play()
+        guard try await waitUntil({ engine.state == .playing && engine.currentTime > 0.1 }) else {
+            XCTFail("Playback did not start before interruption")
+            return
+        }
+
+        let epoch = engine.loadEpoch
+        post(.began)
+        guard try await waitUntil({ engine.state == .paused }) else {
+            XCTFail("Interruption did not pause playback")
+            return
+        }
+        let pausedAt = engine.currentTime
+        if userPauses { engine.pause() }
+        post(.ended, options: .shouldResume)
+
+        if userPauses {
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertEqual(engine.state, .paused)
+            XCTAssertLessThan(abs(engine.currentTime - pausedAt), 0.05)
+        } else {
+            let resumed = try await waitUntil({
+                engine.state == .playing && engine.currentTime > pausedAt + 0.1
+            })
+            XCTAssertTrue(resumed)
+        }
+        XCTAssertEqual(engine.currentTrack?.url, file)
+        XCTAssertEqual(engine.loadEpoch, epoch)
+        print("G0_HOST_INTERRUPTION_RESULT userPauses=\(userPauses) state=\(engine.state) sameEpoch=\(engine.loadEpoch == epoch)")
+    }
+
+    @MainActor
+    private func waitUntil(_ predicate: () -> Bool) async throws -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        while !predicate() && ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        return predicate()
+    }
+
+    @MainActor
+    private func post(
+        _ type: AVAudioSession.InterruptionType,
+        options: AVAudioSession.InterruptionOptions = []
+    ) {
+        NotificationCenter.default.post(
+            name: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            userInfo: [
+                AVAudioSessionInterruptionTypeKey: type.rawValue,
+                AVAudioSessionInterruptionOptionKey: options.rawValue
+            ]
+        )
+    }
+}
