@@ -364,37 +364,68 @@ final class G0FLACSeekMatrixTests: XCTestCase {
             let raw = try rawSeek(url: url, seconds: scenario.target, useAvSeekFrame: false)
             let engine = ApoloEngine(managesSystemMediaControls: false, managesAudioSession: false)
             defer { engine.stop() }
-            let primed = expectation(description: "First PCM reached the renderer")
-            primed.assertForOverFulfill = false
-            engine.setDiagnosticHandler { event in
-                if event.hasPrefix("renderer.firstPCM ") {
-                    primed.fulfill()
+            // Observe actual renderer callbacks, not merely the public loading state.
+            // Pause before awaiting PCM so a two-second fixture cannot finish
+            // while the simulator is still bringing up its audio device.
+            final class SeekTrace: @unchecked Sendable {
+                private let lock = NSLock()
+                private var firstPCM = false
+                func record(_ event: String) {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    if event.hasPrefix("renderer.firstPCM ") { firstPCM = true }
+                    print("G0_REAL_SEEK_EVENT ns=\(DispatchTime.now().uptimeNanoseconds) \(event)")
+                }
+                func hasFirstPCM() -> Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return firstPCM
                 }
             }
+            let trace = SeekTrace()
+            engine.setDiagnosticHandler { event in trace.record(event) }
+            defer { engine.setDiagnosticHandler(nil) }
+            func snapshot(_ phase: String) {
+                print("G0_REAL_SEEK_PHASE case=\(scenario.name) phase=\(phase) ns=\(DispatchTime.now().uptimeNanoseconds) epoch=\(engine.loadEpoch) state=\(engine.state) clock=\(engine.currentTime) elapsed=\(engine.elapsed) firstPCM=\(trace.hasFirstPCM())")
+            }
+            print("G0_REAL_SEEK_RAW case=\(scenario.name) raw=\(raw.code)")
+            XCTAssertEqual(raw.code < 0, scenario.rawFailure, "Independent raw demux control")
             try await engine.load(url: url)
             XCTAssertEqual(engine.diagnostics.route, .libavcodec)
-            await fulfillment(of: [primed], timeout: 3)
-            engine.setDiagnosticHandler(nil)
+            snapshot("loaded")
             engine.pause()
-            for _ in 0..<100 {
-                if engine.state == .paused { break }
+            snapshot("pauseRequested")
+            // Bounded observation, not a fixed sleep used as proof of readiness.
+            for _ in 0..<750 {
+                if trace.hasFirstPCM() && engine.state == .paused { break }
                 try await Task.sleep(for: .milliseconds(20))
             }
-            guard engine.state == .paused else {
-                XCTFail("Pause prerequisite failed")
+            snapshot("readiness")
+            guard trace.hasFirstPCM(), engine.state == .paused else {
+                XCTFail("Renderer/Pause prerequisite failed; no qualified seek observation")
                 continue
             }
-
             let epoch = engine.loadEpoch
+            let pausedClock = engine.currentTime
+            try await Task.sleep(for: .milliseconds(100))
             let before = engine.currentTime
             let beforeElapsed = engine.elapsed
+            snapshot("beforeSeek")
+            guard engine.state == .paused, engine.loadEpoch == epoch,
+                  engine.currentTrack?.url == url,
+                  abs(before - pausedClock) <= 1.0 / 44100.0 else {
+                XCTFail("Paused clock/epoch prerequisite failed; no qualified seek observation")
+                continue
+            }
             await engine.seek(to: scenario.target)
+            snapshot("seekReturned")
             for _ in 0..<100 {
                 if case .failed = engine.state { break }
                 if !scenario.rawFailure && engine.currentTime >= scenario.target { break }
                 try await Task.sleep(for: .milliseconds(20))
             }
             try await Task.sleep(for: .milliseconds(300))
+            snapshot("settled")
             let after = engine.currentTime
             let elapsed = engine.elapsed
             let failed: Bool
