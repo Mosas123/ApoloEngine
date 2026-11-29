@@ -86,11 +86,19 @@ final class B10AsyncReservationTests: XCTestCase {
         try FileManager.default.removeItem(at: gate)
         await firstTask.value
         let finalEpoch = engine.loadEpoch
+        let expectedReservations = (mode == "reverse" || mode == "reverseDuplicate") ? 2 : 1
         let completed = await wait {
             let events = trace.all()
-            guard let released = events.lastIndex(where: { $0.hasPrefix("g0.b10o.release ") }) else { return false }
-            guard let finish = events.lastIndex(where: { $0.hasPrefix("g0.b10o.fire ") && self.fields($0)["epoch"] == String(finalEpoch) }) else { return false }
-            return finish > released
+            let dispatches = events.filter { $0.hasPrefix("g0.b10o.queued ") }
+            let drops = events.filter { $0.hasPrefix("g0.b10o.drop ") }
+            guard dispatches.count + drops.count == expectedReservations else { return false }
+            let successes = events.filter { $0.hasPrefix("g0.b10o.success ") }
+            guard successes.count == dispatches.count else { return false }
+            let fires = events.filter { $0.hasPrefix("g0.b10o.fire ") && self.fields($0)["epoch"] == String(finalEpoch) }
+            if let last = successes.last, let id = self.fields(last)["id"] {
+                return fires.contains { self.fields($0)["id"] == id }
+            }
+            return !fires.isEmpty
         }
         XCTAssertTrue(completed)
         // Drain the callbacks dispatched to MainActor; record rather than assume acceptance.
