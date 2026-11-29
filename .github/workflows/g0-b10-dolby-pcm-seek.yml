@@ -1,0 +1,141 @@
+name: G0 B10 Dolby PCM seek audit
+
+on:
+  pull_request:
+    branches: [diag/g0-b10-async-prewarm-20261129]
+    paths:
+      - '.github/workflows/g0-b10-dolby-pcm-seek.yml'
+      - 'Tests/ApoloEngineTests/B10DolbyPCMSeekAuditTests.swift'
+
+concurrency:
+  group: apolo-b10-dolby-seek-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fixtures:
+    if: github.head_ref == 'diag/g0-b10-dolby-pcm-seek-20261129'
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - name: Generate synthetic conventional audio, never JOC
+        run: |
+          set -euo pipefail
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          mkdir -p B10DolbySeek
+          ffmpeg -version > B10DolbySeek/generator.txt
+          ffmpeg -hide_banner -loglevel error -f lavfi -i 'aevalsrc=0.1*sin(2*PI*220*t)|0.1*sin(2*PI*330*t)|0.1*sin(2*PI*440*t)|0.1*sin(2*PI*60*t)|0.1*sin(2*PI*550*t)|0.1*sin(2*PI*660*t):s=48000:d=10:c=5.1' -c:a eac3 -b:a 448k -y B10DolbySeek/eac3-surround.mp4
+          ffmpeg -hide_banner -loglevel error -f lavfi -i 'aevalsrc=0.1*sin(2*PI*440*t)|0.1*sin(2*PI*660*t):s=48000:d=10:c=stereo' -c:a eac3 -b:a 192k -y B10DolbySeek/eac3-stereo.mp4
+          ffmpeg -hide_banner -loglevel error -f lavfi -i 'aevalsrc=0.1*sin(2*PI*220*t)|0.1*sin(2*PI*330*t)|0.1*sin(2*PI*440*t)|0.1*sin(2*PI*60*t)|0.1*sin(2*PI*550*t)|0.1*sin(2*PI*660*t):s=48000:d=10:c=5.1' -c:a ac3 -b:a 448k -y B10DolbySeek/ac3-surround.mp4
+          cd B10DolbySeek
+          for file in *.mp4; do ffmpeg -hide_banner -loglevel error -i "$file" -map 0:a:0 -c copy -y "${file%.mp4}.mkv"; done
+          for file in *.mp4 *.mkv; do ffprobe -v error -show_streams -show_packets -show_data_hash sha256 -of json "$file" > "$file.json"; done
+          shasum -a 256 *.mp4 *.mkv > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: b10-dolby-seek-fixtures-${{ github.run_id }}
+          path: B10DolbySeek/
+          if-no-files-found: error
+
+  paired:
+    needs: fixtures
+    runs-on: macos-26
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        pin: [baseline, a1]
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: '26.6'
+      - uses: actions/download-artifact@v4
+        with:
+          name: b10-dolby-seek-fixtures-${{ github.run_id }}
+          path: Tests/ApoloEngineTests/Fixtures/G0/B10DolbySeek
+      - name: Verify same fixture bytes for both pins
+        run: |
+          cd Tests/ApoloEngineTests/Fixtures/G0/B10DolbySeek
+          shasum -a 256 -c SHA256SUMS
+      - name: Audit conventional Dolby PCM timeline and seek
+        env:
+          PIN: ${{ matrix.pin }}
+          TEST_RUNNER_APOLO_G0_LAB: '1'
+          TEST_RUNNER_APOLO_G0_B10_DOLBY_SEEK: '1'
+        run: |
+          set -euo pipefail
+          ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["name"].startswith("iPhone")))')
+          python3 scripts/g0_select_dependency.py "$PIN"
+          if [[ "$PIN" == baseline ]]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          p = Path("Package.swift")
+          text = p.read_text()
+          old = 'branch: "apolo-union"'
+          assert text.count(old) == 1
+          p.write_text(text.replace(old, 'revision: "c12701ebf9b51fab0940948dd630c22f041fcfe9"'))
+          PY
+          fi
+          git diff -- Package.swift | tee "b10-$PIN-pin.patch"
+          rc=0
+          xcodebuild test -scheme ApoloEngine \
+            -destination "platform=iOS Simulator,id=$ID" \
+            -derivedDataPath ".build/b10-$PIN" \
+            -resultBundlePath "b10-$PIN.xcresult" \
+            -only-testing:ApoloEngineTests/B10DolbyPCMSeekAuditTests \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee "b10-$PIN.log" || rc=$?
+          mkdir -p b10-attachments
+          xcrun xcresulttool export attachments --path "b10-$PIN.xcresult" --output-path b10-attachments
+          python3 - <<'PY'
+          import json, pathlib, math
+          rows = []
+          for p in pathlib.Path("b10-attachments").rglob("*"):
+              if not p.is_file() or p.stat().st_size > 1000000:
+                  continue
+              try:
+                  row = json.loads(p.read_text())
+              except (ValueError, UnicodeError):
+                  continue
+              if isinstance(row, dict) and row.get("schema") == "apolo.b10.dolbyseek.v1":
+                  rows.append(row)
+          rows.sort(key=lambda row: (row["container"], row["file"], row["kind"], row.get("index", -1)))
+          pathlib.Path("b10-results.json").write_text(json.dumps(rows, indent=2) + "\n")
+          files = ["eac3-stereo", "eac3-surround", "ac3-surround"]
+          expected = {(ext, file, i) for ext in ["mp4", "mkv"] for file in files for i in range(-1, 5)}
+          assert len(rows) == len(expected)
+          assert {(r["container"], r["file"], r.get("index", -1)) for r in rows} == expected
+          for r in rows:
+              assert r["channels"] == (2 if r["file"] == "eac3-stereo" else 6)
+              if r["kind"] == "linear":
+                  assert r["buffers"] > 0 and r["samples"] > 0
+              elif r["seekOK"]:
+                  assert r["matchedBuffers"] + r["unmatchedBuffers"] == r["buffers"]
+                  assert 0 <= r["exactValues"] <= r["comparedValues"]
+                  assert len(r["maxErrorByChannel"]) == len(r["rmsByChannel"]) == r["channels"]
+                  assert all(math.isfinite(v) and v >= 0 for v in r["maxErrorByChannel"] + r["rmsByChannel"])
+              else:
+                  assert r["error"]
+          # A seek or timeline mismatch is a diagnostic finding, not a harness failure.
+          print(json.dumps(rows, indent=2))
+          PY
+          if [[ "$rc" != 0 ]]; then exit "$rc"; fi
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: b10-dolby-seek-${{ matrix.pin }}-${{ github.run_id }}
+          path: |
+            b10-*.log
+            b10-*.txt
+            b10-*.patch
+            b10-results.json
+            b10-attachments/
+          if-no-files-found: warn
