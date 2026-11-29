@@ -91,7 +91,19 @@ jobs:
             -only-testing:ApoloEngineTests/B10AtmosEntryAuditTests \
             -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO \
             2>&1 | tee "b10-$PIN.log" || rc=$?
-          grep '^G0_B10_' "b10-$PIN.log" | tee "b10-$PIN-results.txt" || true
+          # Preserve the raw log; strip terminal escape sequences only in the extractor.
+          python3 - "$PIN" <<'PY'
+          import pathlib, re, sys
+          pin = sys.argv[1]
+          ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+          marker = re.compile(r"^G0_B10_(SIGNAL|BUFFER|ROUTE|HINT) ")
+          assert marker.match(ansi.sub("", "\x1b[0mG0_B10_BUFFER case=control"))
+          raw = pathlib.Path(f"b10-{pin}.log").read_text(errors="replace")
+          rows = [line for rawline in raw.splitlines()
+                  if marker.match(line := ansi.sub("", rawline))]
+          pathlib.Path(f"b10-{pin}-results.txt").write_text("".join(row + "\n" for row in rows))
+          print("\n".join(rows))
+          PY
           if [[ "$rc" != 0 ]]; then exit "$rc"; fi
           test "$(grep -c '^G0_B10_SIGNAL ' "b10-$PIN-results.txt")" = 6
           test "$(grep -c '^G0_B10_BUFFER ' "b10-$PIN-results.txt")" = 3
