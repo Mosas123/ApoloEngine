@@ -1,0 +1,158 @@
+name: G0 B10 native structured policy audit
+
+on:
+  pull_request:
+    branches: [diag/g0-b10-native-format-policy-20261129]
+    paths:
+      - '.github/workflows/g0-b10-native-structured.yml'
+      - 'Tests/ApoloEngineTests/B10NativeStructuredAuditTests.swift'
+
+concurrency:
+  group: apolo-b10-structured-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fixtures:
+    if: github.head_ref == 'diag/g0-b10-native-structured-20261129'
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - name: Generate synthetic conventional audio, never JOC
+        run: |
+          set -euo pipefail
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          mkdir -p B10Format
+          ffmpeg -version > B10Format/generator.txt
+          ffmpeg -hide_banner -loglevel error -f lavfi -i 'aevalsrc=0.1*sin(2*PI*220*t)|0.1*sin(2*PI*330*t)|0.1*sin(2*PI*440*t)|0.1*sin(2*PI*60*t)|0.1*sin(2*PI*550*t)|0.1*sin(2*PI*660*t):s=48000:d=10:c=5.1' -c:a eac3 -b:a 448k -y B10Format/eac3-surround.mp4
+          ffmpeg -hide_banner -loglevel error -f lavfi -i 'aevalsrc=0.1*sin(2*PI*440*t)|0.1*sin(2*PI*660*t):s=48000:d=10:c=stereo' -c:a aac -b:a 192k -y B10Format/aac-stereo.mp4
+          ffmpeg -hide_banner -loglevel error -i B10Format/eac3-surround.mp4 -c:a ac3 -b:a 448k -y B10Format/ac3-surround.mp4
+          cd B10Format
+          for file in *.mp4; do ffprobe -v error -show_streams -show_format -of json "$file" > "$file.json"; done
+          shasum -a 256 *.mp4 > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: b10-format-fixtures-${{ github.run_id }}
+          path: B10Format/
+          if-no-files-found: error
+
+  paired:
+    needs: fixtures
+    runs-on: macos-26
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        pin: [baseline, a1]
+        policy: [current, format, verifiedAAC]
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: '26.6'
+      - uses: actions/download-artifact@v4
+        with:
+          name: b10-format-fixtures-${{ github.run_id }}
+          path: Tests/ApoloEngineTests/Fixtures/G0/B10Format
+      - name: Verify same fixture bytes for both pins
+        run: |
+          cd Tests/ApoloEngineTests/Fixtures/G0/B10Format
+          shasum -a 256 -c SHA256SUMS
+      - name: Compare native load and queue audioMix
+        env:
+          PIN: ${{ matrix.pin }}
+          POLICY: ${{ matrix.policy }}
+          TEST_RUNNER_APOLO_G0_B10_POLICY: ${{ matrix.policy }}
+          TEST_RUNNER_APOLO_G0_LAB: '1'
+          TEST_RUNNER_APOLO_G0_B10_STRUCTURED: '1'
+        run: |
+          set -euo pipefail
+          ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["name"].startswith("iPhone")))')
+          python3 scripts/g0_select_dependency.py "$PIN"
+          if [[ "$PIN" == baseline ]]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          p = Path("Package.swift")
+          text = p.read_text()
+          old = 'branch: "apolo-union"'
+          assert text.count(old) == 1
+          p.write_text(text.replace(old, 'revision: "c12701ebf9b51fab0940948dd630c22f041fcfe9"'))
+          PY
+          fi
+          if [[ "$POLICY" != current ]]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path("Sources/ApoloEngine/AVPlayerHost.swift")
+          text = p.read_text()
+          old = "\n".join(["        observeEnd(of: item)", "        observeFailure(of: item)", "        if !(track.isAtmos || Self.isSpatialCompressed(track.sourceMIMEType)) {", "            attachTap(to: item, track: audioTrack)", "        }"])
+          new = "\n".join(["        let formats = try? await audioTrack.load(.formatDescriptions)", "        NotificationCenter.default.post(name: Notification.Name(\"ApoloB10AuditFormatBoundary\"), object: self)", "        guard generation == loadGeneration else { return }", "        let formatRequiresBypass = formats?.isEmpty != false || formats?.contains {", "            let subtype = CMFormatDescriptionGetMediaSubType($0)", "            return subtype == kAudioFormatAC3 || subtype == kAudioFormatEnhancedAC3", "        } == true", "        let verifiedAAC = formats?.isEmpty == false && formats?.allSatisfy { CMFormatDescriptionGetMediaSubType($0) == kAudioFormatMPEG4AAC } == true", "        observeEnd(of: item)", "        observeFailure(of: item)", "        if !formatRequiresBypass && (verifiedAAC || !(track.isAtmos || Self.isSpatialCompressed(track.sourceMIMEType))) {", "            attachTap(to: item, track: audioTrack)", "        }"])
+          if os.environ["POLICY"] == "format":
+              new = new.replace("verifiedAAC || ", "")
+              new = "\n".join(line for line in new.splitlines() if "let verifiedAAC =" not in line)
+          assert text.count(old) == 2
+          assert text.count("import AVFoundation\n") == 1
+          p.write_text(text.replace("import AVFoundation\n", "import AVFoundation\nimport AudioToolbox\nimport CoreMedia\n", 1).replace(old, new))
+          PY
+          fi
+          git diff -- Sources/ApoloEngine/AVPlayerHost.swift | tee "b10-$PIN-overlay.patch"
+          git diff -- Package.swift | tee "b10-$PIN-pin.patch"
+          rc=0
+          xcodebuild test -scheme ApoloEngine \
+            -destination "platform=iOS Simulator,id=$ID" \
+            -derivedDataPath ".build/b10-$PIN" \
+            -resultBundlePath "b10-$PIN-$POLICY.xcresult" \
+            -only-testing:ApoloEngineTests/B10NativeStructuredAuditTests \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee "b10-$PIN.log" || rc=$?
+          # Attachments are independent of the mixed xcodebuild stdout.
+          mkdir -p b10-attachments
+          xcrun xcresulttool export attachments --path "b10-$PIN-$POLICY.xcresult" --output-path b10-attachments
+          python3 - "$POLICY" <<'PY'
+          import json, pathlib, sys
+          policy = sys.argv[1]
+          rows = []
+          for p in pathlib.Path("b10-attachments").rglob("*"):
+              if not p.is_file() or p.stat().st_size > 1000000:
+                  continue
+              try:
+                  row = json.loads(p.read_text())
+              except (ValueError, UnicodeError):
+                  continue
+              if isinstance(row, dict) and row.get("schema") == "apolo.b10.structured.v1":
+                  rows.append(row)
+          rows.sort(key=lambda row: (row["phase"], row["case"]))
+          pathlib.Path("b10-results.json").write_text(json.dumps(rows, indent=2) + "\n")
+          cases = ["aac", "aacWrongMIME", "aacFlag", "noHint", "dolbyHint", "genericHint", "syntheticFlag", "ac3NoHint"]
+          if policy != "current":
+              cases.append("stopAtBoundary")
+          expected = {(phase, case) for phase in ["load", "enqueue"] for case in cases}
+          assert len(rows) == len(expected), (len(rows), len(expected))
+          assert {(row["phase"], row["case"]) for row in rows} == expected
+          for row in rows:
+              assert row["policy"] == policy
+              if row["case"] == "stopAtBoundary":
+                  assert row["items"] == 0 and row["generationMatch"] is True
+              else:
+                  assert row["tap"] == row["mix"] == row["expectedTap"]
+          print(json.dumps(rows, indent=2))
+          PY
+          if [[ "$rc" != 0 ]]; then exit "$rc"; fi
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: b10-format-${{ matrix.pin }}-${{ matrix.policy }}-${{ github.run_id }}
+          path: |
+            b10-*.log
+            b10-*.txt
+            b10-*.patch
+            b10-results.json
+            b10-attachments/
+          if-no-files-found: warn
