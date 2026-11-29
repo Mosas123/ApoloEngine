@@ -87,7 +87,8 @@ final class B10AsyncReservationTests: XCTestCase {
         await firstTask.value
         let finalEpoch = engine.loadEpoch
         let expectedReservations = (mode == "reverse" || mode == "reverseDuplicate") ? 2 : 1
-        let completed = await wait {
+        let completionStart = ProcessInfo.processInfo.systemUptime
+        let completed = await wait(60) {
             let events = trace.all()
             let dispatches = events.filter { $0.hasPrefix("g0.b10o.queued ") }
             let drops = events.filter { $0.hasPrefix("g0.b10o.drop ") }
@@ -100,6 +101,7 @@ final class B10AsyncReservationTests: XCTestCase {
             }
             return !fires.isEmpty
         }
+        let completionWaitSeconds = ProcessInfo.processInfo.systemUptime - completionStart
         XCTAssertTrue(completed)
         // Drain the callbacks dispatched to MainActor; record rather than assume acceptance.
         try? await Task.sleep(for: .milliseconds(300))
@@ -132,6 +134,7 @@ final class B10AsyncReservationTests: XCTestCase {
         row["case"] = mode
         row["gated"] = gated
         row["completed"] = completed
+        row["completionWaitSeconds"] = completionWaitSeconds
         row["initialEpoch"] = initialEpoch
         row["finalEpoch"] = finalEpoch
         row["reservedIDs"] = reserved.compactMap { $0["reservation"] }
