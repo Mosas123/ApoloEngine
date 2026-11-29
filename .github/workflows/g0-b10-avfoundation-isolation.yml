@@ -1,0 +1,177 @@
+name: G0 B10 AVFoundation isolation audit
+
+on:
+  pull_request:
+    branches: [diag/g0-b10-native-latency-20261129]
+    paths:
+      - '.github/workflows/g0-b10-avfoundation-isolation.yml'
+      - 'Tests/ApoloEngineTests/B10AVFoundationIsolationAuditTests.swift'
+
+concurrency:
+  group: apolo-b10-isolation-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fixtures:
+    if: github.head_ref == 'diag/g0-b10-avfoundation-isolation-20261129'
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - name: Generate synthetic conventional audio, never JOC
+        run: |
+          set -euo pipefail
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          mkdir -p B10Resilience
+          ffmpeg -version > B10Resilience/generator.txt
+          ffmpeg -hide_banner -loglevel error -f lavfi -i 'aevalsrc=0.1*sin(2*PI*220*t)|0.1*sin(2*PI*330*t)|0.1*sin(2*PI*440*t)|0.1*sin(2*PI*60*t)|0.1*sin(2*PI*550*t)|0.1*sin(2*PI*660*t):s=48000:d=10:c=5.1' -c:a eac3 -b:a 448k -y B10Resilience/eac3-surround.mp4
+          ffmpeg -hide_banner -loglevel error -f lavfi -i 'aevalsrc=0.1*sin(2*PI*440*t)|0.1*sin(2*PI*660*t):s=48000:d=10:c=stereo' -c:a aac -b:a 192k -y B10Resilience/aac-stereo.mp4
+          ffmpeg -hide_banner -loglevel error -i B10Resilience/eac3-surround.mp4 -c:a ac3 -b:a 448k -y B10Resilience/ac3-surround.mp4
+          ffmpeg -hide_banner -loglevel error -f lavfi -i 'aevalsrc=0.1*sin(2*PI*440*t)|0.1*sin(2*PI*660*t):s=44100:d=10:c=stereo' -c:a alac -y B10Resilience/alac-stereo.mp4
+          ffmpeg -hide_banner -loglevel error -f lavfi -i 'sine=frequency=440:sample_rate=44100:duration=10' -c:a aac -b:a 96k -y B10Resilience/aac-mono.mp4
+          cd B10Resilience
+          for file in *.mp4; do ffprobe -v error -show_streams -show_format -of json "$file" > "$file.json"; done
+          shasum -a 256 *.mp4 > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: b10-isolation-fixtures-${{ github.run_id }}
+          path: B10Resilience/
+          if-no-files-found: error
+
+  paired:
+    needs: fixtures
+    runs-on: macos-26
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        pin: [baseline, a1]
+        policy: [current]
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: '26.6'
+      - uses: actions/download-artifact@v4
+        with:
+          name: b10-isolation-fixtures-${{ github.run_id }}
+          path: Tests/ApoloEngineTests/Fixtures/G0/B10Resilience
+      - name: Verify same fixture bytes for both pins
+        run: |
+          cd Tests/ApoloEngineTests/Fixtures/G0/B10Resilience
+          shasum -a 256 -c SHA256SUMS
+      - name: Compare direct AVFoundation track reads and native host
+        env:
+          PIN: ${{ matrix.pin }}
+          POLICY: ${{ matrix.policy }}
+          TEST_RUNNER_APOLO_G0_B10_POLICY: ${{ matrix.policy }}
+          TEST_RUNNER_APOLO_G0_LAB: '1'
+          TEST_RUNNER_APOLO_G0_B10_ISOLATION: '1'
+        run: |
+          set -euo pipefail
+          ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["name"].startswith("iPhone")))')
+          python3 scripts/g0_select_dependency.py "$PIN"
+          if [[ "$PIN" == baseline ]]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          p = Path("Package.swift")
+          text = p.read_text()
+          old = 'branch: "apolo-union"'
+          assert text.count(old) == 1
+          p.write_text(text.replace(old, 'revision: "c12701ebf9b51fab0940948dd630c22f041fcfe9"'))
+          PY
+          fi
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path("Sources/ApoloEngine/AVPlayerHost.swift")
+          text = p.read_text()
+          field = "    private var wantsToPlay = false"
+          assert text.count(field) == 1
+          text = text.replace(field, field + "\n    private var b10AuditStart: UInt64 = 0\n    private(set) var b10AuditStages: [String: Double] = [:]\n    private func b10Mark(_ name: String) {\n        b10AuditStages[name] = Double(DispatchTime.now().uptimeNanoseconds - b10AuditStart) / 1_000_000\n    }")
+          def once(t, old, new):
+              assert t.count(old) == 1, old
+              return t.replace(old, new)
+          for method, following in [("    func load(track: ApoloTrack) async {", "\n    /// Native live streams"), ("    func enqueueNext(_ track: ApoloTrack) async {", "\n    func play()")]:
+              i = text.index(method)
+              j = text.index(following, i)
+              t = text[i:j]
+              t = once(t, method, method + "\n        b10AuditStart = DispatchTime.now().uptimeNanoseconds\n        b10AuditStages = [:]\n        b10Mark(\"entry\")\n        defer { b10Mark(\"return\") }")
+              t = once(t, "        let asset = makeAsset(track)", "        b10Mark(\"reset\")\n        let asset = makeAsset(track)\n        b10Mark(\"asset\")")
+              t = once(t, "        let item = AVPlayerItem(asset: asset)", "        let item = AVPlayerItem(asset: asset)\n        b10Mark(\"item\")")
+              t = once(t, "            .first\n        guard generation", "            .first\n        b10Mark(\"tracks\")\n        guard generation")
+              t = once(t, "        observeEnd(of: item)", "        b10Mark(\"format\")\n        observeEnd(of: item)")
+              t = once(t, "        observeFailure(of: item)", "        observeFailure(of: item)\n        b10Mark(\"observers\")")
+              t = once(t, "        player.insert(item, after:", "        b10Mark(\"tap\")\n        player.insert(item, after:")
+              insert = "        player.insert(item, after: nil)" if "load(track:" in method else "        player.insert(item, after: player.items().last)"
+              t = once(t, insert, insert + "\n        b10Mark(\"insert\")")
+              k = t.rfind("\n    }")
+              assert k >= 0
+              t = t[:k] + "\n        b10Mark(\"intent\")" + t[k:]
+              text = text[:i] + t + text[j:]
+          p.write_text(text)
+          PY
+          git diff -- Sources/ApoloEngine/AVPlayerHost.swift | tee "b10-$PIN-overlay.patch"
+          git diff -- Package.swift | tee "b10-$PIN-pin.patch"
+          rc=0
+          xcodebuild test -scheme ApoloEngine \
+            -destination "platform=iOS Simulator,id=$ID" \
+            -derivedDataPath ".build/b10-$PIN" \
+            -resultBundlePath "b10-$PIN-$POLICY.xcresult" \
+            -only-testing:ApoloEngineTests/B10AVFoundationIsolationAuditTests \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee "b10-$PIN.log" || rc=$?
+          # Attachments are independent of the mixed xcodebuild stdout.
+          mkdir -p b10-attachments
+          xcrun xcresulttool export attachments --path "b10-$PIN-$POLICY.xcresult" --output-path b10-attachments
+          python3 - "$POLICY" <<'PY'
+          import json, pathlib, sys
+          policy = sys.argv[1]
+          rows = []
+          for p in pathlib.Path("b10-attachments").rglob("*"):
+              if not p.is_file() or p.stat().st_size > 1000000:
+                  continue
+              try:
+                  row = json.loads(p.read_text())
+              except (ValueError, UnicodeError):
+                  continue
+              if isinstance(row, dict) and row.get("schema") == "apolo.b10.isolation.v1":
+                  rows.append(row)
+          rows.sort(key=lambda row: (row["file"], row["mode"], row["repetition"]))
+          pathlib.Path("b10-results.json").write_text(json.dumps(rows, indent=2) + "\n")
+          files = ["aac-stereo", "eac3-surround", "alac-stereo"]
+          modes = ["asset", "assetItem", "host"]
+          expected = {(file, mode, rep) for file in files for mode in modes for rep in range(4)}
+          assert len(rows) == len(expected), (len(rows), len(expected))
+          assert {(row["file"], row["mode"], row["repetition"]) for row in rows} == expected
+          for row in rows:
+              assert row["trackCount"] == 1
+              assert row["channels"] == (6 if row["file"] == "eac3-surround" else 2)
+              assert all(row[k] >= 0 for k in ["assetMs", "itemMs", "tracksMs"])
+              if row["mode"] == "host":
+                  assert row["hostMs"] >= row["tracksMs"]
+              else:
+                  assert row["hostMs"] == -1
+                  if row["mode"] == "asset":
+                      assert row["itemMs"] == 0
+          print(json.dumps(rows, indent=2))
+          PY
+          if [[ "$rc" != 0 ]]; then exit "$rc"; fi
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: b10-isolation-${{ matrix.pin }}-${{ matrix.policy }}-${{ github.run_id }}
+          path: |
+            b10-*.log
+            b10-*.txt
+            b10-*.patch
+            b10-results.json
+            b10-attachments/
+          if-no-files-found: warn
