@@ -145,7 +145,7 @@ jobs:
           assert s.count("let decoder = AudioDecoder()")==3
           s=s.replace("let decoder = AudioDecoder()","let decoder = self.g0AuditMakeDecoder()")
           # Test-only seam prevents renderer delivery; ownership commands remain real.
-          s=once(s,old,props+old+"\n        return\n        // Audit deliberately isolates the command/ownership path from renderer delivery.")
+          s=once(s,old,props+old+'\n        if ProcessInfo.processInfo.environment["APOLO_G0_B10_HOST_ADOPT"] == "1" { return }\n        // Audit deliberately isolates the command/ownership path from renderer delivery.')
           p.write_text(s)
           p=Path("Tests/ApoloEngineTests/B10HostAdoptLifecycleTests.swift")
           t=p.read_text()
