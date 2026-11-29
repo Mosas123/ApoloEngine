@@ -5935,7 +5935,7 @@ final class G0R15LoopbackServer: @unchecked Sendable {
         }
         listener.newConnectionHandler = { connection in
             connection.start(queue: queue)
-            Self.receive(connection, endpoint: endpoint, delayMS: delayMS, queue: queue, accumulated: Data())
+            Self.receive(connection, endpoint: endpoint, path: path, delayMS: delayMS, queue: queue, accumulated: Data())
         }
         listener.start(queue: queue)
         guard ready.wait(timeout: .now() + 5) == .success,
@@ -5953,7 +5953,7 @@ final class G0R15LoopbackServer: @unchecked Sendable {
     deinit { listener.cancel() }
 
     private static func receive(
-        _ connection: NWConnection, endpoint: G0R15EndpointState,
+        _ connection: NWConnection, endpoint: G0R15EndpointState, path: String,
         delayMS: Int, queue: DispatchQueue, accumulated: Data
     ) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) {
@@ -5965,9 +5965,9 @@ final class G0R15LoopbackServer: @unchecked Sendable {
                 guard let text = String(data: header.prefix(upTo: end.lowerBound), encoding: .utf8)
                 else { connection.cancel(); return }
                 let lines = text.components(separatedBy: "\r\n")
-                guard let first = lines.first, first.hasPrefix("GET /fixture.flac ")
+                guard let first = lines.first, first.hasPrefix("GET /\(path) ")
                 else { connection.cancel(); return }
-                var request = URLRequest(url: URL(string: "http://127.0.0.1/fixture.flac")!)
+                var request = URLRequest(url: URL(string: "http://127.0.0.1/\(path)")!)
                 for line in lines.dropFirst() {
                     let parts = line.split(separator: ":", maxSplits: 1)
                     if parts.count == 2 && parts[0].lowercased() == "range" {
@@ -5999,7 +5999,7 @@ final class G0R15LoopbackServer: @unchecked Sendable {
             } else if complete {
                 connection.cancel()
             } else {
-                Self.receive(connection, endpoint: endpoint, delayMS: delayMS, queue: queue, accumulated: header)
+                Self.receive(connection, endpoint: endpoint, path: path, delayMS: delayMS, queue: queue, accumulated: header)
             }
         }
     }
