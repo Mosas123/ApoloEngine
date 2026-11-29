@@ -201,7 +201,7 @@ jobs:
                       while FileManager.default.fileExists(atPath: gatePath), ProcessInfo.processInfo.systemUptime < deadline {
                           try? await Task.sleep(for: .milliseconds(10))
                       }
-                      diagnosticEvents.emit("g0.b10o.release reservation=\(track.g0Reservation)")
+                      diagnosticEvents.emit("g0.b10o.release reservation=\(track.g0Reservation) gateStillPresent=\(FileManager.default.fileExists(atPath: gatePath))")
                   }
                   diagnosticEvents.emit("g0.b10o.ready epoch=\(auditEpoch) reservation=\(track.g0Reservation)")
                   switch route {
@@ -245,6 +245,8 @@ jobs:
               if isinstance(r,dict) and r.get("schema")=="apolo.b10.async.v1":
                   rows.append(r)
           rows.sort(key=lambda r:r["case"])
+          pathlib.Path("b10-results.json").write_text(json.dumps(rows,indent=2)+"\n")
+          print(json.dumps(rows,indent=2),flush=True)
           assert len(rows)==6
           assert {r["case"] for r in rows}=={"reverse","reverseDuplicate","clear","replace","duplicateCallback","staleEpoch"}
           for r in rows:
@@ -262,8 +264,7 @@ jobs:
                   assert r["callbackIDs"]==["1","1"] and r["rejectedIDs"]==["1"]
                   assert r["injected"]==["duplicate" if r["case"]=="duplicateCallback" else "stale"]
                   assert not r["remaining"]
-          pathlib.Path("b10-results.json").write_text(json.dumps(rows,indent=2)+"\n")
-          print(json.dumps(rows,indent=2))
+
           PY
           if [[ "$rc" != 0 ]]; then exit "$rc"; fi
       - name: Preserve evidence
