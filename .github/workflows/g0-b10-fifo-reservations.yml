@@ -149,6 +149,8 @@ jobs:
                   diagnosticEvents.emit("g0.b10m.advance epoch=\(loadEpoch) track=\(track.url.lastPathComponent) reservation=\(track.g0Reservation)")''')
           s=once(s,"    private var queue = PlayQueue()","    private var queue = PlayQueue()\n    private var g0ReservationSequence: UInt64 = 0")
           s=once(s,"        queue.enqueue(track)\n\n        var prepared = track","        var track = track\n        g0ReservationSequence &+= 1\n        track.g0Reservation = g0ReservationSequence\n        queue.enqueue(track)\n\n        var prepared = track")
+          # Snapshot the mutable reservation before crossing the detached-task boundary.
+          s=once(s,"                info = try? await Task.detached(priority: .utility) {\n                    try MediaProbe.probe(\n                        url: track.url,\n                        httpHeaders: track.httpHeaders\n                    )\n                }.value","                let probeURL = track.url\n                let probeHeaders = track.httpHeaders\n                info = try? await Task.detached(priority: .utility) {\n                    try MediaProbe.probe(\n                        url: probeURL,\n                        httpHeaders: probeHeaders\n                    )\n                }.value")
           p.write_text(s)
           p=Path("Sources/ApoloEngine/Models.swift")
           s=p.read_text()
