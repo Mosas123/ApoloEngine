@@ -2,7 +2,7 @@ name: G0 B10 successor gain transaction
 
 on:
   pull_request:
-    branches: [diag/g0-b10-successor-transaction-20261129]
+    branches: [diag/g0-b10-host-adopt-lifecycle-20261129]
     paths:
       - '.github/workflows/g0-b10-successor-transaction.yml'
       - 'Tests/ApoloEngineTests/B10SuccessorTransactionTests.swift'
