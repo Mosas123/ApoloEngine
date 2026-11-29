@@ -3,7 +3,7 @@ name: G0 Lossy seek over HTTP
 on:
   pull_request:
     branches: [diag/g0-lossy-renderer-20261128]
-    paths: [".github/workflows/g0-4b10777-aac-effective-boundaries.yml", "Tests/ApoloEngineTests/G0AAC44BoundariesTests.swift"]
+    paths: [".github/workflows/g0-4b10777-aac-effective-boundaries.yml", "Tests/ApoloEngineTests/G0AAC44BoundariesTests.swift", "Tests/ApoloEngineTests/G0FLACSeekMatrixTests.swift"]
 
 permissions:
   contents: read
