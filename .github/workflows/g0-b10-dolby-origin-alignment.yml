@@ -1,0 +1,228 @@
+name: G0 B10 Dolby origin and PCM alignment audit
+
+on:
+  pull_request:
+    branches: [diag/g0-b10-dolby-guardrails-20261129]
+    paths:
+      - '.github/workflows/g0-b10-dolby-origin-alignment.yml'
+      - 'Tests/ApoloEngineTests/B10DolbyOriginAlignmentAuditTests.swift'
+
+concurrency:
+  group: apolo-b10-dolby-origin-alignment-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fixtures:
+    if: github.head_ref == 'diag/g0-b10-dolby-origin-alignment-20261129'
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - name: Generate synthetic conventional audio, never JOC
+        run: |
+          set -euo pipefail
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          mkdir -p B10DolbyOriginAlignment
+          ffmpeg -version > B10DolbyOriginAlignment/generator.txt
+          for n in 48000 48896 48944; do
+            ffmpeg -hide_banner -loglevel error -f lavfi -i 'aevalsrc=0.08*sin(2*PI*(220*t+71*t*t))|0.07*sin(2*PI*(330*t+51*t*t))|0.06*sin(2*PI*(440*t+31*t*t))|0.05*sin(2*PI*60*t)|0.08*sin(2*PI*(550*t+13*t*t))|0.07*sin(2*PI*(660*t+17*t*t)):s=48000:d=2:c=5.1' -af "atrim=end_sample=$n" -c:a eac3 -b:a 448k -movie_timescale 48000 -y "B10DolbyOriginAlignment/eac3-surround-$n.mp4"
+            ffmpeg -hide_banner -loglevel error -f lavfi -i 'aevalsrc=0.08*sin(2*PI*(440*t+71*t*t))|0.07*sin(2*PI*(660*t+51*t*t)):s=48000:d=2:c=stereo' -af "atrim=end_sample=$n" -c:a eac3 -b:a 192k -movie_timescale 48000 -y "B10DolbyOriginAlignment/eac3-stereo-$n.mp4"
+            ffmpeg -hide_banner -loglevel error -f lavfi -i 'aevalsrc=0.08*sin(2*PI*(220*t+71*t*t))|0.07*sin(2*PI*(330*t+51*t*t))|0.06*sin(2*PI*(440*t+31*t*t))|0.05*sin(2*PI*60*t)|0.08*sin(2*PI*(550*t+13*t*t))|0.07*sin(2*PI*(660*t+17*t*t)):s=48000:d=2:c=5.1' -af "atrim=end_sample=$n" -c:a ac3 -b:a 448k -movie_timescale 48000 -y "B10DolbyOriginAlignment/ac3-surround-$n.mp4"
+          done
+          cd B10DolbyOriginAlignment
+          for file in *.mp4; do ffmpeg -hide_banner -loglevel error -i "$file" -map 0:a:0 -c copy -y "${file%.mp4}.mkv"; done
+          for file in *.mp4 *.mkv; do ffprobe -v error -show_streams -show_packets -show_data_hash sha256 -of json "$file" > "$file.json"; done
+          shasum -a 256 *.mp4 *.mkv > SHA256SUMS
+          python3 - <<'PY'
+          import json, pathlib
+          for name in [f"{codec}-{n}" for codec in ["ac3-surround", "eac3-stereo", "eac3-surround"] for n in [48000,48896,48944]]:
+              a,b = [json.loads(pathlib.Path(f"{name}.{ext}.json").read_text()) for ext in ["mp4","mkv"]]
+              pa,pb = a["packets"],b["packets"]
+              ha,hb = [[p["data_hash"] for p in q] for q in [pa,pb]]
+              assert ha == hb, (name, len(ha), len(hb))
+              print(json.dumps({"fixture":name,"packetHashesIdentical":True,"packets":len(ha),"mp4First":pa[0],"mp4Last":pa[-1],"mkvFirst":pb[0],"mkvLast":pb[-1]},sort_keys=True))
+          PY
+          # Keep the original direct-encode fixtures; trace a parallel source
+          # path through explicit PCM, elementary stream, and a padded control.
+          mkdir -p origin
+          python3 - <<'PY'
+          import hashlib, json, pathlib, subprocess
+          root = pathlib.Path("origin")
+          surround = "aevalsrc=0.08*sin(2*PI*(220*t+71*t*t))|0.07*sin(2*PI*(330*t+51*t*t))|0.06*sin(2*PI*(440*t+31*t*t))|0.05*sin(2*PI*60*t)|0.08*sin(2*PI*(550*t+13*t*t))|0.07*sin(2*PI*(660*t+17*t*t)):s=48000:d=2:c=5.1"
+          stereo = "aevalsrc=0.08*sin(2*PI*(440*t+71*t*t))|0.07*sin(2*PI*(660*t+51*t*t)):s=48000:d=2:c=stereo"
+          def ff(*args):
+              return subprocess.check_output(["ffmpeg","-hide_banner","-loglevel","error",*map(str,args)])
+          def probe(p):
+              return json.loads(subprocess.check_output(["ffprobe","-v","error","-show_streams","-show_packets","-show_data_hash","sha256","-of","json",str(p)]))
+          def decode(p, ch):
+              data = ff("-i",p,"-map","0:a:0","-c:a","pcm_f32le","-f","f32le","-")
+              assert len(data) % (4*ch) == 0
+              return len(data)//(4*ch)
+          def info(p, ch):
+              q = probe(p)
+              packets = q["packets"]
+              hashes = [v["data_hash"] for v in packets]
+              return {"packets":len(packets),"payloadDigest":hashlib.sha256("\n".join(hashes).encode()).hexdigest(),
+                      "stream":q["streams"][0],"first":packets[0],"last":packets[-1],"decodedSamples":decode(p,ch)}
+          rows = []
+          for profile,codec,ch,bitrate,signal in [("ac3-surround","ac3",6,"448k",surround),("eac3-stereo","eac3",2,"192k",stereo),("eac3-surround","eac3",6,"448k",surround)]:
+              for n in [48000,48896,48944]:
+                  name = f"{profile}-{n}"
+                  wav = root/f"{name}.wav"
+                  ff("-f","lavfi","-i",signal,"-af",f"atrim=end_sample={n}","-c:a","pcm_f32le","-y",wav)
+                  source = decode(wav,ch)
+                  assert source == n, (name,source,n)
+                  raw = root/f"{name}.{codec}"
+                  mp4 = root/f"{name}.mp4"
+                  padded = root/f"{name}-padded.{codec}"
+                  paddedCount = ((n+1535)//1536+1)*1536
+                  ff("-i",wav,"-c:a",codec,"-b:a",bitrate,"-f",codec,"-y",raw)
+                  ff("-i",wav,"-c:a",codec,"-b:a",bitrate,"-movie_timescale","48000","-y",mp4)
+                  ff("-i",wav,"-af",f"apad=whole_len={paddedCount}","-c:a",codec,"-b:a",bitrate,"-f",codec,"-y",padded)
+                  row = {"schema":"apolo.b10.dolbyorigin.source.v1","file":profile,"length":n,"channels":ch,
+                         "sourceSamples":source,"paddedInputSamples":paddedCount,
+                         "directMP4":info(pathlib.Path(f"{name}.mp4"),ch),
+                         "directMKV":info(pathlib.Path(f"{name}.mkv"),ch),
+                         "wavMP4":info(mp4,ch),"elementary":info(raw,ch),"paddedElementary":info(padded,ch)}
+                  rows.append(row)
+                  print(json.dumps(row,sort_keys=True))
+          (root/"source-evidence.json").write_text(json.dumps(rows,indent=2)+"\n")
+          PY
+          # Source evidence is archived but not copied into the Swift bundle.
+          (cd origin && shasum -a 256 *.wav *.mp4 *.ac3 *.eac3 source-evidence.json > SHA256SUMS)
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: b10-dolby-origin-alignment-fixtures-${{ github.run_id }}
+          path: B10DolbyOriginAlignment/
+          if-no-files-found: error
+
+  paired:
+    needs: fixtures
+    runs-on: macos-26
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        pin: [baseline, a1]
+        ramp: [normal, disabled]
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: '26.6'
+      - uses: actions/download-artifact@v4
+        with:
+          name: b10-dolby-origin-alignment-fixtures-${{ github.run_id }}
+          path: Tests/ApoloEngineTests/Fixtures/G0/B10DolbyOriginAlignment
+      - name: Verify same fixture bytes for both pins
+        run: |
+          cd Tests/ApoloEngineTests/Fixtures/G0/B10DolbyOriginAlignment
+          shasum -a 256 -c SHA256SUMS
+          rm -rf origin
+      - name: Audit PCM timestamp and ordinal alignment
+        env:
+          PIN: ${{ matrix.pin }}
+          RAMP: ${{ matrix.ramp }}
+          TEST_RUNNER_APOLO_G0_LAB: '1'
+          TEST_RUNNER_APOLO_G0_B10_DOLBY_ORIGIN: '1'
+        run: |
+          set -euo pipefail
+          ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["name"].startswith("iPhone")))')
+          python3 scripts/g0_select_dependency.py "$PIN"
+          if [[ "$PIN" == baseline ]]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          p = Path("Package.swift")
+          text = p.read_text()
+          old = 'branch: "apolo-union"'
+          assert text.count(old) == 1
+          p.write_text(text.replace(old, 'revision: "c12701ebf9b51fab0940948dd630c22f041fcfe9"'))
+          PY
+          fi
+          if [[ "$RAMP" == disabled ]]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          p = Path("Sources/ApoloEngine/AudioDecoder.swift")
+          text = p.read_text()
+          old = "seekRampFrames = SeekTransientRamp.frameCount(sampleRate: sampleRate)"
+          assert text.count(old) == 1
+          p.write_text(text.replace(old, "seekRampFrames = 0"))
+          PY
+          fi
+          git diff -- Sources/ApoloEngine/AudioDecoder.swift > b10-ramp.patch
+          if [[ "$RAMP" == disabled ]]; then test -s b10-ramp.patch; else test ! -s b10-ramp.patch; fi
+          git diff -- Package.swift | tee "b10-$PIN-pin.patch"
+          rc=0
+          xcodebuild test -scheme ApoloEngine \
+            -destination "platform=iOS Simulator,id=$ID" \
+            -derivedDataPath ".build/b10-$PIN" \
+            -resultBundlePath "b10-$PIN.xcresult" \
+            -only-testing:ApoloEngineTests/B10DolbyOriginAlignmentAuditTests \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee "b10-$PIN.log" || rc=$?
+          mkdir -p b10-attachments
+          xcrun xcresulttool export attachments --path "b10-$PIN.xcresult" --output-path b10-attachments
+          python3 - <<'PY'
+          import json, pathlib, math
+          rows = []
+          for p in pathlib.Path("b10-attachments").rglob("*"):
+              if not p.is_file() or p.stat().st_size > 1000000:
+                  continue
+              try:
+                  row = json.loads(p.read_text())
+              except (ValueError, UnicodeError):
+                  continue
+              if isinstance(row, dict) and row.get("schema") == "apolo.b10.dolbyorigin.v1":
+                  rows.append(row)
+          rows.sort(key=lambda r: (r["container"], r["file"], r["length"], r["kind"]))
+          pathlib.Path("b10-results.json").write_text(json.dumps(rows, indent=2) + "\n")
+          expected = {(ext,f,n,k) for ext in ["mp4","mkv"] for f in ["ac3-surround","eac3-stereo","eac3-surround"] for n in [48000,48896,48944] for k in ["linear","freshLinear","negativeStart","zeroStart"]}
+          assert len(rows) == len(expected) == 72
+          assert {(r["container"],r["file"],r["length"],r["kind"]) for r in rows} == expected
+          for r in rows:
+              ch = r["channels"]
+              assert ch == (2 if r["file"] == "eac3-stereo" else 6)
+              if r["kind"] == "linear":
+                  assert set(r["rejected"]) == {"missing","untrusted","zero","tooLong","excessTrim","interiorGap"}
+                  assert r["rawSamples"] - r["trimmed"] == r["effectiveSamples"]
+                  if r["accepted"]:
+                      assert r["firstPTS"] == r["projectedGap"] == 0
+                      assert r["endPTS"] == r["effectiveSamples"]
+                  else:
+                      assert r["trimmed"] == 0 and r["projectedGap"] == r["rawGap"]
+              else:
+                  for k in ["timestampFirst","timestampLater","ordinalFirst","ordinalLater"]:
+                      q = r[k]
+                      assert 0 <= q["different"] <= q["compared"]
+                      assert (q["peak"] is None) if q["compared"] == 0 else (math.isfinite(q["peak"]) and q["peak"] >= 0)
+                  count = r["timestampFirst"]["compared"] + r["timestampLater"]["compared"]
+                  assert count % ch == 0
+                  assert r["referenceSamples"] == sum(f["count"] for f in r["referenceFrames"])
+                  assert r["actualSamples"] == sum(f["count"] for f in r["actualFrames"])
+                  assert r["referenceUnmatchedSamples"] == r["referenceSamples"] - count//ch >= 0
+                  assert r["actualUnmatchedSamples"] == r["actualSamples"] - count//ch >= 0
+                  if r["kind"] == "freshLinear":
+                      assert count == r["referenceSamples"]*ch > 0
+                      assert r["timestampFirst"]["different"] == r["timestampLater"]["different"] == 0
+          # Seek coverage and errors are observational; null is not zero error.
+          print(json.dumps(rows, indent=2))
+          PY
+          if [[ "$rc" != 0 ]]; then exit "$rc"; fi
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: b10-dolby-origin-alignment-${{ matrix.pin }}-${{ matrix.ramp }}-${{ github.run_id }}
+          path: |
+            b10-*.log
+            b10-*.txt
+            b10-*.patch
+            b10-results.json
+            b10-attachments/
+          if-no-files-found: warn
