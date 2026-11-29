@@ -317,6 +317,76 @@ final class G0AAC44BoundariesTests: XCTestCase {
         }
     }
 
+    private func verifySeekProtection(file: URL) throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playback)
+        try session.setActive(true)
+        defer { try? session.setActive(false) }
+
+        let events = RendererEvents()
+        let diagnostics = AudioDiagnostics()
+        diagnostics.setHandler { event in
+            if event.hasPrefix("renderer.seek ") || event.hasPrefix("renderer.firstPCM ") {
+                events.add(event)
+            }
+        }
+        let host = LibavcodecAudioHost(
+            onState: { state, epoch in
+                if epoch == 41 && state == .paused { events.add("paused") }
+                if state == .finished { events.add("finished \(epoch)") }
+                if case .failed(let detail) = state { events.add("failed \(epoch) \(detail)") }
+            },
+            onTime: { _, _ in },
+            onTrackChange: { _, epoch in events.add("switched \(epoch)") },
+            diagnostics: diagnostics
+        )
+        defer { host.stop() }
+
+        func waitFor(_ condition: () -> Bool) -> Bool {
+            let deadline = ProcessInfo.processInfo.systemUptime + 5
+            while !condition() && ProcessInfo.processInfo.systemUptime < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+            return condition()
+        }
+
+        host.load(url: file, httpHeaders: [:], epoch: 41)
+        try require(waitFor { host.currentTime > 0.1 }, "seek protection initial clock")
+        host.pause()
+        try require(waitFor { events.snapshot().contains("paused") }, "seek protection pause")
+
+        // Submit back-to-back commands before polling the renderer.
+        host.seek(to: 7.75)
+        host.seek(to: 2)
+        host.seek(to: 4)
+        try require(waitFor {
+            events.snapshot().contains {
+                guard $0.hasPrefix("renderer.firstPCM epoch=41 "), $0.contains("wantsPlay=false"),
+                      let field = $0.split(separator: " ").first(where: { $0.hasPrefix("pts=") }),
+                      let pts = Double(field.dropFirst(4)) else { return false }
+                return abs(pts - 4) < 0.15
+            } && abs(host.currentTime - 4) < 0.15
+        }, "last seek did not settle while paused")
+        let pausedClock = host.currentTime
+        RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+        let stillPaused = abs(host.currentTime - pausedClock) < 0.05
+        try require(stillPaused, "seek advanced paused clock")
+
+        host.play()
+        try require(waitFor { host.currentTime >= pausedClock + 0.15 }, "seek did not resume")
+        host.load(url: file, httpHeaders: [:], epoch: 42)
+        try require(waitFor {
+            events.snapshot().contains { $0.hasPrefix("renderer.firstPCM epoch=42 ") }
+        }, "replacement source did not prime")
+        let snapshot = events.snapshot()
+        let wantsPause = snapshot.filter { $0.hasPrefix("renderer.seek epoch=41 ") }
+        try require(wantsPause.count == 3 && wantsPause.allSatisfy { $0.contains("wantsPlay=false") },
+                    "seek lost paused intent")
+        try require(!snapshot.contains { $0.hasPrefix("finished ") || $0.hasPrefix("failed ") ||
+                                      $0.hasPrefix("switched ") }, "unexpected stale or terminal callback")
+        print("G0_SEEK_PROTECTION_RESULT seeks=3 paused=true resumed=true replacementEpoch=42")
+    }
+
     private func run(_ key:String,_ profile:String) throws {
         let scenario=key+profile
         let env=ProcessInfo.processInfo.environment
@@ -332,6 +402,13 @@ final class G0AAC44BoundariesTests: XCTestCase {
         let url=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+(key.hasPrefix("AAC") ? ".m4a":".opus"))
         try data.write(to:url)
         defer{try? FileManager.default.removeItem(at:url)}
+        if env["APOLO_G0_SEEK_PROTECTION_ONLY"] == "1" {
+            try require(profile == "Edges" && ((key == "AAC" && mode == "autoAAC") ||
+                                               (key == "OPUS" && mode == "autoOpus")),
+                        "seek protection fixture or mode")
+            try verifySeekProtection(file: url)
+            return
+        }
         let linear=configured()
         defer{linear.close()}
         try linear.open(url:url,httpHeaders:[:])

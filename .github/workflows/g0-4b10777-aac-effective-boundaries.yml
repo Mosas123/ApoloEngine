@@ -1,8 +1,8 @@
-name: G0 Lossy seek over HTTP
+name: G0 Lossy seek protection
 
 on:
   pull_request:
-    branches: [diag/g0-lossy-renderer-20261128]
+    branches: [diag/g0-lossy-http-seek-20261128]
     paths: [".github/workflows/g0-4b10777-aac-effective-boundaries.yml", "Tests/ApoloEngineTests/G0AAC44BoundariesTests.swift", "Tests/ApoloEngineTests/G0FLACSeekMatrixTests.swift"]
 
 permissions:
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   paired:
-    if: github.head_ref == 'diag/g0-lossy-http-seek-20261128'
+    if: github.head_ref == 'diag/g0-seek-protection-20261128'
     runs-on: macos-26
     timeout-minutes: 180
     steps:
@@ -28,6 +28,7 @@ jobs:
         shell: bash
         env:
           TEST_RUNNER_APOLO_G0_LAB: "1"
+          TEST_RUNNER_APOLO_G0_SEEK_PROTECTION_ONLY: "1"
           TEST_RUNNER_APOLO_G0_AAC44_BOUNDARIES_ORACLE: "1"
         run: |
           set -euo pipefail
@@ -243,7 +244,7 @@ jobs:
           done
           git restore -- Package.swift Sources/ApoloEngine
           failed=0
-          profiles=(AACEdges AACRepeatedTail AACAfterEOF AAC44MonoEdges AAC44MonoRepeatedTail AAC44MonoAfterEOF AAC44StereoEdges AAC44StereoRepeatedTail AAC44StereoAfterEOF AAC44MonoTailAEdges AAC44MonoTailARepeatedTail AAC44MonoTailAAfterEOF AAC44StereoTailBEdges AAC44StereoTailBRepeatedTail AAC44StereoTailBAfterEOF AAC48MonoEdges AAC48MonoRepeatedTail AAC48MonoAfterEOF OPUSEdges OPUSRepeatedTail OPUSAfterEOF OPUS20MonoEdges OPUS20MonoRepeatedTail OPUS20MonoAfterEOF OPUS10StereoEdges OPUS10StereoRepeatedTail OPUS10StereoAfterEOF OPUS40MonoEdges OPUS40MonoRepeatedTail OPUS40MonoAfterEOF)
+          profiles=(AACEdges OPUSEdges)
           index=0
           # Baseline order then reverse for A1, isolated xctestrun invocations.
           for variant in baseline a1; do
@@ -285,158 +286,25 @@ jobs:
             done
           done
           python3 - <<'PY' 2>&1 | tee g0-4b10777-control-comparison.txt
-          import pathlib,re,collections
-          paths=sorted(pathlib.Path(".").glob("g0-4b10777-[0-9][0-9][0-9]-*-output.log"))
-          assert len(paths)==132,len(paths)
-          pids=set(); pairs={}; observations=0; stats=collections.defaultdict(collections.Counter); hashes=collections.defaultdict(set)
-          def fields(s): return dict(re.findall(r"(\w+)=(\S+)",s))
+          from pathlib import Path
+          import re
+          paths=sorted(Path(".").glob("g0-4b10777-[0-9][0-9][0-9]-*-output.log"))
+          expected={
+              (pin, mode, profile)
+              for pin in ("baseline", "a1")
+              for mode, profile in (("autoAAC", "AACEdges"), ("autoOpus", "OPUSEdges"))
+          }
+          seen=set()
           for path in paths:
+              pin, mode, profile=path.name.split("-")[3:6]
+              case=(pin, mode, profile)
+              assert case in expected and case not in seen,path.name
               log=path.read_text(errors="replace")
-              proc=re.findall(r"G0_4B10777_PROCESS (.*)",log)
-              assert len(proc)==1,(path.name,proc)
-              p=fields(proc[0]);pid,key,fixture,mode=p["pid"],p["scenario"],p["fixture"],p["mode"]
-              pin=path.name.split("-")[3]
-              assert pin in ("baseline","a1") and pid not in pids and key in path.name and "-"+mode+"-" in path.name
-              pids.add(pid)
-              tagged=p["tagged"]=="true"
-              assert not tagged and mode in (("autoAAC","fresh192","freshAll","fromStart") if fixture.startswith("AAC44") else ("autoAAC",) if fixture.startswith("AAC") else ("autoOpus",))
-              renderer_expected=key.endswith("Edges") and mode in ("autoAAC","autoOpus")
-              http=[fields(x) for x in re.findall(r"G0_HTTP_SEEK_RESULT (.*)",log)]
-              assert len(http)==(2 if renderer_expected else 0),path.name
-              if renderer_expected:
-                  assert [x["status"] for x in http]==["206","200"],path.name
-                  assert all(x["seeks"]=="4" and x["buffers"]=="16" for x in http),path.name
-                  print("G0_HTTP_SEEK_PAIRED",pin,fixture,http)
-                  start=log.index("G0_HTTP_SEEK_BEGIN")
-                  finish=log.index("G0_HTTP_SEEK_END",start)
-                  log=log[:start]+log[finish:]
-              renderer=re.findall(r"G0_LOSSY_RENDERER_RESULT (.*)",log)
-              assert len(renderer)==int(renderer_expected),path.name
-              if renderer_expected:
-                  data=fields(renderer[0])
-                  assert data["switches"]==data["finishes"]=="1",path.name
-                  start=log.index("G0_LOSSY_RENDERER_BEGIN")
-                  finish=log.index("G0_LOSSY_RENDERER_END",start)
-                  log=log[:start]+log[finish:]
-              runtime=re.findall(r"G0_4B10778_LINEAR (.*)",log)
-              limits=[fields(x) for x in re.findall(r"G0_4B10778_LIMIT (.*)",log)]
-              runtime_expected=fixture.startswith("AAC") and key.endswith("Edges")
-              assert len(runtime)==int(runtime_expected),path.name
-              if runtime_expected:
-                  sample=fields(runtime[0])
-                  end=int(sample["end"])
-                  assert int(sample["frames"])==end,path.name
-                  assert len(limits)==(3 if mode in ("freshAll","fromStart") else 0),path.name
-                  if limits:
-                      assert [(int(x["target"])-end,int(x["frames"])) for x in limits]==[(-1,1),(0,0),(1,0)],path.name
-                      assert all(int(x["end"])==end for x in limits),path.name
-                  # Runtime verification runs between the tail candidate and the original observations.
-                  start=log.index("G0_4B10778_BEGIN")
-                  finish=log.index("G0_4B10778_END",start)
-                  log=log[:start]+log[finish:]
-              else:
-                  assert not limits,path.name
-              obs=re.findall(r"G0_4B10777_OBSERVATION (.*)",log)
-              cs=re.findall(r"G0_4B10777_CONTROL (.*)",log)
-              demux=re.findall(r"G0_4B10777_DEMUX (.*)",log)
-              linear=re.findall(r"G0_4B10777_LINEAR (.*)",log)
-              cap=re.findall(r"G0_4B10777_RAMP_CAPTURE (.*)",log)
-              reset=re.findall(r"G0_4B10777_CODEC_RESET (.*)",log)
-              ids=re.findall(r"G0_4B10777_PACKET_ID (.*)",log)
-              assert ids,path.name
-              assert all(len(fields(x)["sha"])==64 for x in ids),path.name
-              fresh=re.findall(r"G0_4B10777_FRESH (.*)",log)
-              model=re.findall(r"G0_4B10777_MODEL (.*)",log)
-              auto=re.findall(r"G0_4B10777_AUTONOMOUS (.*)",log)
-              tail=re.findall(r"G0_4B10777_TAIL (.*)",log)
-              history=re.findall(r"G0_4B10777_HISTORY (.*)",log)
-              effective=re.findall(r"G0_4B10777_EFFECTIVE (.*)",log)
-              assert len(effective)==1 and fields(effective[0])["negativeControls"]=="true",path.name
-              ef=fields(effective[0])
-              if fixture in ("AAC","AAC48Mono"): assert ef["hostMatch"]=="true" and ef["removed"]=="0",path.name
-              if fixture.startswith("OPUS"): assert ef["eligible"]=="false",path.name
-              assert len(tail)==1,path.name
-              tf=fields(tail[0]);assert tf["packetPTS"] and tf["framePTS"] and tf["hostLastDuration"],path.name
-              assert len(model)==1,path.name
-              mf=fields(model[0])
-              assert mf["eligible"] in ("true","false") and mf["negativeRejected"]=="true",path.name
-              assert int(mf["checked"])>0 if mf["eligible"]=="true" else int(mf["checked"])==0,path.name
-              if fixture in ("AAC","OPUS"): assert mf["eligible"]=="true" and mf["mismatch"]=="0",path.name
-              count=7 if key.endswith("Edges") else (8 if fixture.startswith("AAC44") else 5) if key.endswith("RepeatedTail") else 1
-              rejected=mode!="fromStart" and mf["eligible"]=="false"
-              projection=re.findall(r"G0_4B10777_PROJECTION (.*)",log)
-              projected_linear=re.findall(r"G0_4B10777_PROJECTED_LINEAR (.*)",log)
-              is44=fixture.startswith("AAC44")
-              assert len(projection)==(count if is44 else 0) and len(projected_linear)==int(is44),path.name
-              if is44:
-                  pl=fields(projected_linear[0]); assert int(pl["frames"])==int(ef["candidate"])==int(ef["hostFrames"]) and int(pl["raw"])-int(pl["frames"])==int(pl["removed"]),path.name
-                  assert len(pl["sha"])==64,path.name
-              assert len(obs)==count and len(demux)==(0 if rejected else count) and len(cs)==len(linear)==1 and "metadataOff=true" in cs[0],path.name
-              assert len(fresh)==(count if mode=="fromStart" else 0)
-              assert len(auto)==len(history)==(count if mode!="fromStart" and not rejected else 0),path.name
-              assert len(reset)==(0 if mode=="fromStart" or rejected else count),path.name
-              assert all(fields(x)["mode"]==("fresh" if mode in ("autoAAC","fresh48","fresh96","fresh192","freshAll") else "flush") for x in reset),path.name
-              lin=fields(linear[0]);assert int(lin["shiftMismatch"])>0
-              if fixture in ("AAC","OPUS"): assert lin["certifiedMap"]=="true"
-              hashes[(pin,fixture)].add(lin["pcmSHA256"])
-              assert lin["normalized"]==lin["eligible"]==str(tagged).lower()
-              if fixture in ("AAC","OPUS"): assert lin["rawEligible"]==lin["rawMap"]==str(not tagged).lower()
-              c=stats[(pin,fixture,mode)]
-              c["processes"]+=1
-              c["modelEligible"]+=int(mf["eligible"]=="true");c["modelChecked"]+=int(mf["checked"]);c["modelMismatch"]+=int(mf["mismatch"])
-              for i,line in enumerate(obs,1):
-                  f=fields(line)
-                  if rejected:
-                      assert int(f["ordinal"])==i and f["status"]=="unsupportedMap" and f["exact"]=="false" and f["unchanged"]=="true",path.name
-                      c["total"]+=1;c["unsupportedMap"]+=1
-                      continue
-                  d=fields(demux[i-1])
-                  assert int(f["ordinal"])==i and d["extraFlush"]=="false"
-                  if mode!="fromStart":
-                      am=fields(auto[i-1])
-                      h=fields(history[i-1]); expected=48 if mode=="fresh48" else 96 if mode=="fresh96" else 192 if mode=="fresh192" else 0
-                      assert int(h["historyPackets"])==expected and (not expected or int(h["samples"])==expected*int(h["nominal"])),path.name
-                      assert am["index"]==f["target"] and am["rawPTS"]==f["targetPTS"],path.name
-                      c["mapTargetMatch"]+=int(f["mapTargetMatch"]=="true")
-                  assert d["operation"]==("fromStart" if mode=="fromStart" else "seek")
-                  assert int(d["seek"])==(1 if mode=="fromStart" else i)
-                  assert d["prerollMs"]==("0" if mode=="fromStart" else "96")
-                  if is44:
-                      q=fields(projection[i-1])
-                      assert q["ordinal"]==f["ordinal"] and q["target"]==f["target"] and q["effectiveEnd"]==ef["candidate"],path.name
-                      end=int(q["effectiveEnd"]); target=int(q["target"]); keep=int(q["kept"])
-                      assert int(q["rawFrames"])==int(f["frames"]) and keep==min(int(f["frames"]),max(0,end-target)),path.name
-                      assert int(q["removed"])==int(q["rawFrames"])-keep and q["outside"]==str(target>=end).lower(),path.name
-                      assert int(q["compared"])==keep*int(p["channels"]) and q["deliveryMismatch"]=="0",path.name
-                      if target==end-1: assert keep==1 and q["reachesEnd"]=="true",path.name
-                      if target>=end: assert keep==0 and q["reachesEnd"]=="true",path.name
-                      if mode in ("freshAll","fromStart"): assert q["projectedExact"]=="true" and f["rawExact"]=="true",path.name
-                      c["projected"]+=1;c["projectedExact"]+=int(q["projectedExact"]=="true");c["projectedOutside"]+=int(q["outside"]=="true")
-                      c["projectedLast"]+=int(target==end-1)
-                      for metric in ("kept","removed","compared","mismatch"):
-                          c["projected_"+metric]+=int(q[metric])
-                  c["total"]+=1;c[f["status"]]+=1
-                  c["exact"]+=int(f["exact"]=="true");c["rawExact"]+=int(f.get("rawExact")=="true")
-                  if f["status"]=="seekError":continue
-                  assert f["rampMismatch"]==f["deliveryMismatch"]=="0"
-                  assert f["coordinate"]==("audible" if tagged else "decoded")
-                  for k in ("frames","compared","mismatch","unsupported","packets","discarded","captures"):
-                      c[k]+=int(f[k])
-                  c["endExact"]+=int(f["endExact"]=="true");c["cursorAligned"]+=int(f["cursorAligned"]=="true")
-                  if f["exact"]=="true":assert f["unsupported"]=="0" and f["mismatch"]=="0"
-                  if not fixture.startswith("AAC44"): assert f["exact"]=="true",path.name
-              assert sum(int(fields(x).get("captures",0)) for x in obs)==len(cap),path.name
-              observations+=len(obs)
-              group=pairs.setdefault((key,mode),{})
-              assert pin not in group
-              group[pin]=obs
-              print(path.name,"pid",pid,*linear,*cs,*obs,*demux,*fresh,*reset,*model,*auto,*tail,*effective,*projected_linear,*projection,*history,*ids,sep="\n")
-          assert len(pairs)==66 and all(set(x)=={"baseline","a1"} for x in pairs.values()) and observations==668
-          assert len(stats)==44 and all(c["total"]==(16 if key[1].startswith("AAC44") else 13) and c["processes"]==3 for key,c in stats.items())
-          assert len(hashes)==20 and all(len(v)==1 for v in hashes.values()),hashes
-          print("G0_4B10777_REFERENCE_HASHES",dict(hashes))
-          for key,c in sorted(stats.items()):print("G0_4B10777_STATS",*key,dict(c))
-          print("G0_4B10777_PAIRED processes=132 controls=132 linear=132 observations=668 pairs=66")
+              results=re.findall(r"^G0_SEEK_PROTECTION_RESULT (.*)$",log,re.M)
+              assert results==["seeks=3 paused=true resumed=true replacementEpoch=42"],path.name
+              seen.add(case)
+              print("G0_SEEK_PROTECTION_PAIRED",*case,results[0])
+          assert seen==expected,(seen,expected)
           PY
           exit "$failed"
       - name: Summarize HTTP seek diagnostics
@@ -446,7 +314,7 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           import re
-          selected = re.compile(r"G0_HTTP_SEEK_RESULT|Test Case .*failed|error:|timed out")
+          selected = re.compile(r"G0_HTTP_SEEK_RESULT|G0_SEEK_PROTECTION_RESULT|Test Case .*failed|error:|timed out")
           with Path("http-seek-summary.txt").open("w") as report:
               for log in sorted(Path().glob("g0-4b10777-*-output.log")):
                   rows = []
