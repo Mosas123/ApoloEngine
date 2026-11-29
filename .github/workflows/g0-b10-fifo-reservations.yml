@@ -159,13 +159,15 @@ jobs:
               s=p.read_text()
               assert s.count("upcoming.firstIndex(of: track)")==2
               s=s.replace("upcoming.firstIndex(of: track)","upcoming.firstIndex(where: { track.g0Reservation == 0 ? $0 == track : $0.g0Reservation == track.g0Reservation })")
-              s=once(s,"        if current == track {","        if let current, track.g0Reservation == 0 ? current == track : current.g0Reservation == track.g0Reservation {")
+              s=once(s,"        if current == track {","        if let active = current, (track.g0Reservation == 0 ? active == track : active.g0Reservation == track.g0Reservation) {")
               s=once(s,"        } else if current != track {\n            return false\n        }","        } else {\n            return false\n        }")
-              s=once(s,"        if let current, current != track {","        if let current, track.g0Reservation == 0 ? current != track : current.g0Reservation != track.g0Reservation {")
+              s=once(s,"        if let current, current != track {","        if let current, (track.g0Reservation == 0 ? current != track : current.g0Reservation != track.g0Reservation) {")
               p.write_text(s)
               p=Path("Sources/ApoloEngine/ApoloEngine.swift")
               s=p.read_text()
               s=once(s,"        if !queue.consume(track) {\n            queue.start(track)\n        }","        guard queue.consume(track) else { return }")
+              event=r'''                  diagnosticEvents.emit("g0.b10m.advance epoch=\(loadEpoch) track=\(track.url.lastPathComponent) reservation=\(track.g0Reservation)")'''
+              s=once(s,event+"\n        guard queue.consume(track) else { return }","        guard queue.consume(track) else { return }\n"+event)
           p.write_text(s)
           PY
           git diff -- Sources/ApoloEngine/AudioDecoder.swift Sources/ApoloEngine/LibavcodecAudioHost.swift Sources/ApoloEngine/ApoloEngine.swift Sources/ApoloEngine/Models.swift Sources/ApoloEngine/PlayQueue.swift > b10-reset.patch
