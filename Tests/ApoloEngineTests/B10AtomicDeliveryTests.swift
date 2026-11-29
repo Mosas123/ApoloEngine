@@ -87,10 +87,13 @@ final class B10AtomicDeliveryTests: XCTestCase {
         let openedLine = try XCTUnwrap(trace.all().first { $0.hasPrefix("g0.b10u.opened ") })
         let openedFields = fields(openedLine)
         let gatedID = try XCTUnwrap(openedFields["id"])
-        let acceptedBefore = pcmPhase ? await wait {
-            trace.all().contains { $0.hasPrefix("g0.b10u.advance ") && self.fields($0)["reservation"] == "1" }
-        } : false
-        if pcmPhase { XCTAssertTrue(acceptedBefore) }
+        var acceptedBefore = false
+        if pcmPhase {
+            acceptedBefore = await wait {
+                trace.all().contains { $0.hasPrefix("g0.b10u.advance ") && self.fields($0)["reservation"] == "1" }
+            }
+            XCTAssertTrue(acceptedBefore)
+        }
         let boundariesBefore = trace.all().filter { $0.hasPrefix("g0.b10u.boundary ") }.count
         // Gate after the first generation check or after commit, before PCM delivery.
         // No test gate is held inside the candidate lock.
