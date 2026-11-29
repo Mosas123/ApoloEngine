@@ -352,3 +352,66 @@ final class HostInterruptionTests: XCTestCase {
         )
     }
 }
+
+final class PlaybackStatePolicyAuditTests: XCTestCase {
+    @MainActor
+    func testDefaultIntentAtFirstPCM() async throws {
+        try await observeFirstPCM(pauseDuringProbe: false)
+    }
+
+    @MainActor
+    func testExplicitPauseAtFirstPCM() async throws {
+        try await observeFirstPCM(pauseDuringProbe: true)
+    }
+
+    @MainActor
+    private func observeFirstPCM(pauseDuringProbe: Bool) async throws {
+        let file = try G0AsyncQueueTests.fixture(seconds: 3, marker: 375)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let endpoint = G0R15EndpointState()
+        endpoint.configure(payload: try Data(contentsOf: file), range: false)
+        let server = try G0R15LoopbackServer(endpoint: endpoint, delayMS: 1000)
+        defer { server.stop() }
+        let engine = ApoloEngine(managesSystemMediaControls: false, managesAudioSession: false)
+        defer { engine.stop() }
+        let load = Task { @MainActor in try await engine.load(url: server.url) }
+        defer { load.cancel() }
+
+        let requested = try await waitUntil { !endpoint.snapshot().isEmpty }
+        guard requested else {
+            server.stop()
+            _ = try? await load.value
+            XCTFail("Expected a pending finite probe")
+            return
+        }
+        let requestedDuringLoading = engine.state == .loading && engine.currentTrack?.url == server.url
+        XCTAssertTrue(requestedDuringLoading)
+        if pauseDuringProbe { engine.pause() }
+        try await load.value
+        XCTAssertEqual(engine.diagnostics.route, .libavcodec)
+        XCTAssertEqual(engine.currentTrack?.url, server.url)
+
+        let beforePlay = try await waitUntil(seconds: 0.8) { engine.currentTime >= 0.1 }
+        let stateBeforePlay = engine.state
+        let requestedIntentMatches = pauseDuringProbe
+            ? !beforePlay && stateBeforePlay == .paused
+            : beforePlay && stateBeforePlay == .playing
+
+        engine.play()
+        let explicitPlay = try await waitUntil { engine.state == .playing && engine.currentTime >= 0.1 }
+        XCTAssertTrue(explicitPlay)
+        let finished = try await waitUntil { engine.state == .finished }
+        XCTAssertTrue(finished)
+        // Keep public state and clock advance separate in the diagnostic.
+        print("G0_PLAYBACK_STATE_RESULT pauseDuringProbe=\(pauseDuringProbe) stateBeforePlay=\(stateBeforePlay) clockAdvanced=\(beforePlay) intentMatches=\(requestedIntentMatches) explicitPlay=\(explicitPlay) finished=\(finished)")
+    }
+
+    @MainActor
+    private func waitUntil(seconds: Double = 5, _ predicate: () -> Bool) async throws -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + seconds
+        while !predicate() && ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        return predicate()
+    }
+}
