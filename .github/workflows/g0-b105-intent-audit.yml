@@ -78,7 +78,7 @@ jobs:
         shell: bash
         run: |
           python3 - <<'PY'
-          import json,os,pathlib,re
+          import hashlib,json,os,pathlib,subprocess
           p=pathlib.Path("evidence")
           block=int(os.environ["BLOCK"])
           names=["FreshDefault","FreshPause","WarmDefault","WarmPause"]
@@ -89,10 +89,29 @@ jobs:
               token=f"{block}-{n}-{name}"
               try:
                   assert (p/f"{token}.exit").read_text().strip()=="0"
-                  lines=(p/f"{token}.log").read_text().splitlines()
-                  traces=[json.loads(l.split("B105_INTENT_TRACE ",1)[1]) for l in lines if "B105_INTENT_TRACE {" in l]
-                  assert len(traces)==1
-                  t=traces[0]; rows=t["rows"]
+                  bundle=p/f"{token}.xcresult"
+                  output=p/f"{token}.attachments"
+                  output.mkdir(exist_ok=False)
+                  cmd=["xcrun","xcresulttool","export","attachments","--path",str(bundle),"--output-path",str(output)]
+                  exported=subprocess.run(cmd,capture_output=True,text=True)
+                  (p/f"{token}.export.log").write_text(exported.stdout+"\n"+exported.stderr)
+                  assert exported.returncode==0, f"attachment export rc={exported.returncode}"
+                  candidates=[]
+                  for f in sorted(output.rglob("*")):
+                      if not f.is_file(): continue
+                      raw=f.read_bytes()
+                      try: obj=json.loads(raw)
+                      except (UnicodeDecodeError,json.JSONDecodeError): continue
+                      if isinstance(obj,dict) and obj.get("schema")=="B105IntentTrace.v1":
+                          candidates.append((f,raw,obj))
+                  assert len(candidates)==1, f"expected one trace attachment, found {len(candidates)}"
+                  attachment,raw,t=candidates[0]
+                  (p/f"{token}.trace.json").write_bytes(raw)
+                  digest=hashlib.sha256(raw).hexdigest()
+                  assert set(t)=={"schema","scenario","pid","rows"}
+                  rows=t["rows"]
+                  assert isinstance(rows,list) and rows
+                  assert isinstance(t["pid"],int) and t["pid"]>0
                   assert t["pid"] not in pids
                   pids.add(t["pid"])
                   assert t["scenario"]==("fresh" if name.startswith("Fresh") else "warm")+("-pause" if name.endswith("Pause") else "-default")
@@ -120,6 +139,7 @@ jobs:
                   first_ns=first[0]["ns"] if first else None
                   after_pcm=[r["clock"] for r in polls if first_ns is not None and r["ns"]>=first_ns and isinstance(r["clock"],(int,float))]
                   result={"token":token,"scenario":t["scenario"],"pid":t["pid"],"epoch":epoch,
+                      "traceBytes":len(raw),"traceSHA256":digest,"traceAttachment":str(attachment.relative_to(p)),
                       "routeBeforeLoad":before["route"],"routeAtProbe":probe["route"],
                       "probeState":probe["state"],"stateAtPlay":play["state"],
                       "clockAtPlay":play["clock"],"clockMaxBeforePlay":max(valid) if valid else None,
@@ -132,7 +152,6 @@ jobs:
                       "explicitPlay":outcome["explicitPlay"],"finished":outcome["finished"],
                       "loadMs":(returned["ns"]-one("loadEnter")["ns"])/1e6}
                   results.append(result)
-                  (p/f"{token}.trace.json").write_text(json.dumps(t,indent=2))
                   print("B105_INTENT_PROCESS "+json.dumps(result,sort_keys=True),flush=True)
               except Exception as e:
                   errors.append({"token":token,"error":repr(e)})
