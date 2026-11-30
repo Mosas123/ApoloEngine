@@ -661,8 +661,8 @@ jobs:
           p.write_text(s)
           p=Path("Tests/ApoloEngineTests/B105SchedulerTests.swift")
           s=p.read_text()
-          s=once(s,"        #if APOLO_G0_SCHEDULER_OVERLAY\n","")
-          s=once(s,"        #endif\n","")
+          assert s.count("        #if APOLO_G0_SCHEDULER_OVERLAY\n")==2 and s.count("        #endif\n")==2
+          s=s.replace("        #if APOLO_G0_SCHEDULER_OVERLAY\n","").replace("        #endif\n","")
           p.write_text(s)
           PY
           git diff -- Sources/ApoloEngine/AudioDecoder.swift Sources/ApoloEngine/LibavcodecAudioHost.swift Sources/ApoloEngine/ApoloEngine.swift Sources/ApoloEngine/Models.swift Sources/ApoloEngine/PlayQueue.swift > b10-reset.patch
