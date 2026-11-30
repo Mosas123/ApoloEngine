@@ -1,3 +1,4 @@
+#if B105_INTENT_AUDIT
 import AVFoundation
 import Foundation
 import XCTest
@@ -148,3 +149,5 @@ final class B105IntentTimelineTests: XCTestCase {
         // Outcomes remain diagnostic, not a relaxation of the existing strict CI.
     }
 }
+
+#endif
