@@ -300,6 +300,8 @@ final class B105LivenessPhaseTests: XCTestCase {
         let fires = events.filter { $0.hasPrefix("g0.b10u.fire ") && fields($0)["id"] == id }.map(fields)
         let cancels = events.filter { $0.hasPrefix("g0.b10u.cancel ") && fields($0)["id"] == id }.map(fields)
         let publishes = events.filter { $0.hasPrefix("g0.b105a.publish ") && fields($0)["id"] == id && fields($0)["state"] == "finished" }.map(fields)
+        let finishDispatches = events.filter { $0.hasPrefix("g0.b105a.finishDispatch ") && fields($0)["id"] == id }.map(fields)
+        let submits = events.filter { $0.hasPrefix("g0.b105a.stateSubmit ") && fields($0)["state"] == "finished" && fields($0)["epoch"] == String(epoch) }.map(fields)
         let received = events.filter { $0.hasPrefix("g0.b105a.stateReceive ") && fields($0)["state"] == "finished" }.map(fields)
         let applied = events.filter { $0.hasPrefix("g0.b105a.stateApplied ") && fields($0)["state"] == "finished" }.map(fields)
         row["successorEOFCount"] = successorEOF.count
@@ -307,6 +309,10 @@ final class B105LivenessPhaseTests: XCTestCase {
         row["fireCount"] = fires.count
         row["cancelCount"] = cancels.count
         row["finishPublishCount"] = publishes.count
+        row["finishDispatchCount"] = finishDispatches.count
+        row["finishSubmitCount"] = submits.count
+        row["finishDispatchToSubmitMs"] = jsonNumber(try finishDispatches.last.flatMap { a in try submits.last.map { b in try stageMs(a,b) } })
+        row["finishSubmitToReceiveMs"] = jsonNumber(try submits.last.flatMap { a in try received.last.map { b in try stageMs(a,b) } })
         row["finishReceiveCount"] = received.count
         row["finishApplyCount"] = applied.count
         row["finishScheduleToFireMs"] = jsonNumber(try schedules.last.flatMap { a in try fires.last.map { b in try stageMs(a,b) } })
