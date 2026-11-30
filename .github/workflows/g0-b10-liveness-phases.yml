@@ -575,6 +575,9 @@ jobs:
           s=once(s,old,r'''    private func publish(_ state: PlaybackState) {
                   diagnostics.emit("g0.b105a.publish epoch=\(currentPlaybackEpoch) state=\(state) id=\(decoder?.g0AuditID ?? "none") token=\(finishToken)")
                   onState(state, currentPlaybackEpoch)''')
+          old="            self.publish(.finished)"
+          s=once(s,old,r'''            self.diagnostics.emit("g0.b105a.finishDispatch id=\(auditFinishID) epoch=\(self.currentPlaybackEpoch) token=\(token) currentID=\(self.decoder?.g0AuditID ?? "none")")
+                      self.publish(.finished)''')
           # Trace token changes at all existing mutation sites, preserving semantics.
           pattern=r'(?m)^([ \t]*)(self\.)?finishToken &\+= 1$'
           matches=list(re.finditer(pattern,s))
@@ -622,6 +625,9 @@ jobs:
           rows.sort(key=lambda r:(r["case"],r["repetition"]))
           pathlib.Path("b10-results.json").write_text(json.dumps(rows,indent=2)+"\n")
           print(json.dumps(rows,indent=2),flush=True)
+          safety.sort(key=lambda r:r["case"])
+          pathlib.Path("b10-safety-results.json").write_text(json.dumps(safety,indent=2)+"\n")
+          print("SAFETY RESULTS "+json.dumps(safety,sort_keys=True),flush=True)
           import math, statistics
           from fractions import Fraction
           rep=os.environ["REPRESENTATION"]
@@ -641,7 +647,7 @@ jobs:
               assert r["phaseDelayKind"]==(mode if mode in {"probeDelay","resumeDelay","hostDelay"} else "none")
               assert r["phaseDelayMs"]>=2240 if mode in {"probeDelay","resumeDelay","hostDelay"} else r["phaseDelayMs"]==0
               assert r["successorEOFCount"]>=1 and r["scheduleCount"]>=1 and r["fireCount"]>=1
-              assert r["finishPublishCount"]>=1 and r["finishReceiveCount"]>=1 and r["finishApplyCount"]>=1
+              assert r["finishDispatchCount"]>=1 and r["finishSubmitCount"]>=1 and r["finishReceiveCount"]>=1 and r["finishApplyCount"]>=1
               assert r["tokenBumps"]>=1
               assert r["initialPCM"] and r["settled"] and r["ordered"]
               assert r["primaryRate"]==(44100 if p44 else 48000)
@@ -671,9 +677,6 @@ jobs:
               # Overrun and late admission remain observations, never retimed.
               for key in ("joinGapFrames","clockOverrunAtOffsetFrames","clockOverrunAtAdmissionFrames","attemptToFirstPCMms"):
                   assert math.isfinite(r[key]), key
-          safety.sort(key=lambda r:r["case"])
-          pathlib.Path("b10-safety-results.json").write_text(json.dumps(safety,indent=2)+"\n")
-          print("SAFETY RESULTS "+json.dumps(safety,sort_keys=True),flush=True)
           assert len(safety)==5 and {r["case"] for r in safety}=={"control","clearBefore","stopBefore","clearAfter","stopAfter"}
           for r in safety:
               case=r["case"]
