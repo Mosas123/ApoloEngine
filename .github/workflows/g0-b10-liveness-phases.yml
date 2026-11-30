@@ -578,6 +578,15 @@ jobs:
           old="            self.publish(.finished)"
           s=once(s,old,r'''            self.diagnostics.emit("g0.b105a.finishDispatch id=\(auditFinishID) epoch=\(self.currentPlaybackEpoch) token=\(token) currentID=\(self.decoder?.g0AuditID ?? "none")")
                       self.publish(.finished)''')
+          # Carry the exact host publication identity and token into the existing actor callback.
+          s=once(s,"    private let onState: @Sendable (PlaybackState, UInt64) -> Void","    private let onState: @Sendable (PlaybackState, UInt64) -> Void\n    private let g0OnState: (@Sendable (PlaybackState, UInt64, String, UInt64) -> Void)?")
+          s=once(s,"        diagnostics: AudioDiagnostics = AudioDiagnostics()\n    ) {","        diagnostics: AudioDiagnostics = AudioDiagnostics(),\n        g0OnState: (@Sendable (PlaybackState, UInt64, String, UInt64) -> Void)? = nil\n    ) {")
+          s=once(s,"        self.onState = onState","        self.onState = onState\n        self.g0OnState = g0OnState")
+          s=once(s,"        onState(state, currentPlaybackEpoch)",r'''        if let g0OnState {
+                      g0OnState(state, currentPlaybackEpoch, decoder?.g0AuditID ?? "none", finishToken)
+                  } else {
+                      onState(state, currentPlaybackEpoch)
+                  }''')
           # Trace token changes at all existing mutation sites, preserving semantics.
           pattern=r'(?m)^([ \t]*)(self\.)?finishToken &\+= 1$'
           matches=list(re.finditer(pattern,s))
@@ -586,6 +595,18 @@ jobs:
               prefix=m.group(2) or ""
               event=m.group(1)+prefix+r'''diagnostics.emit("g0.b105a.token site=SITE token=\(PREFIXfinishToken)")'''.replace("SITE",str(index)).replace("PREFIX",prefix)
               s=s[:m.end()]+"\n"+event+s[m.end():]
+          p.write_text(s)
+          p=Path("Sources/ApoloEngine/ApoloEngine.swift")
+          s=p.read_text()
+          pattern=r'(?ms)            onState: \{ \[weak self, sink = diagnosticEvents\] state, epoch in\n.*?^            \},\n            onTime:'
+          matches=list(re.finditer(pattern,s))
+          assert len(matches)==1, "unique state closure"
+          m=matches[0]
+          closure=s[m.start():m.end()].removesuffix(",\n            onTime:")
+          closure=closure.replace("onState:", "g0OnState:",1).replace("state, epoch in","state, epoch, auditID, auditToken in",1)
+          closure=closure.replace(r'epoch=\(epoch) state=\(state)',r'epoch=\(epoch) state=\(state) id=\(auditID) token=\(auditToken)')
+          s=s[:m.start()]+"            onState: { _, _ in },\n            onTime:"+s[m.end():]
+          s=once(s,"            diagnostics: diagnosticEvents\n        )","            diagnostics: diagnosticEvents,\n"+closure+"\n        )")
           p.write_text(s)
           p=Path("Tests/ApoloEngineTests/B105LivenessPhaseTests.swift")
           s=p.read_text()
@@ -648,6 +669,8 @@ jobs:
               assert r["phaseDelayMs"]>=2240 if mode in {"probeDelay","resumeDelay","hostDelay"} else r["phaseDelayMs"]==0
               assert r["successorEOFCount"]>=1 and r["scheduleCount"]>=1 and r["fireCount"]>=1
               assert r["finishDispatchCount"]>=1 and r["finishSubmitCount"]>=1 and r["finishReceiveCount"]>=1 and r["finishApplyCount"]>=1
+              for key in ("finishDispatchToSubmitMs","finishSubmitToReceiveMs","finishReceiveToApplyMs"):
+                  assert r[key] is not None and math.isfinite(r[key]) and r[key]>=0, key
               assert r["tokenBumps"]>=1
               assert r["initialPCM"] and r["settled"] and r["ordered"]
               assert r["primaryRate"]==(44100 if p44 else 48000)
