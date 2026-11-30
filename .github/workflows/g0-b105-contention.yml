@@ -765,6 +765,9 @@ jobs:
               assert r["sentBefore"]==0
               assert r["sends"]==r["accepts"]==r["commits"]==(["1","2","3"] if fifo else [])
               assert r["successorFrames"]==([48000,48000,48000] if fifo else []) and r["noEarly"]
+              assert r["unexpectedFrames"]==0 and 0<=r["primaryFrames"]<=384000
+              if fifo:
+                  assert r["primaryFrames"]==384000
               assert r["workerEnds"]==["1","2","3"] and r["drops"]==([] if fifo else ["1"])
               assert r["preparedRemaining"]==r["sentRemaining"]=="0" and r["remaining"]==0
               assert r["epochChanged"]==(r["case"]=="multiStop")
