@@ -61,10 +61,16 @@ final class B105IntentTimelineTests: XCTestCase {
         let trace = Trace()
         let scenario = (warm ? "warm" : "fresh") + (pause ? "-pause" : "-default")
         defer {
-            let payload: [String: Any] = ["scenario": scenario, "pid": Int(getpid()), "rows": trace.snapshot()]
-            if let bytes = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
-               let json = String(data: bytes, encoding: .utf8) {
-                print("B105_INTENT_TRACE " + json)
+            let payload: [String: Any] = ["schema": "B105IntentTrace.v1", "scenario": scenario,
+                "pid": Int(getpid()), "rows": trace.snapshot()]
+            do {
+                let bytes = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+                let attachment = XCTAttachment(data: bytes, uniformTypeIdentifier: "public.json")
+                attachment.name = "B105IntentTrace"
+                attachment.lifetime = .keepAlways
+                add(attachment)
+            } catch {
+                XCTFail("Cannot serialize intent trace: \(error)")
             }
         }
         let file = try Self.fixture()
