@@ -989,7 +989,7 @@ jobs:
           // Test-only witness. No media APIs, no renderer locks or per-tick logging.
           private final class B105FWitness: @unchecked Sendable {
               private let lock = NSLock()
-              private let start = ProcessInfo.processInfo.systemUptime
+              private let start: Double
               private var last: Double
               private var count = 0
               private var maximum = 0.0
@@ -1000,7 +1000,10 @@ jobs:
               private let started = DispatchSemaphore(value: 0)
               private var running: Double?
               private var thread: Thread?
-              init(period: Double) { self.period = period; last = start }
+              init(period: Double) {
+                  let now = ProcessInfo.processInfo.systemUptime
+                  self.period = period; self.start = now; self.last = now
+              }
               func tick() {
                   let now = ProcessInfo.processInfo.systemUptime
                   lock.lock()
@@ -1086,8 +1089,10 @@ jobs:
                       Self.status = mode == "implicit" ? "implicit" : "invalidMode"
                       return
                   }
-                  let session = AVAudioSession.sharedInstance()
                   do {
+                      var shared: AVAudioSession?
+                      try measure("sharedInstance") { shared = AVAudioSession.sharedInstance() }
+                      let session = try XCTUnwrap(shared)
                       try measure("setCategory") { try session.setCategory(.playback,mode:.default,options:[]) }
                       try measure("setSupportsMultichannelContent") { try session.setSupportsMultichannelContent(true) }
                       try measure("setActive") { try session.setActive(true) }
@@ -1229,8 +1234,9 @@ jobs:
           # Save session evidence before existing validation; never convert failed activation into a pass.
           sessions.sort(key=lambda r:(r["pid"],r["start"]))
           pathlib.Path("b10-session-results.json").write_text(json.dumps(sessions,indent=2)+"\n")
-          def window(w,begin,end):
-              covered=(w["running"] if w["running"] is not None else w["start"])<=begin<=end<=w["capture"]
+          def window(w,begin,end,independent=False):
+              coverage_start=w["running"] if independent else w["start"]
+              covered=coverage_start is not None and coverage_start<=begin<=end<=w["capture"]
               gaps=w["gaps"]+([[w["last"],w["capture"]]] if w["openMs"]>50 else [])
               overlap=[max(0,min(end,b)-max(begin,a))*1000 for a,b in gaps]
               return {"covered":covered,"dropped":w["dropped"],"overlapMs":sum(overlap),"maxOverlapMs":max(overlap,default=0),"gapCount":sum(x>0 for x in overlap)}
@@ -1253,7 +1259,8 @@ jobs:
                       scopes.append(dict(name=f["name"],begin=float(f["mono"]),end=snap["captureMono"],pending=True,checkpoint=snap["checkpoint"]))
               for scope in scopes:
                   if scope["end"]>=scope["begin"]:
-                      scope.update(case=r["case"],mode=r["mode"],pid=r["pid"],main=window(r["main"],scope["begin"],scope["end"]),independent=window(r["independent"],scope["begin"],scope["end"]))
+                      scope["fromCaseStartMs"]=(scope["end"]-r["start"])*1000
+                      scope.update(case=r["case"],mode=r["mode"],pid=r["pid"],main=window(r["main"],scope["begin"],scope["end"]),independent=window(r["independent"],scope["begin"],scope["end"],independent=True))
                       correlation.append(scope)
           pathlib.Path("b10-session-correlation.json").write_text(json.dumps(correlation,indent=2)+"\n")
           print("SESSION SUMMARY "+json.dumps([{k:r[k] for k in ("case","mode","pid","firstInProcess","status","start","end","sessionPhases","route","engineInit","startedOK","joined")} | {"independentMaxMs":r["independent"]["maxMs"],"mainMaxMs":r["main"]["maxMs"],"independentCount":r["independent"]["count"],"independentDropped":r["independent"]["dropped"],"mainDropped":r["main"]["dropped"]} for r in sessions],sort_keys=True),flush=True)
@@ -1266,7 +1273,7 @@ jobs:
               assert r["mode"]==expectedMode and r["startedOK"] and r["joined"] and r["independent"]["count"]>0, r["case"]
               assert r["status"]==("active" if expectedMode=="preactivated" else "implicit"), r["case"]
               if r["firstInProcess"] and expectedMode=="preactivated":
-                  assert [p["name"] for p in r["sessionPhases"]]==["setCategory","setSupportsMultichannelContent","setActive","routeRead"]
+                  assert [p["name"] for p in r["sessionPhases"]]==["sharedInstance","setCategory","setSupportsMultichannelContent","setActive","routeRead"]
                   assert all(p["ok"] for p in r["sessionPhases"])
               else:
                   assert not r["sessionPhases"]
