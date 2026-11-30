@@ -768,6 +768,7 @@ jobs:
                   g0HostCounts.removeAll(keepingCapacity: true)
                   defer {
                       let g0PhaseEnd = DispatchTime.now().uptimeNanoseconds
+                      let g0PhaseEndMono = ProcessInfo.processInfo.systemUptime
                       let wall = Double(g0PhaseEnd - g0PhaseBegin) / 1_000_000
                       let cpu: Double
                       if let before = g0CPUStart, let after = g0ThreadCPU(), after >= before {
@@ -783,7 +784,7 @@ jobs:
                           parts.append("\(key)Count=\(g0HostCounts[key] ?? 0)")
                       }
                       let phases = parts.joined(separator: " ")
-                      diagnostics.emit("g0.b105d.refill id=\(g0PhaseDecoder?.g0AuditID ?? "none") beginNs=\(g0PhaseBegin) endNs=\(g0PhaseEnd) wallMs=\(wall) cpuMs=\(cpu) \(phases)")
+                      diagnostics.emit("g0.b105d.refill id=\(g0PhaseDecoder?.g0AuditID ?? "none") beginNs=\(g0PhaseBegin) endNs=\(g0PhaseEnd) beginMono=\(g0RefillStart) endMono=\(g0PhaseEndMono) wallMs=\(wall) cpuMs=\(cpu) \(phases)")
                   }''')
               old="            buffer = try decoder.readNextBuffer()"
               s=once(s,old,r'''            diagnostics.emit("g0.b105d.readBegin id=\(decoder.g0AuditID)")
@@ -817,7 +818,9 @@ jobs:
                       guard let wall = sample["wallMs"].flatMap(Double.init), wall.isFinite, wall >= 0,
                             let cpu = sample["cpuMs"].flatMap(Double.init), cpu.isFinite, cpu >= -1,
                             let begin = sample["beginNs"].flatMap(UInt64.init),
-                            let end = sample["endNs"].flatMap(UInt64.init), end >= begin else { invalid += 1; continue }
+                            let end = sample["endNs"].flatMap(UInt64.init), end >= begin,
+                            let beginMono = sample["beginMono"].flatMap(Double.init), beginMono.isFinite,
+                            let endMono = sample["endMono"].flatMap(Double.init), endMono.isFinite, endMono >= beginMono else { invalid += 1; continue }
                       maxima["wallMs"] = max(maxima["wallMs"] ?? 0, wall)
                       maxima["cpuMs"] = max(maxima["cpuMs"] ?? -1, cpu)
                       for key in keys {
