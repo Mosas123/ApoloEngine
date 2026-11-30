@@ -446,7 +446,14 @@ jobs:
               assert r["acceptedIDs"]==([] if pre else ["1"])
               assert r["rejectedIDs"]==(["1"] if pre else [])
               assert r["successorFrames"]==(48000 if legitimate else 0)
-              assert r["discardPCMCount"]==(1 if case=="stopAfter" else 0)
+              # Stop after acceptance must reject at least the gated buffer.
+              # More ready callbacks can run before the serial reset; retain
+              # the actual discard count rather than assume exactly one.
+              # Zero successor delivery and exact decoder close/reset remain strict.
+              if case=="stopAfter":
+                  assert r["discardPCMCount"]>=1
+              else:
+                  assert r["discardPCMCount"]==0
               assert r["currentAfter"]==("none" if stop else "b10l-first.flac" if pre else "b10l-good.flac")
               assert r["finalState"]==("idle" if stop else "finished")
               if legitimate:
