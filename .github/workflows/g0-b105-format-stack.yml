@@ -1,0 +1,590 @@
+name: G0 B10.5l targeted host stack sampling
+
+on:
+  pull_request:
+    branches: [diag/g0-b105-format-heartbeat-20261130]
+    paths:
+      - '.github/workflows/g0-b105-format-stack.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apolo-b105-format-stack-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  isolated:
+    if: github.head_ref == 'diag/g0-b105-format-stack-20261130'
+    runs-on: macos-26
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        rate: [44100, 48000]
+        block: [1, 2, 3, 4]
+    env:
+      RATE: ${{ matrix.rate }}
+      BLOCK: ${{ matrix.block }}
+      BUNDLE: com.apolo.diag.formatcold
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: '26.6'
+      - name: Build standalone simulator probe (no engine dependency)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence Probe.app
+          { sw_vers; xcodebuild -version; uname -m; xcrun simctl list runtimes; xcrun simctl list devices available; } > evidence/environment.txt
+          git rev-parse HEAD > evidence/head.txt
+          git show HEAD:Sources/ApoloEngine/AudioDecoder.swift > evidence/reference-AudioDecoder.swift
+          git show HEAD:Sources/ApoloEngine/LibavcodecAudioHost.swift > evidence/reference-LibavcodecAudioHost.swift
+          cat > evidence/Probe.swift <<'SWIFT'
+          import UIKit
+          import CoreMedia
+          import AudioToolbox
+          import AVFoundation
+          import Darwin
+
+          private func cpuNs() -> UInt64? {
+              var t = timespec()
+              guard clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) == 0 else { return nil }
+              return UInt64(t.tv_sec) * 1_000_000_000 + UInt64(t.tv_nsec)
+          }
+
+          // Independent thread and main-queue timer have separate files and no shared lock.
+          // A timestamp proves execution at that instant, not continuous CPU availability.
+          private final class Witnesses: @unchecked Sendable {
+              let independentReady = DispatchSemaphore(value: 0)
+              let mainReady = DispatchSemaphore(value: 0)
+              let independentStop = DispatchSemaphore(value: 0)
+              let independentDone = DispatchSemaphore(value: 0)
+              let mainDone = DispatchSemaphore(value: 0)
+              let mainTimer: DispatchSourceTimer
+              init(dir: URL, launch: String) throws {
+                  let fm = FileManager.default
+                  let iURL = dir.appendingPathComponent("format-probe.independent")
+                  let mURL = dir.appendingPathComponent("format-probe.main")
+                  _ = fm.createFile(atPath: iURL.path, contents: nil)
+                  _ = fm.createFile(atPath: mURL.path, contents: nil)
+                  let ih = try FileHandle(forWritingTo: iURL)
+                  let mh = try FileHandle(forWritingTo: mURL)
+                  let prefix = "\(getpid()),\(launch),"
+                  let ir = independentReady, istop = independentStop, idone = independentDone
+                  let mr = mainReady, mdone = mainDone
+                  mainTimer = DispatchSource.makeTimerSource(queue: .main)
+                  var mainFirst = true
+                  mainTimer.setEventHandler {
+                      let tick = DispatchTime.now().uptimeNanoseconds
+                      do {
+                          try mh.write(contentsOf: Data((prefix + String(tick) + "\n").utf8))
+                          if mainFirst { mainFirst = false; mr.signal() }
+                      } catch { /* missing samples remain visible in coverage */ }
+                  }
+                  mainTimer.setCancelHandler {
+                      try? mh.close()
+                      mdone.signal()
+                  }
+                  mainTimer.schedule(deadline: .now(), repeating: .milliseconds(20), leeway: .milliseconds(2))
+                  mainTimer.resume()
+                  Thread.detachNewThread {
+                      defer { try? ih.close(); idone.signal() }
+                      var first = true
+                      repeat {
+                          let tick = DispatchTime.now().uptimeNanoseconds
+                          do {
+                              try ih.write(contentsOf: Data((prefix + String(tick) + "\n").utf8))
+                              if first { first = false; ir.signal() }
+                          } catch { /* do not invent ticks */ }
+                      } while istop.wait(timeout: .now() + .milliseconds(20)) == .timedOut
+                  }
+              }
+              func ready() -> [String: Bool] {
+                  ["independentReady": independentReady.wait(timeout: .now() + .seconds(5)) == .success,
+                   "mainReady": mainReady.wait(timeout: .now() + .seconds(5)) == .success]
+              }
+              func stop() -> [String: Bool] {
+                  // Leave tail coverage for the final measured scope.
+                  Thread.sleep(forTimeInterval: 0.1)
+                  independentStop.signal()
+                  mainTimer.cancel()
+                  return ["independentJoined": independentDone.wait(timeout: .now() + .seconds(2)) == .success,
+                          "mainJoined": mainDone.wait(timeout: .now() + .seconds(2)) == .success]
+              }
+          }
+
+          private func probe(rate: Int, launch: String, mode: String) {
+              let fm = FileManager.default
+              let dir = fm.temporaryDirectory
+              let output = dir.appendingPathComponent("format-probe.jsonl")
+              let done = dir.appendingPathComponent("format-probe.done")
+              _ = fm.createFile(atPath: output.path, contents: nil)
+              do {
+                  let handle = try FileHandle(forWritingTo: output)
+                  defer { try? handle.close() }
+                  func emit(_ row: [String: Any]) throws {
+                      var data = try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])
+                      data.append(10)
+                      try handle.write(contentsOf: data)
+                      try handle.synchronize()
+                  }
+                  func record(_ kind: String, _ extra: [String: Any] = [:]) throws {
+                      var row = extra
+                      row["kind"] = kind; row["pid"] = Int(getpid())
+                      row["launch"] = launch; row["rate"] = rate; row["mode"] = mode
+                      try emit(row)
+                  }
+                  func timed<T>(_ phase: String, _ body: () throws -> T) throws -> T {
+                      try record("setupBegin", ["phase": phase, "uptimeNs": DispatchTime.now().uptimeNanoseconds])
+                      let c0 = cpuNs()
+                      let t0 = DispatchTime.now().uptimeNanoseconds
+                      let result = try body()
+                      let t1 = DispatchTime.now().uptimeNanoseconds
+                      let c1 = cpuNs()
+                      let cpu: Any
+                      if let a = c0, let b = c1, b >= a { cpu = b - a }
+                      else { cpu = NSNull() }
+                      try record("setupEnd", ["phase": phase, "beginNs": t0, "endNs": t1,
+                                              "wallNs": t1-t0, "cpuNs": cpu])
+                      return result
+                  }
+                  let witnesses = try Witnesses(dir: dir, launch: launch)
+                  var stopped = false
+                  defer { if !stopped { _ = witnesses.stop() } }
+                  let ready = witnesses.ready()
+                  try record("witnessReady", ready)
+                  Thread.current.name = "ApoloProbeWorker"
+                  _ = pthread_setname_np("ApoloProbeWorker")
+                  var workerTID: UInt64 = 0
+                  let tidStatus = pthread_threadid_np(nil, &workerTID)
+                  try record("start", ["uptimeNs": DispatchTime.now().uptimeNanoseconds,
+                                       "workerTID": workerTID, "workerTIDStatus": Int(tidStatus)])
+                  if mode == "calibration" {
+                      // Positive control after all real launches; never part of format metrics.
+                      try timed("calibrationSleep") { Thread.sleep(forTimeInterval: 2.5) }
+                      try record("end", ["uptimeNs": DispatchTime.now().uptimeNanoseconds])
+                      let joined = witnesses.stop()
+                      stopped = true
+                      try record("witnessJoined", joined)
+                      try Data(launch.utf8).write(to: done, options: .atomic)
+                      return
+                  }
+                  var explicitSession: AVAudioSession?
+                  if mode == "explicit" {
+                      let session = try timed("sessionInstance") { AVAudioSession.sharedInstance() }
+                      try timed("setCategory") { try session.setCategory(.playback, mode: .default, options: []) }
+                      try timed("setActive") { try session.setActive(true) }
+                      explicitSession = session
+                  }
+                  let renderer = try timed("rendererInit") { AVSampleBufferAudioRenderer() }
+                  let synchronizer = try timed("synchronizerInit") { AVSampleBufferRenderSynchronizer() }
+                  try timed("attach") { synchronizer.addRenderer(renderer) }
+                  try timed("prerollGate") { synchronizer.delaysRateChangeUntilHasSufficientMediaData = true }
+                  defer { withExtendedLifetime((renderer, synchronizer, explicitSession)) {} }
+                  for index in 0...100 {
+                      try autoreleasepool {
+                          // Match AudioDecoder.createFormatDescription for stereo PCM.
+                          var asbd = AudioStreamBasicDescription(
+                              mSampleRate: Float64(rate),
+                              mFormatID: kAudioFormatLinearPCM,
+                              mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+                              mBytesPerPacket: 8, mFramesPerPacket: 1,
+                              mBytesPerFrame: 8, mChannelsPerFrame: 2,
+                              mBitsPerChannel: 32, mReserved: 0)
+                          var layout = AudioChannelLayout(
+                              mChannelLayoutTag: kAudioChannelLayoutTag_Stereo,
+                              mChannelBitmap: [], mNumberChannelDescriptions: 0,
+                              mChannelDescriptions: AudioChannelDescription())
+                          var description: CMAudioFormatDescription?
+                          if index == 0 { try record("coldBegin", ["uptimeNs": DispatchTime.now().uptimeNanoseconds]) }
+                          let cpu0 = cpuNs()
+                          let t0 = DispatchTime.now().uptimeNanoseconds
+                          let status = CMAudioFormatDescriptionCreate(
+                              allocator: kCFAllocatorDefault,
+                              asbd: &asbd,
+                              layoutSize: MemoryLayout<AudioChannelLayout>.size,
+                              layout: &layout,
+                              magicCookieSize: 0, magicCookie: nil,
+                              extensions: nil, formatDescriptionOut: &description)
+                          let t1 = DispatchTime.now().uptimeNanoseconds
+                          let cpu1 = cpuNs()
+                          var valid = false
+                          if status == noErr, let d = description,
+                             let got = CMAudioFormatDescriptionGetStreamBasicDescription(d) {
+                              var size = 0
+                              let gotLayout = CMAudioFormatDescriptionGetChannelLayout(d, sizeOut: &size)
+                              valid = got.pointee.mSampleRate == asbd.mSampleRate
+                                  && got.pointee.mFormatID == asbd.mFormatID
+                                  && got.pointee.mFormatFlags == asbd.mFormatFlags
+                                  && got.pointee.mBytesPerPacket == asbd.mBytesPerPacket
+                                  && got.pointee.mFramesPerPacket == asbd.mFramesPerPacket
+                                  && got.pointee.mBytesPerFrame == asbd.mBytesPerFrame
+                                  && got.pointee.mChannelsPerFrame == asbd.mChannelsPerFrame
+                                  && got.pointee.mBitsPerChannel == asbd.mBitsPerChannel
+                                  && gotLayout?.pointee.mChannelLayoutTag == layout.mChannelLayoutTag
+                          }
+                          let cpu: Any
+                          if let a = cpu0, let b = cpu1, b >= a { cpu = b - a }
+                          else { cpu = NSNull() }
+                          try record("call", ["index": index, "status": Int(status),
+                                    "valid": valid, "wallNs": t1 - t0, "cpuNs": cpu,
+                                    "beginNs": t0, "endNs": t1])
+                      }
+                  }
+                  // Read the session only after the format calls in both arms.
+                  // There is no public isActive getter: record activation success, not an inferred state.
+                  let observedSession = AVAudioSession.sharedInstance()
+                  try record("state", ["rateAfter": Double(synchronizer.rate),
+                                       "preroll": synchronizer.delaysRateChangeUntilHasSufficientMediaData,
+                                       "rendererCount": synchronizer.renderers.count,
+                                       "rendererStatus": renderer.status.rawValue,
+                                       "category": observedSession.category.rawValue,
+                                       "sessionMode": observedSession.mode.rawValue,
+                                       "outputPorts": observedSession.currentRoute.outputs.map { $0.portType.rawValue },
+                                       "sessionSampleRate": observedSession.sampleRate,
+                                       "ioBufferDuration": observedSession.ioBufferDuration,
+                                       "explicitActivationSucceeded": explicitSession != nil])
+                  if let session = explicitSession {
+                      try record("cleanupBegin", ["uptimeNs": DispatchTime.now().uptimeNanoseconds])
+                      let c0 = cpuNs()
+                      let t0 = DispatchTime.now().uptimeNanoseconds
+                      try session.setActive(false)
+                      let t1 = DispatchTime.now().uptimeNanoseconds
+                      let c1 = cpuNs()
+                      let cpu: Any
+                      if let a = c0, let b = c1, b >= a { cpu = b-a }
+                      else { cpu = NSNull() }
+                      try record("cleanupEnd", ["beginNs": t0, "endNs": t1, "wallNs": t1-t0, "cpuNs": cpu])
+                  }
+                  try record("end", ["uptimeNs": DispatchTime.now().uptimeNanoseconds])
+                  let joined = witnesses.stop()
+                  stopped = true
+                  try record("witnessJoined", joined)
+                  try Data(launch.utf8).write(to: done, options: .atomic)
+              } catch {
+                  try? Data(String(describing: error).utf8).write(to: dir.appendingPathComponent("format-probe.error"))
+              }
+          }
+
+          @main
+          final class ProbeDelegate: UIResponder, UIApplicationDelegate {
+              var window: UIWindow?
+              func application(_ application: UIApplication,
+                  didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+                  let w = UIWindow(frame: UIScreen.main.bounds)
+                  w.rootViewController = UIViewController()
+                  w.makeKeyAndVisible()
+                  window = w
+                  let env = ProcessInfo.processInfo.environment
+                  guard let value = env["APOLO_FORMAT_RATE"], let rate = Int(value),
+                        let launch = env["APOLO_FORMAT_LAUNCH"],
+                        let mode = env["APOLO_FORMAT_MODE"], ["implicit", "explicit", "calibration"].contains(mode) else { return true }
+                  Thread.detachNewThread { probe(rate: rate, launch: launch, mode: mode) }
+                  return true
+              }
+          }
+          SWIFT
+          cat > Probe.app/Info.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>CFBundleIdentifier</key><string>com.apolo.diag.formatcold</string>
+          <key>CFBundleExecutable</key><string>Probe</string>
+          <key>CFBundleName</key><string>FormatProbe</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleVersion</key><string>1</string>
+          <key>CFBundleShortVersionString</key><string>1.0</string>
+          <key>MinimumOSVersion</key><string>26.0</string>
+          <key>CFBundleSupportedPlatforms</key><array><string>iPhoneSimulator</string></array>
+          <key>UIDeviceFamily</key><array><integer>1</integer></array>
+          <key>LSRequiresIPhoneOS</key><true/>
+          <key>UILaunchScreen</key><dict/>
+          </dict></plist>
+          PLIST
+          cp Probe.app/Info.plist evidence/
+          SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+          ARCH=$(uname -m)
+          xcrun --sdk iphonesimulator swiftc -swift-version 5 -parse-as-library -O \
+            -sdk "$SDK" -target "$ARCH-apple-ios26.0-simulator" \
+            evidence/Probe.swift -o Probe.app/Probe 2>&1 | tee evidence/build.log
+          codesign --force --sign - Probe.app 2>&1 | tee evidence/codesign.log
+          otool -L Probe.app/Probe > evidence/linked-libraries.txt
+          shasum -a 256 evidence/Probe.swift Probe.app/Probe > evidence/build-sha256.txt
+      - name: Twelve counterbalanced fresh processes plus separate positive control
+        shell: bash
+        run: |
+          set -euo pipefail
+          ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["name"].startswith("iPhone")))')
+          echo "$ID" > evidence/simulator-id.txt
+          xcrun simctl boot "$ID" || true
+          xcrun simctl bootstatus "$ID" -b
+          xcrun simctl install "$ID" Probe.app
+          DATA=$(xcrun simctl get_app_container "$ID" "$BUNDLE" data)
+          { date -u; uptime; vm_stat; sysctl hw.ncpu hw.memsize; ps -axo pid,pcpu,pmem,comm | sort -nr -k2 | head -20; } > evidence/pressure-before.txt 2>&1 || true
+          # Host sampler never attaches by executable name or to another process.
+          # No sudo, no debugger entitlement changes, no sampling of system daemons.
+          /usr/bin/which sample > evidence/sample-path.txt 2>&1 || true
+          { python3 --version; python3 -c 'import time; print(time.get_clock_info("monotonic"))'; xcrun xctrace list templates; } > evidence/trace-tools.txt 2>&1 || true
+          cat > evidence/watch.py <<'PY'
+          import json, pathlib, re, subprocess, sys, time
+          root=pathlib.Path(sys.argv[1]); token=sys.argv[2]; pid=int(sys.argv[3])
+          output=pathlib.Path("evidence")
+          log=root/"format-probe.jsonl"; done=root/"format-probe.done"; error=root/"format-probe.error"
+          attempts=[]; seen=set(); child=None; active=None; handle=None; observed={}
+          start=time.monotonic_ns(); deadline=start+180_000_000_000
+          def rows():
+              if not log.exists(): return []
+              data=log.read_bytes()
+              # Ignore an incomplete final line while the writer is active.
+              return [json.loads(l) for l in data.splitlines(keepends=True) if l.endswith(b"\n")]
+          def finish(kill=False):
+              global child,active,handle
+              if kill and child.poll() is None: child.kill()
+              active["returncode"]=child.wait()
+              active["hostCommandEndNs"]=time.monotonic_ns()
+              active["killed"]=kill
+              handle.close()
+              report=output/active["report"]
+              contents=report.read_text(errors="replace") if report.exists() else ""
+              active["reportBytes"]=report.stat().st_size if report.exists() else 0
+              active["pidHeaderMatches"]=bool(re.search(r"(?m)^Process:.*\["+str(pid)+r"\]",contents))
+              active["workerNamePresent"]="ApoloProbeWorker" in contents
+              active["callGraphPresent"]="Call graph:" in contents
+              attempts.append(active); child=None; active=None; handle=None
+          try:
+              while time.monotonic_ns()<deadline:
+                  now=time.monotonic_ns()
+                  if child is not None and child.poll() is not None: finish()
+                  elif child is not None and now-active["hostCommandBeginNs"]>6_000_000_000: finish(True)
+                  rs=rows()
+                  if any(r.get("launch")!=token or r.get("pid")!=pid for r in rs):
+                      raise RuntimeError("probe identity mismatch")
+                  if done.exists() or error.exists(): break
+                  # Only a complete unmatched begin marker can trigger sampling.
+                  scope=None
+                  for row in rs:
+                      k=row["kind"]
+                      if k=="setupBegin": scope=(row["phase"],row["uptimeNs"])
+                      elif k=="coldBegin": scope=("formatCold",row["uptimeNs"])
+                      elif k=="cleanupBegin": scope=("cleanup",row["uptimeNs"])
+                      elif k in ("setupEnd","cleanupEnd","call","end"): scope=None
+                  if scope is not None:
+                      observed.setdefault(scope,now)
+                      age=now-observed[scope]
+                      if age>=350_000_000 and child is None and scope not in seen and len(attempts)<3:
+                          seen.add(scope)
+                          name=token+"-"+str(len(attempts)+1)+"-"+scope[0]
+                          report=name+".sample.txt"
+                          active={"phase":scope[0],"markerNs":scope[1],"firstObservedHostNs":observed[scope],
+                                  "hostCommandBeginNs":time.monotonic_ns(),"report":report,"pid":pid}
+                          handle=(output/(name+".sample.stderr.txt")).open("wb")
+                          try:
+                              child=subprocess.Popen(["/usr/bin/sample",str(pid),"1","10","-file",str(output/report)],stdout=handle,stderr=subprocess.STDOUT)
+                          except OSError as e:
+                              handle.close(); handle=None
+                              active.update(error=repr(e),hostCommandEndNs=time.monotonic_ns())
+                              attempts.append(active); active=None
+                  time.sleep(.05)
+          finally:
+              if child is not None:
+                  try: child.wait(timeout=2)
+                  except subprocess.TimeoutExpired: finish(True)
+                  else: finish()
+              (output/(token+".sampling.json")).write_text(json.dumps({"launch":token,"pid":pid,"attempts":attempts},indent=2))
+          PY
+          python3 -m py_compile evidence/watch.py
+          rc=0
+          for n in 1 2 3 4 5 6 7 8 9 10 11 12 13; do
+            if (( n == 13 )); then mode=calibration
+            elif (( (n + BLOCK) % 2 == 0 )); then mode=implicit; else mode=explicit; fi
+            token="$RATE-$BLOCK-$mode-$n"
+            xcrun simctl terminate "$ID" "$BUNDLE" 2>/dev/null || true
+            rm -f "$DATA/tmp/format-probe.jsonl" "$DATA/tmp/format-probe.done" "$DATA/tmp/format-probe.error" "$DATA/tmp/format-probe.independent" "$DATA/tmp/format-probe.main"
+            if ! SIMCTL_CHILD_APOLO_FORMAT_RATE="$RATE" SIMCTL_CHILD_APOLO_FORMAT_LAUNCH="$token" SIMCTL_CHILD_APOLO_FORMAT_MODE="$mode" \
+              xcrun simctl launch "$ID" "$BUNDLE" > "evidence/$token.launch" 2>&1; then
+              rc=1
+              continue
+            fi
+            PID=$(awk -v b="$BUNDLE:" '$1==b && $2 ~ /^[0-9]+$/ {print $2}' "evidence/$token.launch")
+            if [[ "$PID" =~ ^[0-9]+$ ]]; then
+              python3 evidence/watch.py "$DATA/tmp" "$token" "$PID" > "evidence/$token.monitor.log" 2>&1 || true
+            else
+              echo "No unambiguous simctl PID" > "evidence/$token.monitor.log"
+              start=$SECONDS
+              while [[ ! -f "$DATA/tmp/format-probe.done" && ! -f "$DATA/tmp/format-probe.error" && $((SECONDS-start)) -lt 180 ]]; do sleep 1; done
+            fi
+            for suffix in jsonl done error independent main; do
+              if [[ -f "$DATA/tmp/format-probe.$suffix" ]]; then
+                cp "$DATA/tmp/format-probe.$suffix" "evidence/$token.$suffix"
+              fi
+            done
+            if [[ ! -f "evidence/$token.done" ]] || [[ "$(cat "evidence/$token.done")" != "$token" ]]; then
+              echo "Incomplete process $token (180s watchdog or error)" | tee "evidence/$token.incomplete"
+              if [[ "$mode" != calibration ]]; then rc=1; fi
+            fi
+            xcrun simctl terminate "$ID" "$BUNDLE" 2>/dev/null || true
+          done
+          { date -u; uptime; vm_stat; ps -axo pid,pcpu,pmem,comm | sort -nr -k2 | head -20; } > evidence/pressure-after.txt 2>&1 || true
+          exit "$rc"
+      - name: Validate coverage and report distributions
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p evidence
+          python3 - <<'PY'
+          import json, math, os, pathlib, statistics
+          p=pathlib.Path("evidence")
+          rate=int(os.environ["RATE"]); block=int(os.environ["BLOCK"])
+          errors=[]; pids=set(); groups={m:{"cold":[],"warm":[],"processes":[]} for m in ("implicit","explicit")}
+          session_phases=["sessionInstance","setCategory","setActive"]
+          renderer_phases=["rendererInit","synchronizerInit","attach","prerollGate"]
+          phases=session_phases+renderer_phases
+          def dist(vals):
+              vals=sorted(vals)
+              if not vals: return {"n":0}
+              return {"n":len(vals),"minMs":vals[0]/1e6,"medianMs":statistics.median(vals)/1e6,
+                      "p95Ms":vals[math.ceil(.95*len(vals))-1]/1e6,"maxMs":vals[-1]/1e6,
+                      "ge20s":sum(v>=20e9 for v in vals)}
+          def read_ticks(token,pid,kind):
+              ticks=[]
+              path=p/f"{token}.{kind}"
+              for line in path.read_text().splitlines():
+                  a,b,c=line.split(",")
+                  assert int(a)==pid and b==token
+                  ticks.append(int(c))
+              assert all(b>a for a,b in zip(ticks,ticks[1:]))
+              return ticks
+          def cover(ticks,begin,end,threshold):
+              closed=[(a,b) for a,b in zip(ticks,ticks[1:]) if a<end and b>begin]
+              gaps=[(a,b) for a,b in closed if b-a>=threshold]
+              return {"covered":bool(ticks and ticks[0]<=begin and ticks[-1]>=end),
+                      "ticksInside":sum(begin<=t<=end for t in ticks),
+                      "gapCount":len(gaps),
+                      "maxGapMs":max((b-a for a,b in closed),default=0)/1e6,
+                      "maxGapOverlapMs":max((min(b,end)-max(a,begin) for a,b in gaps),default=0)/1e6,
+                      "gapOverlapMs":sum(min(b,end)-max(a,begin) for a,b in gaps)/1e6}
+          for n in range(1,13):
+              mode="implicit" if (n+block)%2==0 else "explicit"
+              token=f"{rate}-{block}-{mode}-{n}"
+              group=groups[mode]
+              try:
+                  rows=[json.loads(l) for l in (p/f"{token}.jsonl").read_text().splitlines()]
+                  starts=[r for r in rows if r["kind"]=="start"]
+                  ends=[r for r in rows if r["kind"]=="end"]
+                  calls=[r for r in rows if r["kind"]=="call"]
+                  assert len(starts)==len(ends)==1
+                  pid=starts[0]["pid"]
+                  assert pid not in pids
+                  pids.add(pid)
+                  assert all(r["pid"]==pid and r["launch"]==token and r["rate"]==rate and r["mode"]==mode for r in rows)
+                  assert (p/f"{token}.done").read_text()==token
+                  assert [r["index"] for r in calls]==list(range(101))
+                  assert all(r["status"]==0 and r["valid"] and r["wallNs"]>=0 and isinstance(r["cpuNs"],int) and r["cpuNs"]>=0 and r["endNs"]-r["beginNs"]==r["wallNs"] for r in calls)
+                  assert all(b["beginNs"]>=a["endNs"] for a,b in zip(calls,calls[1:]))
+                  begins=[r for r in rows if r["kind"]=="setupBegin"]
+                  setup=[r for r in rows if r["kind"]=="setupEnd"]
+                  states=[r for r in rows if r["kind"]=="state"]
+                  assert len(states)==1
+                  expected=phases if mode=="explicit" else renderer_phases
+                  assert [r["phase"] for r in begins]==[r["phase"] for r in setup]==expected
+                  assert all(r["endNs"]<=calls[0]["beginNs"] and r["wallNs"]==r["endNs"]-r["beginNs"] and r["wallNs"]>=0 and isinstance(r["cpuNs"],int) and r["cpuNs"]>=0 for r in setup)
+                  assert all(b["beginNs"]>=a["endNs"] for a,b in zip(setup,setup[1:]))
+                  state=states[0]
+                  assert state["rendererCount"]==1 and state["rateAfter"]==0 and state["preroll"] is True
+                  assert state["explicitActivationSucceeded"] is (mode=="explicit")
+                  cleanup=[r for r in rows if r["kind"]=="cleanupEnd"]
+                  cleanup_begins=[r for r in rows if r["kind"]=="cleanupBegin"]
+                  assert len(cleanup)==len(cleanup_begins)==(1 if mode=="explicit" else 0)
+                  if mode=="explicit":
+                      assert state["category"]=="AVAudioSessionCategoryPlayback"
+                      assert state["sessionMode"]=="AVAudioSessionModeDefault"
+                      assert all(r["beginNs"]>=calls[-1]["endNs"] and r["wallNs"]==r["endNs"]-r["beginNs"] and r["wallNs"]>=0 and isinstance(r["cpuNs"],int) and r["cpuNs"]>=0 for r in cleanup)
+                  ready=[r for r in rows if r["kind"]=="witnessReady"]
+                  joined=[r for r in rows if r["kind"]=="witnessJoined"]
+                  assert len(ready)==len(joined)==1
+                  assert len([r for r in rows if r["kind"]=="coldBegin"])==1
+                  ticks={kind:read_ticks(token,pid,kind) for kind in ("independent","main")}
+                  # Missing initial/tail coverage is not interpreted as an absence of gaps.
+                  scopes=[(r["phase"],r) for r in setup]+[("formatCold",calls[0])]+[("formatWarm"+str(r["index"]),r) for r in calls[1:] if r["wallNs"]>=50e6]+[("cleanup",r) for r in cleanup]
+                  coverage=[{"phase":name,"beginNs":r["beginNs"],"endNs":r["endNs"],"wallMs":r["wallNs"]/1e6,
+                             "cpuMs":r["cpuNs"]/1e6,
+                             "independent":cover(ticks["independent"],r["beginNs"],r["endNs"],50_000_000),
+                             "main":cover(ticks["main"],r["beginNs"],r["endNs"],100_000_000)}
+                            for name,r in scopes]
+                  witness={"ready":ready[0],"joined":joined[0],"streams":{k:{"count":len(v),"first":v[0] if v else None,"last":v[-1] if v else None} for k,v in ticks.items()},"scopes":coverage}
+                  (p/f"{token}.coverage.json").write_text(json.dumps(witness,indent=2,sort_keys=True))
+                  print("HEARTBEAT PROCESS "+json.dumps({"launch":token,"pid":pid,"witness":witness},sort_keys=True),flush=True)
+                  group["cold"].append(calls[0]); group["warm"].extend(calls[1:])
+                  group["processes"].append({"launch":token,"pid":pid,"cold":calls[0],"setup":setup,"state":states[0],"cleanup":cleanup,"setupToFirstEndNs":calls[0]["endNs"]-setup[0]["beginNs"],"warmWall":dist([r["wallNs"] for r in calls[1:]]),"warmCpu":dist([r["cpuNs"] for r in calls[1:]])})
+              except Exception as e:
+                  errors.append({"launch":token,"error":repr(e)})
+          # Sampling is a separate feasibility outcome: denial or no trigger is not an audio failure.
+          sampling=[]
+          for n in range(1,14):
+              mode="calibration" if n==13 else ("implicit" if (n+block)%2==0 else "explicit")
+              token=f"{rate}-{block}-{mode}-{n}"
+              try:
+                  rows=[json.loads(l) for l in (p/f"{token}.jsonl").read_text().splitlines()]
+                  start=next(r for r in rows if r["kind"]=="start")
+                  pid=start["pid"]
+                  assert all(r["pid"]==pid and r["launch"]==token for r in rows)
+                  data=json.loads((p/f"{token}.sampling.json").read_text())
+                  assert data["pid"]==pid and data["launch"]==token
+                  scopes={r["phase"]:r for r in rows if r["kind"]=="setupEnd"}
+                  scopes.update({"formatCold":r for r in rows if r["kind"]=="call" and r["index"]==0})
+                  scopes.update({"cleanup":r for r in rows if r["kind"]=="cleanupEnd"})
+                  attempts=[]
+                  for a in data["attempts"]:
+                      scope=scopes.get(a["phase"])
+                      # Clock alignment is plausible only if the app marker was observed
+                      # after its timestamp and within 1s. Command window is NOT sample timestamps.
+                      delay=a["firstObservedHostNs"]-a["markerNs"]
+                      aligned=0<=delay<=1_000_000_000
+                      overlap=None
+                      if aligned and scope and "hostCommandEndNs" in a:
+                          overlap=max(0,min(scope["endNs"],a["hostCommandEndNs"])-max(scope["beginNs"],a["hostCommandBeginNs"]))/1e6
+                      report=(p/a["report"])
+                      candidate=[]
+                      if report.exists():
+                          candidate=[l.strip()[:300] for l in report.read_text(errors="replace").splitlines()
+                                     if any(k in l for k in ("ApoloProbeWorker","CMAudioFormatDescriptionCreate","mach_msg","__psynch","__ulock","semaphore_wait","nanosleep","setCategory","addRenderer"))][:24]
+                      attempts.append(a|{"clockPlausible":aligned,"markerObservationDelayMs":delay/1e6,
+                                        "commandOverlapMs":overlap,"scopeWallMs":scope["wallNs"]/1e6 if scope else None,
+                                        "candidateLinesUnattributed":candidate})
+                  item={"launch":token,"pid":pid,"workerTID":start.get("workerTID"),
+                        "workerTIDStatus":start.get("workerTIDStatus"),"attempts":attempts,
+                        "completed":(p/f"{token}.done").exists()}
+                  if mode=="calibration":
+                      c=scopes.get("calibrationSleep")
+                      item["calibrationWallMs"]=c["wallNs"]/1e6 if c else None
+                      item["calibrationReportCandidate"]=any(a.get("returncode")==0 and a.get("pidHeaderMatches") and a.get("callGraphPresent") and a.get("workerNamePresent") and (a.get("commandOverlapMs") or 0)>0 for a in attempts)
+              except Exception as e:
+                  item={"launch":token,"samplingError":repr(e)}
+              sampling.append(item)
+              print("STACK PROCESS "+json.dumps(item,sort_keys=True),flush=True)
+          (p/"sampling-summary.json").write_text(json.dumps(sampling,indent=2,sort_keys=True))
+          summary={"rate":rate,"block":block,"errors":errors,"modes":{}}
+          for mode,g in groups.items():
+              cold=g["cold"]; warm=g["warm"]; process=g["processes"]
+              summary["modes"][mode]={"processes":process,
+                   "coldWall":dist([r["wallNs"] for r in cold]),"coldCpu":dist([r["cpuNs"] for r in cold]),
+                   "warmWall":dist([r["wallNs"] for r in warm]),"warmCpu":dist([r["cpuNs"] for r in warm]),
+                   "setupToFirstEnd":dist([proc["setupToFirstEndNs"] for proc in process]),
+                   "cleanupWall":dist([r["wallNs"] for proc in process for r in proc["cleanup"]]),
+                   "setupWall":{phase:dist([r["wallNs"] for proc in process for r in proc["setup"] if r["phase"]==phase]) for phase in phases},
+                   "setupCpu":{phase:dist([r["cpuNs"] for proc in process for r in proc["setup"] if r["phase"]==phase]) for phase in phases}}
+          (p/"summary.json").write_text(json.dumps(summary,indent=2,sort_keys=True))
+          print("FORMAT STACK SUMMARY "+json.dumps(summary,sort_keys=True),flush=True)
+          assert not errors and len(pids)==12 and all(len(g["cold"])==6 and len(g["warm"])==600 for g in groups.values())
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: b105-format-stack-${{ matrix.rate }}-block${{ matrix.block }}-${{ github.run_id }}
+          path: evidence/
+          if-no-files-found: error
