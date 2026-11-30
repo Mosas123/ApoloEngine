@@ -318,7 +318,8 @@ jobs:
                           try timed("enqueue" + String(index)) { renderer.enqueue(buffer) }
                           submitted += 1
                           try record("pcmSubmitted", ["index": index, "status": renderer.status.rawValue,
-                              "clock": clockValue(), "rate": Double(synchronizer.rate)])
+                              "clock": clockValue(), "rate": Double(synchronizer.rate),
+                              "uptimeNs": DispatchTime.now().uptimeNanoseconds])
                       }
                   }
                   let observationStart = DispatchTime.now().uptimeNanoseconds
@@ -326,6 +327,7 @@ jobs:
                       for index in 0...40 {
                           try record("pcmClock", ["index": index,
                               "elapsedNs": DispatchTime.now().uptimeNanoseconds - observationStart,
+                              "uptimeNs": DispatchTime.now().uptimeNanoseconds,
                               "clock": clockValue(), "rate": Double(synchronizer.rate),
                               "status": renderer.status.rawValue, "ready": renderer.isReadyForMoreMediaData])
                           if index < 40 { Thread.sleep(forTimeInterval: 0.025) }
@@ -720,7 +722,9 @@ jobs:
                   assert state["explicitActivationSucceeded"] is (mode=="explicit")
                   finite=[r["clock"] for r in clocks if isinstance(r["clock"],(float,int)) and math.isfinite(r["clock"])]
                   clock_delta=finite[-1]-finite[0] if len(finite)>=2 else None
-                  observation={"submitted":len(submitted),"readiness":readiness,"submissions":submitted,"clock":clocks,"outcome":outcome,
+                  request=next((r for r in setup if r["phase"]=="requestRate"),None)
+                  first_positive=next((r for r in submitted+clocks if isinstance(r["clock"],(float,int)) and r["clock"]>=.05),None)
+                  observation={"firstObservedClock50msNs":first_positive["uptimeNs"]-request["beginNs"] if request and first_positive else None,"submitted":len(submitted),"readiness":readiness,"submissions":submitted,"clock":clocks,"outcome":outcome,
                       "finiteClockCount":len(finite),"clockDeltaSeconds":clock_delta,
                       "clockAdvanced":clock_delta is not None and clock_delta>=.05,
                       "firstSubmitEndNs":next((r["endNs"]-starts[0]["uptimeNs"] for r in setup if r["phase"]=="enqueue0"),None)}
@@ -821,6 +825,7 @@ jobs:
                    "setupEnd":dist([proc["setupEndNs"] for proc in process]),
                    "setupThreadCpu":dist([proc["setupThreadCpuNs"] for proc in process]),
                    "firstSubmitEnd":dist([proc["observation"]["firstSubmitEndNs"] for proc in process if proc["observation"]["firstSubmitEndNs"] is not None]),
+                   "firstObservedClock50ms":dist([proc["observation"]["firstObservedClock50msNs"] for proc in process if proc["observation"]["firstObservedClock50msNs"] is not None]),
                    "cleanupWall":dist([r["wallNs"] for proc in process for r in proc["cleanup"]]),
                    "setupWall":{phase:dist([r["wallNs"] for proc in process for r in proc["setup"] if r["phase"]==phase]) for phase in phases},
                    "setupCpu":{phase:dist([r["cpuNs"] for proc in process for r in proc["setup"] if r["phase"]==phase]) for phase in phases}}
