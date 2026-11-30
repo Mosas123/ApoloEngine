@@ -116,7 +116,15 @@ final class B105LivenessPhaseTests: XCTestCase {
             try FileManager.default.removeItem(at: pcmGate)
         }
         let settled = await wait {
-            trace.all().contains { $0.hasPrefix("g0.b10u.fire ") && self.fields($0)["id"] == id } && engine.state == .finished
+            let entries = trace.all()
+            let fires = entries.filter { $0.hasPrefix("g0.b10u.fire ") && self.fields($0)["id"] == id }.map(self.fields)
+            return fires.contains { fire in
+                entries.contains {
+                    let f = self.fields($0)
+                    return $0.hasPrefix("g0.b105a.stateApplied ") && f["state"] == "finished" &&
+                        f["id"] == id && f["token"] == fire["token"] && f["epoch"] == String(epoch)
+                }
+            } && engine.state == .finished
         }
         XCTAssertTrue(settled)
         let events = trace.all()
@@ -301,9 +309,19 @@ final class B105LivenessPhaseTests: XCTestCase {
         let cancels = events.filter { $0.hasPrefix("g0.b10u.cancel ") && fields($0)["id"] == id }.map(fields)
         let publishes = events.filter { $0.hasPrefix("g0.b105a.publish ") && fields($0)["id"] == id && fields($0)["state"] == "finished" }.map(fields)
         let finishDispatches = events.filter { $0.hasPrefix("g0.b105a.finishDispatch ") && fields($0)["id"] == id }.map(fields)
-        let submits = events.filter { $0.hasPrefix("g0.b105a.stateSubmit ") && fields($0)["state"] == "finished" && fields($0)["epoch"] == String(epoch) }.map(fields)
-        let received = events.filter { $0.hasPrefix("g0.b105a.stateReceive ") && fields($0)["state"] == "finished" }.map(fields)
-        let applied = events.filter { $0.hasPrefix("g0.b105a.stateApplied ") && fields($0)["state"] == "finished" }.map(fields)
+        let finishToken = fires.last?["token"]
+        func matchingFinish(_ prefix: String) -> [[String:String]] {
+            events.filter {
+                let f = fields($0)
+                return $0.hasPrefix(prefix) && f["state"] == "finished" && f["id"] == id &&
+                    f["epoch"] == String(epoch) && finishToken != nil && f["token"] == finishToken
+            }.map(fields)
+        }
+        let submits = matchingFinish("g0.b105a.stateSubmit ")
+        let received = matchingFinish("g0.b105a.stateReceive ")
+        let applied = matchingFinish("g0.b105a.stateApplied ")
+        row["finishToken"] = finishToken.map { $0 as Any } ?? NSNull()
+        row["otherFinishApplyCount"] = events.filter { $0.hasPrefix("g0.b105a.stateApplied ") && fields($0)["state"] == "finished" && fields($0)["id"] != id }.count
         row["successorEOFCount"] = successorEOF.count
         row["scheduleCount"] = schedules.count
         row["fireCount"] = fires.count
