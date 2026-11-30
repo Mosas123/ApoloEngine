@@ -1,0 +1,842 @@
+name: G0 B10.5r active PCM and clock
+
+on:
+  pull_request:
+    branches: [diag/g0-b105-renderer-order-20261130]
+    paths:
+      - '.github/workflows/g0-b105-active-pcm.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apolo-b105-active-pcm-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  isolated:
+    if: github.head_ref == 'diag/g0-b105-active-pcm-20261130'
+    runs-on: macos-26
+    timeout-minutes: 105
+    strategy:
+      fail-fast: false
+      matrix:
+        rate: [44100, 48000]
+        block: [1, 2]
+    env:
+      RATE: ${{ matrix.rate }}
+      BLOCK: ${{ matrix.block }}
+      BUNDLE: com.apolo.diag.formatcold
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: '26.6'
+      - name: Build standalone simulator probe (no engine dependency)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence Probe.app
+          { sw_vers; xcodebuild -version; uname -m; xcrun simctl list runtimes; xcrun simctl list devices available; } > evidence/environment.txt
+          git rev-parse HEAD > evidence/head.txt
+          git show HEAD:Sources/ApoloEngine/AudioDecoder.swift > evidence/reference-AudioDecoder.swift
+          git show HEAD:Sources/ApoloEngine/LibavcodecAudioHost.swift > evidence/reference-LibavcodecAudioHost.swift
+          cat > evidence/Probe.swift <<'SWIFT'
+          import UIKit
+          import CoreMedia
+          import AudioToolbox
+          import AVFoundation
+          import Darwin
+
+          private func cpuNs() -> UInt64? {
+              var t = timespec()
+              guard clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) == 0 else { return nil }
+              return UInt64(t.tv_sec) * 1_000_000_000 + UInt64(t.tv_nsec)
+          }
+
+          // Independent thread and main-queue timer have separate files and no shared lock.
+          // A timestamp proves execution at that instant, not continuous CPU availability.
+          private final class Witnesses: @unchecked Sendable {
+              let independentReady = DispatchSemaphore(value: 0)
+              let mainReady = DispatchSemaphore(value: 0)
+              let independentStop = DispatchSemaphore(value: 0)
+              let independentDone = DispatchSemaphore(value: 0)
+              let mainDone = DispatchSemaphore(value: 0)
+              let mainTimer: DispatchSourceTimer
+              init(dir: URL, launch: String) throws {
+                  let fm = FileManager.default
+                  let iURL = dir.appendingPathComponent("format-probe.independent")
+                  let mURL = dir.appendingPathComponent("format-probe.main")
+                  _ = fm.createFile(atPath: iURL.path, contents: nil)
+                  _ = fm.createFile(atPath: mURL.path, contents: nil)
+                  let ih = try FileHandle(forWritingTo: iURL)
+                  let mh = try FileHandle(forWritingTo: mURL)
+                  let prefix = "\(getpid()),\(launch),"
+                  let ir = independentReady, istop = independentStop, idone = independentDone
+                  let mr = mainReady, mdone = mainDone
+                  mainTimer = DispatchSource.makeTimerSource(queue: .main)
+                  var mainFirst = true
+                  mainTimer.setEventHandler {
+                      let tick = DispatchTime.now().uptimeNanoseconds
+                      do {
+                          try mh.write(contentsOf: Data((prefix + String(tick) + "\n").utf8))
+                          if mainFirst { mainFirst = false; mr.signal() }
+                      } catch { /* missing samples remain visible in coverage */ }
+                  }
+                  mainTimer.setCancelHandler {
+                      try? mh.close()
+                      mdone.signal()
+                  }
+                  mainTimer.schedule(deadline: .now(), repeating: .milliseconds(20), leeway: .milliseconds(2))
+                  mainTimer.resume()
+                  Thread.detachNewThread {
+                      defer { try? ih.close(); idone.signal() }
+                      var first = true
+                      repeat {
+                          let tick = DispatchTime.now().uptimeNanoseconds
+                          do {
+                              try ih.write(contentsOf: Data((prefix + String(tick) + "\n").utf8))
+                              if first { first = false; ir.signal() }
+                          } catch { /* do not invent ticks */ }
+                      } while istop.wait(timeout: .now() + .milliseconds(20)) == .timedOut
+                  }
+              }
+              func ready() -> [String: Bool] {
+                  ["independentReady": independentReady.wait(timeout: .now() + .seconds(5)) == .success,
+                   "mainReady": mainReady.wait(timeout: .now() + .seconds(5)) == .success]
+              }
+              func stop() -> [String: Bool] {
+                  // Leave tail coverage for the final measured scope.
+                  Thread.sleep(forTimeInterval: 0.1)
+                  independentStop.signal()
+                  mainTimer.cancel()
+                  return ["independentJoined": independentDone.wait(timeout: .now() + .seconds(2)) == .success,
+                          "mainJoined": mainDone.wait(timeout: .now() + .seconds(2)) == .success]
+              }
+          }
+
+          private func probe(rate: Int, launch: String, mode: String) {
+              let fm = FileManager.default
+              let dir = fm.temporaryDirectory
+              let output = dir.appendingPathComponent("format-probe.jsonl")
+              let done = dir.appendingPathComponent("format-probe.done")
+              _ = fm.createFile(atPath: output.path, contents: nil)
+              do {
+                  let handle = try FileHandle(forWritingTo: output)
+                  defer { try? handle.close() }
+                  func emit(_ row: [String: Any]) throws {
+                      var data = try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])
+                      data.append(10)
+                      try handle.write(contentsOf: data)
+                      try handle.synchronize()
+                  }
+                  func record(_ kind: String, _ extra: [String: Any] = [:]) throws {
+                      var row = extra
+                      row["kind"] = kind; row["pid"] = Int(getpid())
+                      row["launch"] = launch; row["rate"] = rate; row["mode"] = mode
+                      try emit(row)
+                  }
+                  func timed<T>(_ phase: String, _ body: () throws -> T) throws -> T {
+                      try record("setupBegin", ["phase": phase, "uptimeNs": DispatchTime.now().uptimeNanoseconds])
+                      let c0 = cpuNs()
+                      let t0 = DispatchTime.now().uptimeNanoseconds
+                      let result = try body()
+                      let t1 = DispatchTime.now().uptimeNanoseconds
+                      let c1 = cpuNs()
+                      let cpu: Any
+                      if let a = c0, let b = c1, b >= a { cpu = b - a }
+                      else { cpu = NSNull() }
+                      try record("setupEnd", ["phase": phase, "beginNs": t0, "endNs": t1,
+                                              "wallNs": t1-t0, "cpuNs": cpu])
+                      return result
+                  }
+                  let witnesses = try Witnesses(dir: dir, launch: launch)
+                  var stopped = false
+                  defer { if !stopped { _ = witnesses.stop() } }
+                  let ready = witnesses.ready()
+                  try record("witnessReady", ready)
+                  Thread.current.name = "ApoloProbeWorker"
+                  _ = pthread_setname_np("ApoloProbeWorker")
+                  var workerTID: UInt64 = 0
+                  let tidStatus = pthread_threadid_np(nil, &workerTID)
+                  try record("monitorReady", ["uptimeNs": DispatchTime.now().uptimeNanoseconds,
+                                       "workerTID": workerTID, "workerTIDStatus": Int(tidStatus)])
+                  let arm = dir.appendingPathComponent("format-probe.arm")
+                  let release = dir.appendingPathComponent("format-probe.release")
+                  func tokenMatches(_ url: URL) -> Bool {
+                      (try? String(contentsOf: url, encoding: .utf8)) == launch
+                  }
+                  let armDeadline = DispatchTime.now() + .seconds(210)
+                  while !tokenMatches(arm) && DispatchTime.now() < armDeadline {
+                      Thread.sleep(forTimeInterval: 0.02)
+                  }
+                  guard tokenMatches(arm) else { throw NSError(domain: "ProbeArmTimeout", code: 1) }
+                  try record("start", ["uptimeNs": DispatchTime.now().uptimeNanoseconds,
+                                       "workerTID": workerTID, "workerTIDStatus": Int(tidStatus)])
+                  func formatCall(_ index: Int) throws -> CMAudioFormatDescription {
+                      try autoreleasepool {
+                          // Match AudioDecoder.createFormatDescription for stereo PCM.
+                          var asbd = AudioStreamBasicDescription(
+                              mSampleRate: Float64(rate),
+                              mFormatID: kAudioFormatLinearPCM,
+                              mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+                              mBytesPerPacket: 8, mFramesPerPacket: 1,
+                              mBytesPerFrame: 8, mChannelsPerFrame: 2,
+                              mBitsPerChannel: 32, mReserved: 0)
+                          var layout = AudioChannelLayout(
+                              mChannelLayoutTag: kAudioChannelLayoutTag_Stereo,
+                              mChannelBitmap: [], mNumberChannelDescriptions: 0,
+                              mChannelDescriptions: AudioChannelDescription())
+                          var description: CMAudioFormatDescription?
+                          if index == 0 { try record("coldBegin", ["uptimeNs": DispatchTime.now().uptimeNanoseconds]) }
+                          let cpu0 = cpuNs()
+                          let t0 = DispatchTime.now().uptimeNanoseconds
+                          let status = CMAudioFormatDescriptionCreate(
+                              allocator: kCFAllocatorDefault,
+                              asbd: &asbd,
+                              layoutSize: MemoryLayout<AudioChannelLayout>.size,
+                              layout: &layout,
+                              magicCookieSize: 0, magicCookie: nil,
+                              extensions: nil, formatDescriptionOut: &description)
+                          let t1 = DispatchTime.now().uptimeNanoseconds
+                          let cpu1 = cpuNs()
+                          var valid = false
+                          if status == noErr, let d = description,
+                             let got = CMAudioFormatDescriptionGetStreamBasicDescription(d) {
+                              var size = 0
+                              let gotLayout = CMAudioFormatDescriptionGetChannelLayout(d, sizeOut: &size)
+                              valid = got.pointee.mSampleRate == asbd.mSampleRate
+                                  && got.pointee.mFormatID == asbd.mFormatID
+                                  && got.pointee.mFormatFlags == asbd.mFormatFlags
+                                  && got.pointee.mBytesPerPacket == asbd.mBytesPerPacket
+                                  && got.pointee.mFramesPerPacket == asbd.mFramesPerPacket
+                                  && got.pointee.mBytesPerFrame == asbd.mBytesPerFrame
+                                  && got.pointee.mChannelsPerFrame == asbd.mChannelsPerFrame
+                                  && got.pointee.mBitsPerChannel == asbd.mBitsPerChannel
+                                  && gotLayout?.pointee.mChannelLayoutTag == layout.mChannelLayoutTag
+                          }
+                          let cpu: Any
+                          if let a = cpu0, let b = cpu1, b >= a { cpu = b - a }
+                          else { cpu = NSNull() }
+                          try record("call", ["index": index, "status": Int(status),
+                                    "valid": valid, "wallNs": t1 - t0, "cpuNs": cpu,
+                                    "beginNs": t0, "endNs": t1])
+                          guard valid, let d = description else { throw NSError(domain: "ProbeFormat", code: Int(status)) }
+                          return d
+                      }
+                  }
+                  var explicitSession: AVAudioSession?
+                  if mode == "explicit" {
+                      let session = try timed("sessionInstance") { AVAudioSession.sharedInstance() }
+                      try timed("setCategory") { try session.setCategory(.playback, mode: .default, options: []) }
+                      try timed("setActive") { try session.setActive(true) }
+                      explicitSession = session
+                  }
+                  let arms = ["idle", "queued", "gated", "ungated"].filter { launch.contains("-" + $0 + "-") }
+                  guard arms.count == 1, let experimentArm = arms.first else { throw NSError(domain: "ProbeArmInvalid", code: 2) }
+                  let playing = experimentArm == "gated" || experimentArm == "ungated"
+                  let gate = experimentArm != "ungated"
+                  let renderer = try timed("rendererInit") { AVSampleBufferAudioRenderer() }
+                  let synchronizer = try timed("synchronizerInit") { AVSampleBufferRenderSynchronizer() }
+                  try timed("attach") { synchronizer.addRenderer(renderer) }
+                  try timed("prerollGate") { synchronizer.delaysRateChangeUntilHasSufficientMediaData = gate }
+                  defer { withExtendedLifetime((renderer, synchronizer, explicitSession)) {} }
+                  let format = try formatCall(0)
+                  let frames = rate / 10
+                  let buffers: [CMSampleBuffer] = try timed("buildPCM") {
+                      var result: [CMSampleBuffer] = []
+                      for index in 0..<12 {
+                          let start = index * frames
+                          var samples: [Float] = []
+                          samples.reserveCapacity(frames * 2)
+                          for frame in 0..<frames {
+                              let x = Float(((start + frame) % 64) - 32) / 4096
+                              samples.append(x); samples.append(-x)
+                          }
+                          let bytes = samples.withUnsafeBytes { Data($0) }
+                          var block: CMBlockBuffer?
+                          let allocation = CMBlockBufferCreateWithMemoryBlock(
+                              allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: bytes.count,
+                              blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
+                              offsetToData: 0, dataLength: bytes.count,
+                              flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block)
+                          guard allocation == noErr, let storage = block else { throw NSError(domain: "ProbeBlock", code: Int(allocation)) }
+                          let write = bytes.withUnsafeBytes { raw in
+                              CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: storage, offsetIntoDestination: 0, dataLength: bytes.count)
+                          }
+                          guard write == noErr else { throw NSError(domain: "ProbeWrite", code: Int(write)) }
+                          let pts = CMTime(value: Int64(start), timescale: Int32(rate))
+                          var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: Int32(rate)),
+                              presentationTimeStamp: pts, decodeTimeStamp: .invalid)
+                          var sample: CMSampleBuffer?
+                          let created = CMSampleBufferCreate(allocator: kCFAllocatorDefault, dataBuffer: storage,
+                              dataReady: true, makeDataReadyCallback: nil, refcon: nil, formatDescription: format,
+                              sampleCount: frames, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+                              sampleSizeEntryCount: 0, sampleSizeArray: nil, sampleBufferOut: &sample)
+                          guard created == noErr, let buffer = sample, let data = CMSampleBufferGetDataBuffer(buffer) else {
+                              throw NSError(domain: "ProbeSample", code: Int(created))
+                          }
+                          var actual = Data(count: bytes.count)
+                          let read = actual.withUnsafeMutableBytes { raw in
+                              CMBlockBufferCopyDataBytes(data, atOffset: 0, dataLength: bytes.count, destination: raw.baseAddress!)
+                          }
+                          let contentValid = read == noErr && actual == bytes && CMBlockBufferGetDataLength(data) == bytes.count
+                          let timingValid = CMSampleBufferGetNumSamples(buffer) == frames &&
+                              CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(buffer), pts) == 0 &&
+                              CMTimeCompare(CMSampleBufferGetDuration(buffer), CMTime(value: Int64(frames), timescale: Int32(rate))) == 0
+                          try record("pcmBuffer", ["index": index, "startFrame": start, "frames": frames,
+                              "bytes": bytes.count, "contentValid": contentValid, "timingValid": timingValid])
+                          guard contentValid && timingValid else { throw NSError(domain: "ProbePCMValidation", code: index) }
+                          result.append(buffer)
+                      }
+                      return result
+                  }
+                  func clockValue() -> Any {
+                      let value = synchronizer.currentTime().seconds
+                      return value.isFinite ? value as Any : NSNull()
+                  }
+                  var submitted = 0
+                  var rateRequested = false
+                  if experimentArm != "idle" {
+                      for (index, buffer) in buffers.enumerated() {
+                          let ready = try timed("ready" + String(index)) {
+                              let until = DispatchTime.now() + .milliseconds(500)
+                              while !renderer.isReadyForMoreMediaData && DispatchTime.now() < until {
+                                  Thread.sleep(forTimeInterval: 0.005)
+                              }
+                              return renderer.isReadyForMoreMediaData
+                          }
+                          try record("pcmReady", ["index": index, "ready": ready, "status": renderer.status.rawValue])
+                          if !ready { break }
+                          if index == 0 {
+                              try timed("requestRate") { synchronizer.setRate(playing ? 1 : 0, time: .zero) }
+                              rateRequested = true
+                          }
+                          try timed("enqueue" + String(index)) { renderer.enqueue(buffer) }
+                          submitted += 1
+                          try record("pcmSubmitted", ["index": index, "status": renderer.status.rawValue,
+                              "clock": clockValue(), "rate": Double(synchronizer.rate),
+                              "uptimeNs": DispatchTime.now().uptimeNanoseconds])
+                      }
+                  }
+                  let observationStart = DispatchTime.now().uptimeNanoseconds
+                  try timed("observeClock") {
+                      for index in 0...40 {
+                          try record("pcmClock", ["index": index,
+                              "elapsedNs": DispatchTime.now().uptimeNanoseconds - observationStart,
+                              "uptimeNs": DispatchTime.now().uptimeNanoseconds,
+                              "clock": clockValue(), "rate": Double(synchronizer.rate),
+                              "status": renderer.status.rawValue, "ready": renderer.isReadyForMoreMediaData])
+                          if index < 40 { Thread.sleep(forTimeInterval: 0.025) }
+                      }
+                  }
+                  try record("pcmOutcome", ["submitted": submitted, "rateRequested": rateRequested,
+                      "playingRequested": playing, "gate": gate, "status": renderer.status.rawValue,
+                      "error": renderer.error.map { String(describing: $0) as Any } ?? NSNull(),
+                      "clock": clockValue(), "rate": Double(synchronizer.rate)])
+                  try timed("stopRate") {
+                      let now = synchronizer.currentTime()
+                      synchronizer.setRate(0, time: now.seconds.isFinite ? now : .zero)
+                  }
+                  try timed("flushPCM") { renderer.flush() }
+                  // Read the session only after the format calls in both arms.
+                  // There is no public isActive getter: record activation success, not an inferred state.
+                  let observedSession = AVAudioSession.sharedInstance()
+                  try record("state", ["rateAfter": Double(synchronizer.rate),
+                                       "preroll": synchronizer.delaysRateChangeUntilHasSufficientMediaData,
+                                       "arm": experimentArm,
+                                       "rendererCount": synchronizer.renderers.count,
+                                       "rendererStatus": renderer.status.rawValue,
+                                       "category": observedSession.category.rawValue,
+                                       "sessionMode": observedSession.mode.rawValue,
+                                       "outputPorts": observedSession.currentRoute.outputs.map { $0.portType.rawValue },
+                                       "sessionSampleRate": observedSession.sampleRate,
+                                       "ioBufferDuration": observedSession.ioBufferDuration,
+                                       "explicitActivationSucceeded": explicitSession != nil])
+                  if let session = explicitSession {
+                      try record("cleanupBegin", ["uptimeNs": DispatchTime.now().uptimeNanoseconds])
+                      let c0 = cpuNs()
+                      let t0 = DispatchTime.now().uptimeNanoseconds
+                      try session.setActive(false)
+                      let t1 = DispatchTime.now().uptimeNanoseconds
+                      let c1 = cpuNs()
+                      let cpu: Any
+                      if let a = c0, let b = c1, b >= a { cpu = b-a }
+                      else { cpu = NSNull() }
+                      try record("cleanupEnd", ["beginNs": t0, "endNs": t1, "wallNs": t1-t0, "cpuNs": cpu])
+                  }
+                  try record("end", ["uptimeNs": DispatchTime.now().uptimeNanoseconds])
+                  let joined = witnesses.stop()
+                  stopped = true
+                  try record("witnessJoined", joined)
+                  try Data(launch.utf8).write(to: done, options: .atomic)
+                  // Post-measurement hold only. Never hold an actual Apple API open.
+                  let releaseDeadline = DispatchTime.now() + .seconds(110)
+                  while !tokenMatches(release) && DispatchTime.now() < releaseDeadline {
+                      Thread.sleep(forTimeInterval: 0.02)
+                  }
+                  try record("monitorRelease", ["received": tokenMatches(release),
+                                                 "uptimeNs": DispatchTime.now().uptimeNanoseconds])
+              } catch {
+                  try? Data(String(describing: error).utf8).write(to: dir.appendingPathComponent("format-probe.error"))
+              }
+          }
+
+          @main
+          final class ProbeDelegate: UIResponder, UIApplicationDelegate {
+              var window: UIWindow?
+              func application(_ application: UIApplication,
+                  didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+                  let w = UIWindow(frame: UIScreen.main.bounds)
+                  w.rootViewController = UIViewController()
+                  w.makeKeyAndVisible()
+                  window = w
+                  let env = ProcessInfo.processInfo.environment
+                  guard let value = env["APOLO_FORMAT_RATE"], let rate = Int(value),
+                        let launch = env["APOLO_FORMAT_LAUNCH"],
+                        let mode = env["APOLO_FORMAT_MODE"], ["implicit", "explicit"].contains(mode) else { return true }
+                  Thread.detachNewThread { probe(rate: rate, launch: launch, mode: mode) }
+                  return true
+              }
+          }
+          SWIFT
+          cat > Probe.app/Info.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>CFBundleIdentifier</key><string>com.apolo.diag.formatcold</string>
+          <key>CFBundleExecutable</key><string>Probe</string>
+          <key>CFBundleName</key><string>FormatProbe</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleVersion</key><string>1</string>
+          <key>CFBundleShortVersionString</key><string>1.0</string>
+          <key>MinimumOSVersion</key><string>26.0</string>
+          <key>CFBundleSupportedPlatforms</key><array><string>iPhoneSimulator</string></array>
+          <key>UIDeviceFamily</key><array><integer>1</integer></array>
+          <key>LSRequiresIPhoneOS</key><true/>
+          <key>UILaunchScreen</key><dict/>
+          </dict></plist>
+          PLIST
+          cp Probe.app/Info.plist evidence/
+          SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+          ARCH=$(uname -m)
+          xcrun --sdk iphonesimulator swiftc -swift-version 5 -parse-as-library -O \
+            -sdk "$SDK" -target "$ARCH-apple-ios26.0-simulator" \
+            -g evidence/Probe.swift -o Probe.app/Probe 2>&1 | tee evidence/build.log
+          codesign --force --sign - Probe.app 2>&1 | tee evidence/codesign.log
+          otool -L Probe.app/Probe > evidence/linked-libraries.txt
+          shasum -a 256 evidence/Probe.swift Probe.app/Probe > evidence/build-sha256.txt
+      - name: Sixteen fresh processes per block with balanced PCM arms
+        shell: bash
+        run: |
+          set -euo pipefail
+          ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["name"].startswith("iPhone")))')
+          echo "$ID" > evidence/simulator-id.txt
+          xcrun simctl boot "$ID" || true
+          xcrun simctl bootstatus "$ID" -b
+          xcrun simctl install "$ID" Probe.app
+          DATA=$(xcrun simctl get_app_container "$ID" "$BUNDLE" data)
+          { date -u; uptime; vm_stat; sysctl hw.ncpu hw.memsize; ps -axo pid,pcpu,pmem,comm | sort -nr -k2 | head -20; } > evidence/pressure-before.txt 2>&1 || true
+          # Monitor runs in control-only mode; no sampling or debugger attachment.
+          /usr/bin/which sample > evidence/sample-path.txt 2>&1 || true
+          { python3 --version; python3 -c 'import time; print(time.get_clock_info("monotonic"))'; xcrun xctrace list templates; } > evidence/trace-tools.txt 2>&1 || true
+          cat > evidence/watch.py <<'PY'
+          import json, pathlib, re, subprocess, sys, time
+          root=pathlib.Path(sys.argv[1]); token=sys.argv[2]; mode=sys.argv[3]; capture=sys.argv[4]; device=sys.argv[5]; bundle=sys.argv[6]; rate=sys.argv[7]
+          import os
+          pid=None
+          output=pathlib.Path("evidence")
+          log=root/"format-probe.jsonl"; done=root/"format-probe.done"; error=root/"format-probe.error"
+          attempts=[]; events=[]; scopes={}; child=None; active=None; handle=None; scope=None
+          cursor=0; worker=None; armed=False; monitor_error=None
+          deadline=time.monotonic_ns()+180_000_000_000
+          launcher=None; launch_handle=None; launch_done=False
+          def note(kind,**kw):
+              events.append({"kind":kind,"hostNs":time.monotonic_ns(),**kw})
+          def signal(name):
+              tmp=root/("format-probe."+name+".tmp")
+              tmp.write_text(token); tmp.replace(root/("format-probe."+name))
+              note("sent-"+name)
+          def rows():
+              if not log.exists(): return []
+              return [json.loads(l) for l in log.read_bytes().splitlines(keepends=True) if l.endswith(b"\n")]
+          def finish(kill=False):
+              global child,active,handle
+              if kill and child.poll() is None: child.kill()
+              active["returncode"]=child.wait()
+              active["hostCommandEndNs"]=time.monotonic_ns()
+              active["killed"]=kill
+              handle.close()
+              report=output/active["report"]
+              contents=report.read_text(errors="replace") if report.exists() else ""
+              active["reportBytes"]=report.stat().st_size if report.exists() else 0
+              active["pidHeaderMatches"]=bool(re.search(r"(?m)^Process:.*\["+str(pid)+r"\]",contents))
+              active["callGraphPresent"]="Call graph:" in contents
+              lines=[]; inside=False
+              for line in contents.splitlines():
+                  if re.match(r"^\s*\d+\s+Thread_",line):
+                      inside=bool(re.search(r"Thread_"+str(worker)+r"\b",line)) and "ApoloProbeWorker" in line
+                  elif re.match(r"^\s*(Total number|Sort by|Binary Images|Heaviest stack)",line):
+                      inside=False
+                  if inside: lines.append(line[:400])
+              active["workerGraphLines"]=lines[:70]
+              active["workerTIDMatches"]=bool(lines)
+              stderr=output/active["stderr"]
+              active["stderrTail"]=stderr.read_text(errors="replace")[-1600:]
+              attempts.append(active); child=None; active=None; handle=None
+          try:
+              # Start monitoring before simctl launch returns. Never sample until
+              # the launcher PID and ready marker identity agree.
+              launch_path=output/(token+".launch")
+              launch_handle=launch_path.open("wb")
+              env=os.environ.copy()
+              env.update(SIMCTL_CHILD_APOLO_FORMAT_RATE=rate,SIMCTL_CHILD_APOLO_FORMAT_LAUNCH=token,SIMCTL_CHILD_APOLO_FORMAT_MODE=mode)
+              note("launch-command-start")
+              launcher=subprocess.Popen(["xcrun","simctl","launch",device,bundle],env=env,stdout=launch_handle,stderr=subprocess.STDOUT)
+              ready_row=None
+              while time.monotonic_ns()<deadline:
+                  if launcher.poll() is not None and not launch_done:
+                      launch_done=True; launch_handle.close()
+                      note("launch-command-end",returncode=launcher.returncode)
+                      if launcher.returncode!=0: raise RuntimeError("simctl launch failed")
+                      matches=re.findall(r"(?m)^"+re.escape(bundle)+r":\s+(\d+)\s*$",launch_path.read_text())
+                      if len(matches)!=1: raise RuntimeError("ambiguous simctl PID")
+                      pid=int(matches[0])
+                  rs=rows()
+                  if any(r.get("launch")!=token for r in rs): raise RuntimeError("pre-arm token mismatch")
+                  if ready_row is None:
+                      ready_row=next((r for r in rs if r["kind"]=="monitorReady"),None)
+                      if ready_row: note("ready-observed-pre-arm",row=ready_row)
+                  if error.exists(): raise RuntimeError("probe before arm: "+error.read_text())
+                  if launch_done and ready_row is not None:
+                      if ready_row["pid"]!=pid: raise RuntimeError("launcher/ready PID mismatch")
+                      break
+                  time.sleep(.025)
+              else: raise TimeoutError("launch/ready watchdog")
+              while time.monotonic_ns()<deadline:
+                  now=time.monotonic_ns()
+                  if child is not None and child.poll() is not None: finish()
+                  elif child is not None and now-active["hostCommandBeginNs"]>=90_000_000_000: finish(True)
+                  rs=rows()
+                  if any(r.get("launch")!=token or r.get("pid")!=pid for r in rs):
+                      raise RuntimeError("probe identity mismatch")
+                  for row in rs[cursor:]:
+                      k=row["kind"]
+                      if k=="monitorReady":
+                          if armed or row["workerTIDStatus"]!=0 or row["workerTID"]<=0: raise RuntimeError("invalid ready")
+                          worker=row["workerTID"]
+                          note("ready",workerTID=worker,markerNs=row["uptimeNs"])
+                          signal("arm"); armed=True
+                          deadline=time.monotonic_ns()+180_000_000_000
+                      elif k=="start":
+                          if not armed or row["workerTID"]!=worker: raise RuntimeError("worker mismatch")
+                          note("start",markerNs=row["uptimeNs"])
+                      elif k in ("setupBegin","coldBegin","cleanupBegin"):
+                          if scope is not None: raise RuntimeError("overlapping begin")
+                          name=row["phase"] if k=="setupBegin" else ("formatCold" if k=="coldBegin" else "cleanup")
+                          scope=name
+                          scopes[name]={"phase":name,"markerNs":row["uptimeNs"],"firstObservedHostNs":time.monotonic_ns()}
+                          note("begin",phase=name,markerNs=row["uptimeNs"])
+                      elif k in ("setupEnd","cleanupEnd") or (k=="call" and row["index"]==0):
+                          name=row["phase"] if k=="setupEnd" else ("formatCold" if k=="call" else "cleanup")
+                          if scope!=name: raise RuntimeError("scope pairing mismatch")
+                          scopes[name].update(endObservedHostNs=time.monotonic_ns(),beginNs=row["beginNs"],endNs=row["endNs"],wallNs=row["wallNs"])
+                          note("end",phase=name,wallNs=row["wallNs"])
+                          scope=None
+                  cursor=len(rs)
+                  if done.exists() or error.exists(): break
+                  time.sleep(.025)
+              note("measurement-loop-exit",done=done.exists(),error=error.exists())
+          except Exception as e:
+              monitor_error=repr(e)
+          finally:
+              if launcher is not None and launcher.poll() is None:
+                  launcher.kill()
+                  launcher.wait()
+              if launch_handle is not None and not launch_handle.closed: launch_handle.close()
+              if child is not None:
+                  remaining=max(0,90-(time.monotonic_ns()-active["hostCommandBeginNs"])/1e9)
+                  try: child.wait(timeout=remaining)
+                  except subprocess.TimeoutExpired: finish(True)
+                  else: finish()
+              if armed: signal("release")
+              if done.exists():
+                  until=time.monotonic()+5
+                  while time.monotonic()<until:
+                      if any(r.get("kind")=="monitorRelease" for r in rows()): break
+                      time.sleep(.025)
+              for q in scopes.values():
+                  if capture=="control": q["outcome"]="control-no-sample"
+                  elif q["phase"]!="formatCold": q["outcome"]="not-targeted"
+                  elif q.get("triggered"): q["outcome"]="triggered"
+                  elif q.get("limitObserved"): q["outcome"]="limit"
+                  elif q.get("busyObserved"): q["outcome"]="sampler-busy"
+                  elif "endObservedHostNs" not in q: q["outcome"]="incomplete"
+                  elif q["endObservedHostNs"]-q["firstObservedHostNs"]>=150_000_000: q["outcome"]="missed-threshold"
+                  else: q["outcome"]="below-observed-threshold"
+              result={"launch":token,"pid":pid,"capture":capture,"workerTID":worker,"armed":armed,"error":monitor_error,
+                      "probeError":error.read_text() if error.exists() else None,
+                      "attempts":attempts,"scopes":list(scopes.values()),"events":events}
+              (output/(token+".sampling.json")).write_text(json.dumps(result,indent=2))
+          PY
+          python3 -m py_compile evidence/watch.py
+          rc=0
+          for n in $(seq 1 16); do
+            # Each of eight cells occurs twice; mirror position within and across blocks.
+            idx=$((n-1))
+            if (( idx>=8 )); then idx=$((15-idx)); fi
+            if (( BLOCK==2 )); then idx=$((7-idx)); fi
+            case "$idx" in
+              0) mode=implicit; capture=idle ;;
+              1) mode=explicit; capture=ungated ;;
+              2) mode=implicit; capture=gated ;;
+              3) mode=explicit; capture=queued ;;
+              4) mode=implicit; capture=ungated ;;
+              5) mode=explicit; capture=idle ;;
+              6) mode=implicit; capture=queued ;;
+              7) mode=explicit; capture=gated ;;
+            esac
+            token="$RATE-$BLOCK-$mode-$capture-$n"
+            xcrun simctl terminate "$ID" "$BUNDLE" 2>/dev/null || true
+            rm -f "$DATA/tmp/format-probe.jsonl" "$DATA/tmp/format-probe.done" "$DATA/tmp/format-probe.error" "$DATA/tmp/format-probe.independent" "$DATA/tmp/format-probe.main" "$DATA/tmp/format-probe.arm" "$DATA/tmp/format-probe.release"
+            python3 evidence/watch.py "$DATA/tmp" "$token" "$mode" control "$ID" "$BUNDLE" "$RATE" > "evidence/$token.monitor.log" 2>&1 || true
+            for suffix in jsonl done error independent main; do
+              if [[ -f "$DATA/tmp/format-probe.$suffix" ]]; then
+                cp "$DATA/tmp/format-probe.$suffix" "evidence/$token.$suffix"
+              fi
+            done
+            if [[ ! -f "evidence/$token.done" ]] || [[ "$(cat "evidence/$token.done")" != "$token" ]]; then
+              echo "Incomplete process $token (180s watchdog or error)" | tee "evidence/$token.incomplete"
+              rc=1
+            fi
+            xcrun simctl terminate "$ID" "$BUNDLE" 2>/dev/null || true
+          done
+          { date -u; uptime; vm_stat; ps -axo pid,pcpu,pmem,comm | sort -nr -k2 | head -20; } > evidence/pressure-after.txt 2>&1 || true
+          exit "$rc"
+      - name: Validate coverage and report distributions
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p evidence
+          python3 - <<'PY'
+          import json, math, os, pathlib, re, statistics
+          p=pathlib.Path("evidence")
+          rate=int(os.environ["RATE"]); block=int(os.environ["BLOCK"])
+          errors=[]; pids=set(); groups={m+"-"+c:{"cold":[],"warm":[],"processes":[]} for m in ("implicit","explicit") for c in ("idle","queued","gated","ungated")}
+          session_phases=["sessionInstance","setCategory","setActive"]
+          renderer_phases=["rendererInit","synchronizerInit","attach","prerollGate"]
+          phases=session_phases+renderer_phases+["buildPCM","requestRate","observeClock","stopRate","flushPCM"]+["ready"+str(i) for i in range(12)]+["enqueue"+str(i) for i in range(12)]
+          def dist(vals):
+              vals=sorted(vals)
+              if not vals: return {"n":0}
+              return {"n":len(vals),"minMs":vals[0]/1e6,"medianMs":statistics.median(vals)/1e6,
+                      "p95Ms":vals[math.ceil(.95*len(vals))-1]/1e6,"maxMs":vals[-1]/1e6,
+                      "ge20s":sum(v>=20e9 for v in vals)}
+          def read_ticks(token,pid,kind):
+              ticks=[]
+              path=p/f"{token}.{kind}"
+              for line in path.read_text().splitlines():
+                  a,b,c=line.split(",")
+                  assert int(a)==pid and b==token
+                  ticks.append(int(c))
+              assert all(b>a for a,b in zip(ticks,ticks[1:]))
+              return ticks
+          def cover(ticks,begin,end,threshold):
+              closed=[(a,b) for a,b in zip(ticks,ticks[1:]) if a<end and b>begin]
+              gaps=[(a,b) for a,b in closed if b-a>=threshold]
+              return {"covered":bool(ticks and ticks[0]<=begin and ticks[-1]>=end),
+                      "ticksInside":sum(begin<=t<=end for t in ticks),
+                      "gapCount":len(gaps),
+                      "maxGapMs":max((b-a for a,b in closed),default=0)/1e6,
+                      "maxGapOverlapMs":max((min(b,end)-max(a,begin) for a,b in gaps),default=0)/1e6,
+                      "gapOverlapMs":sum(min(b,end)-max(a,begin) for a,b in gaps)/1e6}
+          for n in range(1,17):
+              idx=n-1
+              if idx>=8: idx=15-idx
+              if block==2: idx=7-idx
+              mode,capture=[("implicit","idle"),("explicit","ungated"),("implicit","gated"),("explicit","queued"),("implicit","ungated"),("explicit","idle"),("implicit","queued"),("explicit","gated")][idx]
+              token=f"{rate}-{block}-{mode}-{capture}-{n}"
+              group=groups[mode+"-"+capture]
+              try:
+                  rows=[json.loads(l) for l in (p/f"{token}.jsonl").read_text().splitlines()]
+                  starts=[r for r in rows if r["kind"]=="start"]
+                  ends=[r for r in rows if r["kind"]=="end"]
+                  calls=[r for r in rows if r["kind"]=="call"]
+                  assert len(starts)==len(ends)==1
+                  monitor_ready=[r for r in rows if r["kind"]=="monitorReady"]
+                  assert len(monitor_ready)==1 and monitor_ready[0]["workerTID"]==starts[0]["workerTID"] and starts[0]["workerTIDStatus"]==0
+                  assert monitor_ready[0]["uptimeNs"]<=starts[0]["uptimeNs"]
+                  pid=starts[0]["pid"]
+                  assert pid not in pids
+                  pids.add(pid)
+                  assert all(r["pid"]==pid and r["launch"]==token and r["rate"]==rate and r["mode"]==mode for r in rows)
+                  assert (p/f"{token}.done").read_text()==token
+                  assert [r["index"] for r in calls]==[0]
+                  assert all(r["status"]==0 and r["valid"] and r["wallNs"]>=0 and isinstance(r["cpuNs"],int) and r["cpuNs"]>=0 and r["endNs"]-r["beginNs"]==r["wallNs"] for r in calls)
+                  assert all(b["beginNs"]>=a["endNs"] for a,b in zip(calls,calls[1:]))
+                  begins=[r for r in rows if r["kind"]=="setupBegin"]
+                  setup=[r for r in rows if r["kind"]=="setupEnd"]
+                  states=[r for r in rows if r["kind"]=="state"]
+                  assert len(states)==1
+                  pcm=[r for r in rows if r["kind"]=="pcmBuffer"]
+                  readiness=[r for r in rows if r["kind"]=="pcmReady"]
+                  submitted=[r for r in rows if r["kind"]=="pcmSubmitted"]
+                  clocks=[r for r in rows if r["kind"]=="pcmClock"]
+                  outcomes=[r for r in rows if r["kind"]=="pcmOutcome"]
+                  assert len(outcomes)==1
+                  outcome=outcomes[0]
+                  assert len(pcm)==12 and [r["index"] for r in pcm]==list(range(12))
+                  assert all(r["frames"]==rate//10 and r["startFrame"]==r["index"]*(rate//10) and r["bytes"]==r["frames"]*8 and r["contentValid"] and r["timingValid"] for r in pcm)
+                  assert [r["index"] for r in submitted]==list(range(len(submitted)))
+                  assert [r["index"] for r in readiness]==list(range(len(readiness)))
+                  assert len(readiness)<=12 and len(submitted)==outcome["submitted"]<=12
+                  assert len(readiness)-len(submitted) in (0,1)
+                  assert all(r["ready"] for r in readiness[:len(submitted)])
+                  if len(readiness)>len(submitted): assert not readiness[-1]["ready"]
+                  assert outcome["rateRequested"] is bool(submitted)
+                  assert outcome["playingRequested"] is (capture in ("gated","ungated"))
+                  assert outcome["gate"] is (capture!="ungated")
+                  if capture=="idle": assert not readiness and not submitted
+                  else: assert readiness and (len(submitted)==12 or not readiness[-1]["ready"])
+                  assert [r["index"] for r in clocks]==list(range(41))
+                  assert all(b["elapsedNs"]>=a["elapsedNs"] for a,b in zip(clocks,clocks[1:]))
+                  expected=(session_phases if mode=="explicit" else [])+renderer_phases+["buildPCM"]
+                  for r in readiness:
+                      idx=r["index"]; expected.append("ready"+str(idx))
+                      if r["ready"]:
+                          if idx==0: expected.append("requestRate")
+                          expected.append("enqueue"+str(idx))
+                  expected+=["observeClock","stopRate","flushPCM"]
+                  assert [r["phase"] for r in begins]==[r["phase"] for r in setup]==expected
+                  assert all(r["wallNs"]==r["endNs"]-r["beginNs"] and r["wallNs"]>=0 and isinstance(r["cpuNs"],int) and r["cpuNs"]>=0 for r in setup)
+                  assert all(b["beginNs"]>=a["endNs"] for a,b in zip(setup,setup[1:]))
+                  build_index=expected.index("buildPCM")
+                  assert setup[build_index-1]["endNs"]<=calls[0]["beginNs"]<=calls[0]["endNs"]<=setup[build_index]["beginNs"]
+                  assert starts[0]["uptimeNs"]<=setup[0]["beginNs"]
+                  state=states[0]
+                  assert state["arm"]==capture and state["rendererCount"]==1
+                  assert state["preroll"] is (capture!="ungated")
+                  assert state["explicitActivationSucceeded"] is (mode=="explicit")
+                  finite=[r["clock"] for r in clocks if isinstance(r["clock"],(float,int)) and math.isfinite(r["clock"])]
+                  clock_delta=finite[-1]-finite[0] if len(finite)>=2 else None
+                  request=next((r for r in setup if r["phase"]=="requestRate"),None)
+                  first_positive=next((r for r in submitted+clocks if isinstance(r["clock"],(float,int)) and r["clock"]>=.05),None)
+                  observation={"firstObservedClock50msNs":first_positive["uptimeNs"]-request["beginNs"] if request and first_positive else None,"submitted":len(submitted),"readiness":readiness,"submissions":submitted,"clock":clocks,"outcome":outcome,
+                      "finiteClockCount":len(finite),"clockDeltaSeconds":clock_delta,
+                      "clockAdvanced":clock_delta is not None and clock_delta>=.05,
+                      "firstSubmitEndNs":next((r["endNs"]-starts[0]["uptimeNs"] for r in setup if r["phase"]=="enqueue0"),None)}
+                  cleanup=[r for r in rows if r["kind"]=="cleanupEnd"]
+                  cleanup_begins=[r for r in rows if r["kind"]=="cleanupBegin"]
+                  assert len(cleanup)==len(cleanup_begins)==(1 if mode=="explicit" else 0)
+                  if mode=="explicit":
+                      assert state["category"]=="AVAudioSessionCategoryPlayback"
+                      assert state["sessionMode"]=="AVAudioSessionModeDefault"
+                      assert all(r["beginNs"]>=calls[-1]["endNs"] and r["wallNs"]==r["endNs"]-r["beginNs"] and r["wallNs"]>=0 and isinstance(r["cpuNs"],int) and r["cpuNs"]>=0 for r in cleanup)
+                  ready=[r for r in rows if r["kind"]=="witnessReady"]
+                  joined=[r for r in rows if r["kind"]=="witnessJoined"]
+                  assert len(ready)==len(joined)==1
+                  assert len([r for r in rows if r["kind"]=="coldBegin"])==1
+                  ticks={kind:read_ticks(token,pid,kind) for kind in ("independent","main")}
+                  # Missing initial/tail coverage is not interpreted as an absence of gaps.
+                  scopes=[(r["phase"],r) for r in setup]+[("formatCold",calls[0])]+[("formatWarm"+str(r["index"]),r) for r in calls[1:] if r["wallNs"]>=50e6]+[("cleanup",r) for r in cleanup]
+                  coverage=[{"phase":name,"beginNs":r["beginNs"],"endNs":r["endNs"],"wallMs":r["wallNs"]/1e6,
+                             "cpuMs":r["cpuNs"]/1e6,
+                             "independent":cover(ticks["independent"],r["beginNs"],r["endNs"],50_000_000),
+                             "main":cover(ticks["main"],r["beginNs"],r["endNs"],100_000_000)}
+                            for name,r in scopes]
+                  witness={"ready":ready[0],"joined":joined[0],"streams":{k:{"count":len(v),"first":v[0] if v else None,"last":v[-1] if v else None} for k,v in ticks.items()},"scopes":coverage}
+                  (p/f"{token}.coverage.json").write_text(json.dumps(witness,indent=2,sort_keys=True))
+                  print("HEARTBEAT PROCESS "+json.dumps({"launch":token,"pid":pid,"witness":witness},sort_keys=True),flush=True)
+                  group["cold"].append(calls[0]); group["warm"].extend(calls[1:])
+                  group["processes"].append({"launch":token,"pid":pid,"cold":calls[0],"setup":setup,"state":states[0],"cleanup":cleanup,"firstFormatEndNs":calls[0]["endNs"]-starts[0]["uptimeNs"],"observation":observation,"setupEndNs":setup[build_index-1]["endNs"]-starts[0]["uptimeNs"],"setupThreadCpuNs":sum(r["cpuNs"] for r in setup[:build_index]),"warmWall":dist([r["wallNs"] for r in calls[1:]]),"warmCpu":dist([r["cpuNs"] for r in calls[1:]])})
+              except Exception as e:
+                  ep=p/f"{token}.error"
+                  errors.append({"launch":token,"error":repr(e),"probeError":ep.read_text() if ep.exists() else None})
+          # Keep sampling feasibility distinct from audio validity.
+          sampling=[]
+          phase_patterns={"formatCold":r"CMAudioFormatDescriptionCreate","setCategory":r"setCategory",
+                          "setActive":r"setActive","rendererInit":r"AVSampleBufferAudioRenderer",
+                          "synchronizerInit":r"AVSampleBufferRenderSynchronizer","attach":r"addRenderer",
+                          "prerollGate":r"delaysRateChangeUntilHasSufficientMediaData",
+                          "sessionInstance":r"sharedInstance","cleanup":r"setActive"}
+          for n in range(1,17):
+              idx=n-1
+              if idx>=8: idx=15-idx
+              if block==2: idx=7-idx
+              mode,capture=[("implicit","idle"),("explicit","ungated"),("implicit","gated"),("explicit","queued"),("implicit","ungated"),("explicit","idle"),("implicit","queued"),("explicit","gated")][idx]
+              token=f"{rate}-{block}-{mode}-{capture}-{n}"
+              try:
+                  rows=[json.loads(l) for l in (p/f"{token}.jsonl").read_text().splitlines()]
+                  start=next(r for r in rows if r["kind"]=="start")
+                  pid=start["pid"]
+                  data=json.loads((p/f"{token}.sampling.json").read_text())
+                  assert data["pid"]==pid and data["launch"]==token and data["workerTID"]==start["workerTID"] and data["capture"]=="control"
+                  assert all(a["phase"]=="formatCold" for a in data["attempts"])
+                  assert not data["attempts"]
+                  assert data["armed"] and data["error"] is None
+                  assert any(r["kind"]=="monitorRelease" and r["received"] for r in rows)
+                  measured={r["phase"]:r for r in rows if r["kind"]=="setupEnd"}
+                  measured.update({"formatCold":r for r in rows if r["kind"]=="call" and r["index"]==0})
+                  measured.update({"cleanup":r for r in rows if r["kind"]=="cleanupEnd"})
+                  observed={q["phase"]:q for q in data["scopes"]}
+                  scopes=[]
+                  for name,r in measured.items():
+                      q=observed.get(name,{})
+                      scopes.append({"phase":name,"wallMs":r["wallNs"]/1e6,
+                                     "observedBegin":bool(q),"observedEnd":"endObservedHostNs" in q,
+                                     "outcome":q.get("outcome","unobserved"),
+                                     "observedOpenMs":(q["endObservedHostNs"]-q["firstObservedHostNs"])/1e6 if "endObservedHostNs" in q else None})
+                  attempts=[]
+                  for a in data["attempts"]:
+                      r=measured.get(a["phase"])
+                      delay=a["firstObservedHostNs"]-a["markerNs"]
+                      aligned=0<=delay<=1_000_000_000
+                      overlap=None
+                      if aligned and r and "hostCommandEndNs" in a:
+                          overlap=max(0,min(r["endNs"],a["hostCommandEndNs"])-max(r["beginNs"],a["hostCommandBeginNs"]))/1e6
+                      graph=a.get("workerGraphLines",[])
+                      phase_frame=any(re.search(phase_patterns[a["phase"]],l,re.I) for l in graph)
+                      wait_frame=any(re.search(r"mach_msg|__psynch|__ulock|semaphore_wait|semaphore_timedwait|nanosleep|__semwait",l) for l in graph)
+                      attempts.append(a|{"clockPlausible":aligned,"markerObservationDelayMs":delay/1e6,
+                                         "commandOverlapMs":overlap,"scopeWallMs":r["wallNs"]/1e6 if r else None,
+                                         "phaseFramePresent":phase_frame,"waitFramePresent":wait_frame,
+                                         "reportCandidate":bool(a.get("returncode")==0 and a.get("pidHeaderMatches") and a.get("callGraphPresent") and a.get("workerTIDMatches") and phase_frame and (overlap or 0)>0)})
+                  item={"launch":token,"pid":pid,"capture":capture,"workerTID":start["workerTID"],"armed":data["armed"],
+                        "hostLaunchEvents":[e for e in data["events"] if e["kind"] in ("launch-command-start","launch-command-end","ready-observed-pre-arm","sent-arm","start")],
+                        "monitorError":data["error"],"releaseObserved":any(r["kind"]=="monitorRelease" and r["received"] for r in rows),
+                        "scopes":scopes,"attempts":attempts,"completed":(p/f"{token}.done").exists()}
+              except Exception as e:
+                  ep=p/f"{token}.error"; sp=p/f"{token}.sampling.json"
+                  item={"launch":token,"capture":capture,"samplingError":repr(e),"probeError":ep.read_text() if ep.exists() else None,
+                        "monitor":json.loads(sp.read_text()) if sp.exists() else None}
+              sampling.append(item)
+              print("STACK PROCESS "+json.dumps(item,sort_keys=True),flush=True)
+          (p/"sampling-summary.json").write_text(json.dumps(sampling,indent=2,sort_keys=True))
+          summary={"rate":rate,"block":block,"errors":errors,"modes":{}}
+          for mode,g in groups.items():
+              cold=g["cold"]; warm=g["warm"]; process=g["processes"]
+              summary["modes"][mode]={"processes":process,
+                   "coldWall":dist([r["wallNs"] for r in cold]),"coldCpu":dist([r["cpuNs"] for r in cold]),
+                   "warmWall":dist([r["wallNs"] for r in warm]),"warmCpu":dist([r["cpuNs"] for r in warm]),
+                   "firstFormatEnd":dist([proc["firstFormatEndNs"] for proc in process]),
+                   "setupEnd":dist([proc["setupEndNs"] for proc in process]),
+                   "setupThreadCpu":dist([proc["setupThreadCpuNs"] for proc in process]),
+                   "firstSubmitEnd":dist([proc["observation"]["firstSubmitEndNs"] for proc in process if proc["observation"]["firstSubmitEndNs"] is not None]),
+                   "firstObservedClock50ms":dist([proc["observation"]["firstObservedClock50msNs"] for proc in process if proc["observation"]["firstObservedClock50msNs"] is not None]),
+                   "cleanupWall":dist([r["wallNs"] for proc in process for r in proc["cleanup"]]),
+                   "setupWall":{phase:dist([r["wallNs"] for proc in process for r in proc["setup"] if r["phase"]==phase]) for phase in phases},
+                   "setupCpu":{phase:dist([r["cpuNs"] for proc in process for r in proc["setup"] if r["phase"]==phase]) for phase in phases}}
+          (p/"summary.json").write_text(json.dumps(summary,indent=2,sort_keys=True))
+          print("ACTIVE PCM SUMMARY "+json.dumps(summary,sort_keys=True),flush=True)
+          assert all("samplingError" not in row for row in sampling)
+          assert not errors and len(pids)==16 and all(len(g["cold"])==2 and len(g["warm"])==0 for g in groups.values())
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: b105-active-pcm-${{ matrix.rate }}-block${{ matrix.block }}-${{ github.run_id }}
+          path: evidence/
+          if-no-files-found: error
