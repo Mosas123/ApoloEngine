@@ -276,6 +276,10 @@ final class B105LivenessPhaseTests: XCTestCase {
         func stageMs(_ a: [String:String], _ b: [String:String]) throws -> Double {
             (try number(b, "mono") - number(a, "mono")) * 1000
         }
+        func jsonNumber(_ value: Double?) -> Any {
+            if let value { return value }
+            return NSNull()
+        }
         let workerBegin = events.first { $0.hasPrefix("g0.b105a.workerBegin ") }.map(fields)
         let workerEnd = events.first { $0.hasPrefix("g0.b105a.workerEnd ") }.map(fields)
         let actualProbeBegin = events.first { $0.hasPrefix("g0.b105a.actualProbeBegin ") }.map(fields)
@@ -284,10 +288,10 @@ final class B105LivenessPhaseTests: XCTestCase {
         row["cacheHit"] = cacheEnd["hit"] == "true"
         row["reserveToCacheMs"] = try stageMs(reservation, cacheBegin)
         row["cacheLookupMs"] = try stageMs(cacheBegin, cacheEnd)
-        row["workerLaunchToEntryMs"] = try launch.flatMap { a in try workerBegin.map { b in try stageMs(a,b) } } as Any? ?? NSNull()
-        row["workerMs"] = try workerBegin.flatMap { a in try workerEnd.map { b in try stageMs(a,b) } } as Any? ?? NSNull()
-        row["actualProbeMs"] = try actualProbeBegin.flatMap { a in try actualProbeEnd.map { b in try stageMs(a,b) } } as Any? ?? NSNull()
-        row["workerEndToResumeMs"] = try workerEnd.map { try stageMs($0,resume) } as Any? ?? NSNull()
+        row["workerLaunchToEntryMs"] = jsonNumber(try launch.flatMap { a in try workerBegin.map { b in try stageMs(a,b) } })
+        row["workerMs"] = jsonNumber(try workerBegin.flatMap { a in try workerEnd.map { b in try stageMs(a,b) } })
+        row["actualProbeMs"] = jsonNumber(try actualProbeBegin.flatMap { a in try actualProbeEnd.map { b in try stageMs(a,b) } })
+        row["workerEndToResumeMs"] = jsonNumber(try workerEnd.map { try stageMs($0,resume) })
         row["resumeToSendMs"] = try stageMs(resume, send)
         row["sendToHostEntryMs"] = try stageMs(send, hostEnter)
         row["hostEntryToQueueMs"] = try stageMs(hostEnter, queued)
@@ -305,10 +309,10 @@ final class B105LivenessPhaseTests: XCTestCase {
         row["finishPublishCount"] = publishes.count
         row["finishReceiveCount"] = received.count
         row["finishApplyCount"] = applied.count
-        row["finishScheduleToFireMs"] = try schedules.last.flatMap { a in try fires.last.map { b in try stageMs(a,b) } } as Any? ?? NSNull()
-        row["finishExpectedDelayMs"] = schedules.last.flatMap { $0["remaining"].flatMap(Double.init) }.map { ($0 + 0.3)*1000 } as Any? ?? NSNull()
-        row["finishPublishToReceiveMs"] = try publishes.last.flatMap { a in try received.last.map { b in try stageMs(a,b) } } as Any? ?? NSNull()
-        row["finishReceiveToApplyMs"] = try received.last.flatMap { a in try applied.last.map { b in try stageMs(a,b) } } as Any? ?? NSNull()
+        row["finishScheduleToFireMs"] = jsonNumber(try schedules.last.flatMap { a in try fires.last.map { b in try stageMs(a,b) } })
+        row["finishExpectedDelayMs"] = jsonNumber(schedules.last.flatMap { $0["remaining"].flatMap(Double.init) }.map { ($0 + 0.3)*1000 })
+        row["finishPublishToReceiveMs"] = jsonNumber(try publishes.last.flatMap { a in try received.last.map { b in try stageMs(a,b) } })
+        row["finishReceiveToApplyMs"] = jsonNumber(try received.last.flatMap { a in try applied.last.map { b in try stageMs(a,b) } })
         row["phaseDelayMs"] = events.first { $0.hasPrefix("g0.b105a.delayEnd ") }.flatMap { fields($0)["ms"].flatMap(Double.init) } ?? 0
         row["phaseDelayKind"] = events.first { $0.hasPrefix("g0.b105a.delayEnd ") }.flatMap { fields($0)["kind"] } ?? "none"
         row["tokenBumps"] = events.filter { $0.hasPrefix("g0.b105a.token ") }.count
