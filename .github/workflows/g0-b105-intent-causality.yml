@@ -54,6 +54,7 @@ jobs:
           PY
           fi
           git diff -- Sources/ApoloEngine Package.swift > evidence/overlay.patch
+          git rev-parse HEAD > evidence/overlay-head.txt
           xcodebuild -version | tee evidence/xcode.txt
           git rev-parse HEAD | tee evidence/head.txt
           xcrun simctl list devices available -j > evidence/devices.json
@@ -70,6 +71,21 @@ jobs:
           xcrun simctl boot "$ID" || true
           xcrun simctl bootstatus "$ID" -b
           xcodebuild build-for-testing -scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID" -derivedDataPath .build/IntentData ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO 'OTHER_SWIFT_FLAGS=$(inherited) -D B105_INTENT_CAUSAL' -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 300 2>&1 | tee evidence/build.log
+      - name: Verify resolved dependency identity
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json,os,pathlib,subprocess
+          expected={"baseline":"c12701ebf9b51fab0940948dd630c22f041fcfe9","a1":"0760ac161498ced0c63d6057abf52cd3432c5086"}[os.environ["PIN"]]
+          root=pathlib.Path(".build/IntentData/SourcePackages/checkouts")
+          actual={}
+          for path in root.iterdir():
+              if path.is_dir():
+                  actual[path.name]=subprocess.check_output(["git","-C",str(path),"rev-parse","HEAD"],text=True).strip()
+          print(actual)
+          pathlib.Path("evidence/dependency.json").write_text(json.dumps({"expected":expected,"actual":actual},indent=2))
+          assert list(actual.values()).count(expected)==1
+          PY
       - name: Eight separately launched test invocations
         shell: bash
         run: |
@@ -170,9 +186,11 @@ jobs:
                       assert returned["epoch"]==play["epoch"]==epoch and returned["target"] and returned["route"]=="libavcodec"
                       probe_return=event("b105.engine.probeReturn targetEpoch="+str(epoch))
                       install=event("b105.engine.installLibav targetEpoch="+str(epoch))
-                      reset_before=event("b105.host.resetBefore")
-                      reset_after=event("b105.host.resetAfter")
                       adopt_before=event("b105.host.adoptBefore")
+                      rb=[r for r in matching("b105.host.resetBefore") if install["ns"]<=r["ns"]<=adopt_before["ns"]]
+                      ra=[r for r in matching("b105.host.resetAfter") if install["ns"]<=r["ns"]<=adopt_before["ns"]]
+                      assert len(rb)==len(ra)==1
+                      reset_before,reset_after=rb[0],ra[0]
                       adopt_after=event("b105.host.adoptAfter")
                       auto=event("b105.host.autoIntent")
                       assert probe["ns"]<=probe_return["ns"]<=install["ns"]<=reset_before["ns"]<=reset_after["ns"]<=adopt_before["ns"]<=adopt_after["ns"]<=auto["ns"]
@@ -207,7 +225,10 @@ jobs:
                           firstPlayingSkipped=skipped[0],playingPublishedBeforePlay=len(pub),
                           stateAtPlay=play["state"],statesBeforePlay=list(dict.fromkeys(r["state"] for r in polls)),
                           clockAtPlay=play["clock"],clockMaxBeforePlay=max(valid) if valid else None,
-                          clockAtLeast100msAfterFirstPCMBeforePlay=any(v>=.1 for v in post))
+                          clockAtLeast100msAfterFirstPCMBeforePlay=any(v>=.1 for v in post),
+                          causalOrder=[{k:r[k] for k in ("ns","event")} for r in [probe_return,install,reset_before,reset_after,adopt_before,adopt_after,auto,first[0],rates[0],after[0],skipped[0]]],
+                          prePlayCallbacks=[r for r in events if r["event"].startswith("b105.engine.callback ") and r["ns"]<play["ns"]],
+                          prePlayHostPause=[r for r in events if r["event"].startswith("b105.host.pauseAfter ") and probe["ns"]<=r["ns"]<play["ns"]])
                   results.append(result)
                   print("B105_CAUSAL_PROCESS "+json.dumps({k:v for k,v in result.items() if k!="events"},sort_keys=True),flush=True)
               except Exception as e:
