@@ -978,8 +978,10 @@ jobs:
           # run and multi use distinct case labels; invalidation has a separate prefix.
           labels=['"temporal-"+mode+"-"+String(repetition)','"invalidate-"+mode','"multi-"+mode']
           for label in labels:
-              replacement='        let trace = Trace()\n        let sessionProbe = B105FSessionProbe()\n        defer { sessionProbe.finish(test:self,name:'+label+',events:trace.all()) }\n        sessionProbe.begin()\n        let engine = ApoloEngine('
+              replacement='        let trace = Trace()\n        let sessionProbe = B105FSessionProbe()\n        defer { sessionProbe.finish(test:self,name:'+label+',events:trace.all()) }\n        sessionProbe.begin()\n        let engineBegin = ProcessInfo.processInfo.systemUptime\n        let engine = ApoloEngine('
               s=s.replace(old,replacement,1)
+          assert s.count('        engine.setDiagnosticHandler { trace.record($0) }')==3
+          s=s.replace('        engine.setDiagnosticHandler { trace.record($0) }','        sessionProbe.markEngineInit(engineBegin)\n        engine.setDiagnosticHandler { trace.record($0) }')
           s += '\n'+r'''
           import AVFAudio
           import Darwin
@@ -995,6 +997,8 @@ jobs:
               private var dropped = 0
               private let period: Double
               private let done = DispatchSemaphore(value: 0)
+              private let started = DispatchSemaphore(value: 0)
+              private var running: Double?
               private var thread: Thread?
               init(period: Double) { self.period = period; last = start }
               func tick() {
@@ -1008,9 +1012,11 @@ jobs:
                   last = now
                   lock.unlock()
               }
-              func launch() {
+              func launch() -> Bool {
                   let worker = Thread { [self] in
                       defer { done.signal() }
+                      lock.lock(); running = ProcessInfo.processInfo.systemUptime; lock.unlock()
+                      tick(); started.signal()
                       while !Thread.current.isCancelled {
                           Thread.sleep(forTimeInterval: period)
                           if !Thread.current.isCancelled { tick() }
@@ -1019,11 +1025,12 @@ jobs:
                   worker.qualityOfService = .userInitiated
                   thread = worker
                   worker.start()
+                  return started.wait(timeout:.now()+1) == .success
               }
               func capture() -> [String:Any] {
                   lock.lock(); defer { lock.unlock() }
                   let now = ProcessInfo.processInfo.systemUptime
-                  return ["start":start,"last":last,"capture":now,"count":count,"maxMs":maximum,"gaps":gaps,"dropped":dropped,"openMs":(now-last)*1000,"periodMs":period*1000]
+                  return ["start":start,"running":running.map { $0 as Any } ?? NSNull(),"last":last,"capture":now,"count":count,"maxMs":maximum,"gaps":gaps,"dropped":dropped,"openMs":(now-last)*1000,"periodMs":period*1000]
               }
               func stop() -> Bool {
                   guard let worker = thread else { return true }
@@ -1043,7 +1050,9 @@ jobs:
               private var task: Task<Void,Never>?
               private var phases: [[String:Any]] = []
               private var first = false
+              private var startedOK = false
               private var route: [String:Any] = [:]
+              private var engineInit: [String:Any] = [:]
               private let start = ProcessInfo.processInfo.systemUptime
               private func cpu() -> Double? {
                   var ts = timespec()
@@ -1063,7 +1072,7 @@ jobs:
                   success = true
               }
               func begin() {
-                  independent.launch()
+                  startedOK = independent.launch()
                   let witness = main
                   task = Task { @MainActor in
                       while !Task.isCancelled {
@@ -1092,6 +1101,10 @@ jobs:
                       XCTFail("B105f explicit activation: \(error)")
                   }
               }
+              func markEngineInit(_ begin: Double) {
+                  let end = ProcessInfo.processInfo.systemUptime
+                  engineInit = ["name":"engineInit","begin":begin,"end":end,"wallMs":(end-begin)*1000,"cpuMs":-1]
+              }
               func finish(test: XCTestCase, name: String, events: [String]) {
                   let end = ProcessInfo.processInfo.systemUptime
                   let a = independent.capture(), m = main.capture()
@@ -1114,7 +1127,7 @@ jobs:
                           f["beginMono"]=b["mono"]; firstByName[n]=f
                       }
                   }
-                  let row: [String:Any] = ["schema":"apolo.b105f.session.v1","case":name,"mode":mode,"pid":ProcessInfo.processInfo.processIdentifier,"firstInProcess":first,"status":Self.status,"start":start,"end":end,"sessionPhases":phases,"route":route,"independent":a,"main":m,"joined":joined,"firstScopes":firstByName]
+                  let row: [String:Any] = ["schema":"apolo.b105f.session.v1","case":name,"mode":mode,"pid":ProcessInfo.processInfo.processIdentifier,"firstInProcess":first,"status":Self.status,"start":start,"end":end,"sessionPhases":phases,"route":route,"engineInit":engineInit,"startedOK":startedOK,"independent":a,"main":m,"joined":joined,"firstScopes":firstByName]
                   do {
                       let data = try JSONSerialization.data(withJSONObject:row,options:[.sortedKeys])
                       let attachment = XCTAttachment(data:data,uniformTypeIdentifier:"public.json")
@@ -1129,12 +1142,15 @@ jobs:
           s=p.read_text()
           s=once(s,'event.hasPrefix("renderer.firstPCM ")','event.hasPrefix("renderer.firstPCM ") || event.hasPrefix("g0.b105e.")')
           s=once(s,'entries.append(event);','entries.append(event.hasPrefix("g0.b105e.") ? event + " mono=\\(ProcessInfo.processInfo.systemUptime)" : event);')
-          s=once(s,old,'        let trace = Trace()\n        let sessionProbe = B105FSessionProbe()\n        defer { sessionProbe.finish(test:self,name:"acceptance-"+mode,events:trace.all()) }\n        sessionProbe.begin()\n        let engine = ApoloEngine(')
+          s=once(s,old,'        let trace = Trace()\n        let sessionProbe = B105FSessionProbe()\n        defer { sessionProbe.finish(test:self,name:"acceptance-"+mode,events:trace.all()) }\n        sessionProbe.begin()\n        let engineBegin = ProcessInfo.processInfo.systemUptime\n        let engine = ApoloEngine(')
+          s=once(s,'        engine.setDiagnosticHandler { trace.record($0) }','        sessionProbe.markEngineInit(engineBegin)\n        engine.setDiagnosticHandler { trace.record($0) }')
           p.write_text(s)
           PY
           git diff -- Sources/ApoloEngine/AudioDecoder.swift Sources/ApoloEngine/LibavcodecAudioHost.swift Sources/ApoloEngine/ApoloEngine.swift Sources/ApoloEngine/Models.swift Sources/ApoloEngine/PlayQueue.swift > b10-reset.patch
           test -s b10-reset.patch
           git diff -- Package.swift | tee "b10-$PIN-pin.patch"
+          git diff -- Tests/ApoloEngineTests/B105ContentionTests.swift Tests/ApoloEngineTests/B10CoordinatedAcceptanceTests.swift > b10-session-test.patch
+          { sw_vers; xcodebuild -version; xcrun simctl list runtimes; } > b10-environment.txt 2>&1
           { date -u; uptime; vm_stat; sysctl hw.ncpu hw.memsize; ps -axo pid,pcpu,pmem,comm | sort -nr -k2 | head -15; } > b10-pressure-before.txt 2>&1 || true
           rc=0
           xcodebuild test -scheme ApoloEngine \
@@ -1214,13 +1230,14 @@ jobs:
           sessions.sort(key=lambda r:(r["pid"],r["start"]))
           pathlib.Path("b10-session-results.json").write_text(json.dumps(sessions,indent=2)+"\n")
           def window(w,begin,end):
-              covered=w["start"]<=begin<=end<=w["capture"]
+              covered=(w["running"] if w["running"] is not None else w["start"])<=begin<=end<=w["capture"]
               gaps=w["gaps"]+([[w["last"],w["capture"]]] if w["openMs"]>50 else [])
               overlap=[max(0,min(end,b)-max(begin,a))*1000 for a,b in gaps]
               return {"covered":covered,"dropped":w["dropped"],"overlapMs":sum(overlap),"maxOverlapMs":max(overlap,default=0),"gapCount":sum(x>0 for x in overlap)}
           correlation=[]
           for r in sessions:
               scopes=[dict(name=p["name"],begin=p["begin"],end=p["end"],wallMs=p["wallMs"],cpuMs=p["cpuMs"]) for p in r["sessionPhases"]]
+              if r["engineInit"]: scopes.append(dict(r["engineInit"]))
               for name,f in r["firstScopes"].items():
                   if "beginMono" in f and "mono" in f and "ms" in f:
                       scopes.append(dict(name=name,begin=float(f["beginMono"]),end=float(f["mono"]),wallMs=float(f["ms"]),cpuMs=float(f["cpuMs"])))
@@ -1239,14 +1256,14 @@ jobs:
                       scope.update(case=r["case"],mode=r["mode"],pid=r["pid"],main=window(r["main"],scope["begin"],scope["end"]),independent=window(r["independent"],scope["begin"],scope["end"]))
                       correlation.append(scope)
           pathlib.Path("b10-session-correlation.json").write_text(json.dumps(correlation,indent=2)+"\n")
-          print("SESSION SUMMARY "+json.dumps([{k:r[k] for k in ("case","mode","pid","firstInProcess","status","start","end","sessionPhases","route","joined")} | {"independentMaxMs":r["independent"]["maxMs"],"mainMaxMs":r["main"]["maxMs"],"independentCount":r["independent"]["count"],"independentDropped":r["independent"]["dropped"],"mainDropped":r["main"]["dropped"]} for r in sessions],sort_keys=True),flush=True)
+          print("SESSION SUMMARY "+json.dumps([{k:r[k] for k in ("case","mode","pid","firstInProcess","status","start","end","sessionPhases","route","engineInit","startedOK","joined")} | {"independentMaxMs":r["independent"]["maxMs"],"mainMaxMs":r["main"]["maxMs"],"independentCount":r["independent"]["count"],"independentDropped":r["independent"]["dropped"],"mainDropped":r["main"]["dropped"]} for r in sessions],sort_keys=True),flush=True)
           for scope in correlation:
               if scope.get("pending") or scope.get("wallMs",0)>=1000 or scope["name"] in {"setActive","rendererEnqueue","formatDescription"}:
                   print("SESSION WINDOW "+json.dumps(scope,sort_keys=True),flush=True)
           assert len(sessions)==29 and len({r["case"] for r in sessions})==29, ("session coverage",len(sessions))
           expectedMode=os.environ["SESSION_MODE"]
           for r in sessions:
-              assert r["mode"]==expectedMode and r["joined"] and r["independent"]["count"]>0, r["case"]
+              assert r["mode"]==expectedMode and r["startedOK"] and r["joined"] and r["independent"]["count"]>0, r["case"]
               assert r["status"]==("active" if expectedMode=="preactivated" else "implicit"), r["case"]
               if r["firstInProcess"] and expectedMode=="preactivated":
                   assert [p["name"] for p in r["sessionPhases"]]==["setCategory","setSupportsMultichannelContent","setActive","routeRead"]
