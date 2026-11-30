@@ -1,0 +1,168 @@
+name: G0 B10.5t real engine playback intent timeline
+
+on:
+  pull_request:
+    branches: [diag/g0-b105-pcm-resume-20261130]
+    paths:
+      - '.github/workflows/g0-b105-intent-audit.yml'
+      - 'Tests/ApoloEngineTests/B105IntentTimelineTests.swift'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apolo-b105-intent-audit-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  intent:
+    if: github.head_ref == 'diag/g0-b105-intent-audit-20261130'
+    runs-on: macos-26
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        block: [1, 2, 3, 4]
+    env:
+      BLOCK: ${{ matrix.block }}
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: '26.6'
+      - name: Build unmodified engine and diagnostic tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          xcodebuild -version | tee evidence/xcode.txt
+          git rev-parse HEAD | tee evidence/head.txt
+          xcrun simctl list devices available -j > evidence/devices.json
+          python3 - <<'PY'
+          import json
+          d=json.load(open("evidence/devices.json"))["devices"]
+          candidates=[(runtime,x) for runtime,devices in d.items() for x in devices if x["name"].startswith("iPhone") and x.get("isAvailable")]
+          assert candidates
+          runtime,device=sorted(candidates,key=lambda pair:(pair[0],pair[1]["name"]),reverse=True)[0]
+          open("evidence/device.txt","w").write(device["udid"])
+          print(runtime,device["name"],device["udid"])
+          PY
+          ID=$(cat evidence/device.txt)
+          xcrun simctl boot "$ID" || true
+          xcrun simctl bootstatus "$ID" -b
+          xcodebuild build-for-testing -scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID" -derivedDataPath .build/IntentData ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO 'OTHER_SWIFT_FLAGS=$(inherited) -D B105_INTENT_AUDIT' -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 300 2>&1 | tee evidence/build.log
+      - name: Eight separately launched test invocations
+        shell: bash
+        run: |
+          set -uo pipefail
+          ID=$(cat evidence/device.txt)
+          names=(FreshDefault FreshPause WarmDefault WarmPause)
+          rc=0
+          for n in $(seq 0 7); do
+            idx=$n
+            if (( idx>=4 )); then idx=$((7-idx)); fi
+            idx=$(((idx+BLOCK-1)%4))
+            name=${names[$idx]}
+            token="$BLOCK-$n-$name"
+            xcodebuild test-without-building -scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID" -derivedDataPath .build/IntentData -only-testing:"ApoloEngineTests/B105IntentTimelineTests/test$name" -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 300 -resultBundlePath "evidence/$token.xcresult" 2>&1 | tee "evidence/$token.log"
+            status=${PIPESTATUS[0]}
+            echo "$status" > "evidence/$token.exit"
+            if (( status!=0 )); then rc=1; fi
+          done
+          exit "$rc"
+      - name: Validate event chronology and report outcomes
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,os,pathlib,subprocess
+          p=pathlib.Path("evidence")
+          block=int(os.environ["BLOCK"])
+          names=["FreshDefault","FreshPause","WarmDefault","WarmPause"]
+          results=[]; errors=[]; pids=set()
+          for n in range(8):
+              idx=n if n<4 else 7-n
+              name=names[(idx+block-1)%4]
+              token=f"{block}-{n}-{name}"
+              try:
+                  assert (p/f"{token}.exit").read_text().strip()=="0"
+                  bundle=p/f"{token}.xcresult"
+                  output=p/f"{token}.attachments"
+                  output.mkdir(exist_ok=False)
+                  cmd=["xcrun","xcresulttool","export","attachments","--path",str(bundle),"--output-path",str(output)]
+                  exported=subprocess.run(cmd,capture_output=True,text=True)
+                  (p/f"{token}.export.log").write_text(exported.stdout+"\n"+exported.stderr)
+                  assert exported.returncode==0, f"attachment export rc={exported.returncode}"
+                  candidates=[]
+                  for f in sorted(output.rglob("*")):
+                      if not f.is_file(): continue
+                      raw=f.read_bytes()
+                      try: obj=json.loads(raw)
+                      except (UnicodeDecodeError,json.JSONDecodeError): continue
+                      if isinstance(obj,dict) and obj.get("schema")=="B105IntentTrace.v1":
+                          candidates.append((f,raw,obj))
+                  assert len(candidates)==1, f"expected one trace attachment, found {len(candidates)}"
+                  attachment,raw,t=candidates[0]
+                  (p/f"{token}.trace.json").write_bytes(raw)
+                  digest=hashlib.sha256(raw).hexdigest()
+                  assert set(t)=={"schema","scenario","pid","rows"}
+                  rows=t["rows"]
+                  assert isinstance(rows,list) and rows
+                  assert isinstance(t["pid"],int) and t["pid"]>0
+                  assert t["pid"] not in pids
+                  pids.add(t["pid"])
+                  assert t["scenario"]==("fresh" if name.startswith("Fresh") else "warm")+("-pause" if name.endswith("Pause") else "-default")
+                  assert all(b["ns"]>=a["ns"] for a,b in zip(rows,rows[1:]))
+                  def one(kind):
+                      found=[r for r in rows if r["kind"]==kind]
+                      assert len(found)==1,kind
+                      return found[0]
+                  before=one("beforeLoad"); probe=one("probeRequested"); returned=one("loadReturn")
+                  play=one("playEnter"); outcome=one("outcome")
+                  epoch=outcome["epoch"]
+                  assert before["ns"]<=one("loadEnter")["ns"]<=probe["ns"]<=returned["ns"]<=play["ns"]<=one("final")["ns"]
+                  assert probe["epoch"]==returned["epoch"]==play["epoch"]==epoch and probe["target"] and returned["target"]
+                  assert returned["route"]=="libavcodec"
+                  if name.endswith("Pause"):
+                      pause=one("pauseEnter"); paused=one("pauseReturn")
+                      assert probe["ns"]<=pause["ns"]<=paused["ns"]<=returned["ns"]
+                  else:
+                      assert not any(r["kind"] in ("pauseEnter","pauseReturn") for r in rows)
+                  first=[r for r in rows if r["kind"]=="diagnostic" and r["event"].startswith(f"renderer.firstPCM epoch={epoch} ")]
+                  polls=[r for r in rows if r["kind"]=="beforePlayPoll"]
+                  assert polls and all(r["epoch"]==epoch and r["target"] for r in polls)
+                  assert polls[-1]["ns"]-polls[0]["ns"]>=750_000_000
+                  valid=[r["clock"] for r in polls if isinstance(r["clock"],(int,float))]
+                  first_ns=first[0]["ns"] if first else None
+                  after_pcm=[r["clock"] for r in polls if first_ns is not None and r["ns"]>=first_ns and isinstance(r["clock"],(int,float))]
+                  result={"token":token,"scenario":t["scenario"],"pid":t["pid"],"epoch":epoch,
+                      "traceBytes":len(raw),"traceSHA256":digest,"traceAttachment":str(attachment.relative_to(p)),
+                      "routeBeforeLoad":before["route"],"routeAtProbe":probe["route"],
+                      "probeState":probe["state"],"stateAtPlay":play["state"],
+                      "clockAtPlay":play["clock"],"clockMaxBeforePlay":max(valid) if valid else None,
+                      "clockAdvancedBeforePlay":any(v>=.1 for v in valid),
+                      "clockAtLeast100msAfterFirstPCMBeforePlay":any(v>=.1 for v in after_pcm),
+                      "postFirstPCMPollCount":len(after_pcm),
+                      "firstPCMWantsPlay":next((r["event"].split("wantsPlay=",1)[1].split()[0] for r in first if "wantsPlay=" in r["event"]),None),
+                      "statesBeforePlay":list(dict.fromkeys(r["state"] for r in polls)),
+                      "firstPCM":first,"firstPCMBeforePlay":any(r["ns"]<play["ns"] for r in first),
+                      "explicitPlay":outcome["explicitPlay"],"finished":outcome["finished"],
+                      "loadMs":(returned["ns"]-one("loadEnter")["ns"])/1e6}
+                  results.append(result)
+                  print("B105_INTENT_PROCESS "+json.dumps(result,sort_keys=True),flush=True)
+              except Exception as e:
+                  errors.append({"token":token,"error":repr(e)})
+          summary={"block":block,"results":results,"errors":errors}
+          (p/"summary.json").write_text(json.dumps(summary,indent=2))
+          print("B105_INTENT_SUMMARY "+json.dumps(summary,sort_keys=True),flush=True)
+          assert len(results)==8 and not errors and len(pids)==8
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: b105-intent-block${{ matrix.block }}-${{ github.run_id }}
+          path: evidence/
+          if-no-files-found: error
