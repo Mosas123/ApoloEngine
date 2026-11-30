@@ -493,7 +493,9 @@ final class B105ContentionTests: XCTestCase {
         try FileManager.default.createDirectory(at: unique, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: unique) }
         let urls = try ["b10l-good","b10l-other","b10l-late"].map { name -> URL in
-            let url = unique.appendingPathComponent(name+".flac")
+            // b10l-late.flac is the inherited intentional configure-failure sentinel.
+            // Keep its bytes, but use a neutral basename for this successful FIFO control.
+            let url = unique.appendingPathComponent((name == "b10l-late" ? "b10l-third" : name)+".flac")
             try FileManager.default.copyItem(at: fixture(name), to:url)
             return url
         }
