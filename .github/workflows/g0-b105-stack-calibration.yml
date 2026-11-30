@@ -1,0 +1,276 @@
+name: G0 B10.5m stack sampler calibration only
+
+on:
+  pull_request:
+    branches: [diag/g0-b105-format-stack-20261130]
+    paths:
+      - '.github/workflows/g0-b105-stack-calibration.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apolo-b105-stack-calibration-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  calibration:
+    if: github.head_ref == 'diag/g0-b105-stack-calibration-20261130'
+    runs-on: macos-26
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        block: [1, 2]
+    env:
+      BLOCK: ${{ matrix.block }}
+      BUNDLE: com.apolo.diag.formatcold
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: '26.6'
+      - name: Build calibration-only app
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence Probe.app
+          { sw_vers; xcodebuild -version; uname -m; xcrun simctl list runtimes; } > evidence/environment.txt
+          git rev-parse HEAD > evidence/head.txt
+          /usr/bin/which sample > evidence/sample-path.txt 2>&1 || true
+          cat > evidence/Probe.swift <<'SWIFT'
+          import UIKit
+          import Darwin
+
+          @inline(never)
+          private func calibrationWait(_ gate: DispatchSemaphore) -> Bool {
+              let result = gate.wait(timeout: .now() + .seconds(150))
+              return result == .success
+          }
+
+          private func calibrate(_ token: String) {
+              Thread.current.name = "ApoloProbeWorker"
+              _ = pthread_setname_np("ApoloProbeWorker")
+              var tid: UInt64 = 0
+              let tidStatus = pthread_threadid_np(nil, &tid)
+              let dir = FileManager.default.temporaryDirectory
+              let fm = FileManager.default
+              let gate = DispatchSemaphore(value: 0)
+              let armed = dir.appendingPathComponent("cal.arm")
+              let release = dir.appendingPathComponent("cal.release")
+              func write(_ name: String, _ fields: [String: Any]) throws {
+                  var row = fields
+                  row["token"] = token; row["pid"] = Int(getpid())
+                  row["workerTID"] = tid; row["tidStatus"] = Int(tidStatus)
+                  row["uptimeNs"] = DispatchTime.now().uptimeNanoseconds
+                  try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])
+                      .write(to: dir.appendingPathComponent("cal." + name), options: .atomic)
+              }
+              func valid(_ url: URL) -> Bool {
+                  (try? String(contentsOf: url, encoding: .utf8)) == token
+              }
+              do {
+                  try write("ready", [:])
+                  let deadline = DispatchTime.now() + .seconds(30)
+                  while !valid(armed) && DispatchTime.now() < deadline {
+                      Thread.sleep(forTimeInterval: 0.02)
+                  }
+                  guard valid(armed) else { try write("error", ["reason": "arm timeout"]); return }
+                  Thread.detachNewThread {
+                      let deadline = DispatchTime.now() + .seconds(155)
+                      while !valid(release) && DispatchTime.now() < deadline {
+                          Thread.sleep(forTimeInterval: 0.02)
+                      }
+                      if valid(release) { gate.signal() }
+                  }
+                  try write("begin", [:])
+                  let t0 = DispatchTime.now().uptimeNanoseconds
+                  let ok = calibrationWait(gate)
+                  let t1 = DispatchTime.now().uptimeNanoseconds
+                  try write("end", ["released": ok, "beginNs": t0, "endNs": t1, "wallNs": t1-t0])
+              } catch {
+                  try? write("error", ["reason": String(describing: error)])
+              }
+              withExtendedLifetime(fm) {}
+          }
+
+          @main
+          final class ProbeDelegate: UIResponder, UIApplicationDelegate {
+              var window: UIWindow?
+              func application(_ application: UIApplication,
+                  didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+                  let w = UIWindow(frame: UIScreen.main.bounds)
+                  w.rootViewController = UIViewController()
+                  w.makeKeyAndVisible()
+                  window = w
+                  guard let token = ProcessInfo.processInfo.environment["APOLO_CAL_TOKEN"] else { return true }
+                  Thread.detachNewThread { calibrate(token) }
+                  return true
+              }
+          }
+          SWIFT
+          cat > Probe.app/Info.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>CFBundleIdentifier</key><string>com.apolo.diag.formatcold</string>
+          <key>CFBundleExecutable</key><string>Probe</string>
+          <key>CFBundleName</key><string>FormatProbe</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleVersion</key><string>1</string>
+          <key>CFBundleShortVersionString</key><string>1.0</string>
+          <key>MinimumOSVersion</key><string>26.0</string>
+          <key>CFBundleSupportedPlatforms</key><array><string>iPhoneSimulator</string></array>
+          <key>UIDeviceFamily</key><array><integer>1</integer></array>
+          <key>LSRequiresIPhoneOS</key><true/>
+          <key>UILaunchScreen</key><dict/>
+          </dict></plist>
+          PLIST
+          cp Probe.app/Info.plist evidence/
+          SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+          ARCH=$(uname -m)
+          xcrun --sdk iphonesimulator swiftc -swift-version 5 -parse-as-library -O \
+            -sdk "$SDK" -target "$ARCH-apple-ios26.0-simulator" \
+            -g evidence/Probe.swift -o Probe.app/Probe 2>&1 | tee evidence/build.log
+          codesign --force --sign - Probe.app 2>&1 | tee evidence/codesign.log
+          otool -L Probe.app/Probe > evidence/linked-libraries.txt
+          shasum -a 256 evidence/Probe.swift Probe.app/Probe > evidence/build-sha256.txt
+      - name: Calibrate host sampler with explicit ready-arm-begin-release handshake
+        shell: bash
+        run: |
+          set -euo pipefail
+          ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["name"].startswith("iPhone")))')
+          echo "$ID" > evidence/simulator-id.txt
+          xcrun simctl boot "$ID" || true
+          xcrun simctl bootstatus "$ID" -b
+          xcrun simctl install "$ID" Probe.app
+          DATA=$(xcrun simctl get_app_container "$ID" "$BUNDLE" data)
+          cat > evidence/calibrate.py <<'PY'
+          import json, pathlib, re, subprocess, sys, time
+          root=pathlib.Path(sys.argv[1]); token=sys.argv[2]; pid=int(sys.argv[3])
+          out=pathlib.Path("evidence")
+          result={"token":token,"pid":pid,"events":[]}
+          def note(kind,**kw):
+              result["events"].append({"kind":kind,"hostNs":time.monotonic_ns(),**kw})
+          def wait(name,seconds):
+              deadline=time.monotonic()+seconds
+              p=root/("cal."+name)
+              while time.monotonic()<deadline:
+                  if p.exists():
+                      r=json.loads(p.read_text())
+                      if r["token"]!=token or r["pid"]!=pid: raise ValueError("identity mismatch")
+                      note("observed-"+name,row=r)
+                      return r
+                  if (root/"cal.error").exists(): raise RuntimeError((root/"cal.error").read_text())
+                  time.sleep(.025)
+              raise TimeoutError(name)
+          def signal(name):
+              temp=root/("cal."+name+".tmp")
+              temp.write_text(token)
+              temp.replace(root/("cal."+name))
+              note("sent-"+name)
+          report=out/(token+".sample.txt")
+          stderr=out/(token+".sample.stderr.txt")
+          try:
+              ready=wait("ready",30)
+              result["workerTID"]=ready["workerTID"]
+              assert ready["tidStatus"]==0 and ready["workerTID"]>0
+              signal("arm")
+              begin=wait("begin",15)
+              assert begin["workerTID"]==ready["workerTID"]
+              time.sleep(.35)
+              if (root/"cal.end").exists(): raise RuntimeError("wait ended before capture")
+              note("sample-start")
+              with stderr.open("wb") as h:
+                  try:
+                      cp=subprocess.run(["/usr/bin/sample",str(pid),"1","10","-file",str(report)],
+                                        stdout=h,stderr=subprocess.STDOUT,timeout=90)
+                      result["returncode"]=cp.returncode
+                  except subprocess.TimeoutExpired:
+                      result["sampleTimeout"]=True
+              note("sample-end")
+          except Exception as e:
+              result["error"]=repr(e)
+          finally:
+              # Keep target waiting until sample exits, including symbol processing.
+              signal("release")
+              try:
+                  end=wait("end",15)
+                  result["end"]=end
+                  result["handshakeCompleted"]=end["released"] is True
+              except Exception as e:
+                  result["endError"]=repr(e)
+              contents=report.read_text(errors="replace") if report.exists() else ""
+              result["reportBytes"]=len(contents.encode())
+              result["pidHeaderMatches"]=bool(re.search(r"(?m)^Process:.*\["+str(pid)+r"\]",contents))
+              result["callGraphPresent"]="Call graph:" in contents
+              # Extract only the named worker's call graph, not an unrelated wait elsewhere.
+              lines=contents.splitlines()
+              worker=[]
+              inside=False
+              for line in lines:
+                  if re.match(r"^\s*\d+\s+Thread_",line):
+                      inside="ApoloProbeWorker" in line
+                  elif re.match(r"^\s*(Total number|Sort by|Binary Images|Heaviest stack)",line):
+                      inside=False
+                  if inside: worker.append(line[:400])
+              result["workerGraphLines"]=worker[:35]
+              result["workerNamed"]=bool(worker)
+              result["knownWaitFrame"]=any("calibrationWait" in l for l in worker)
+              result["waitPrimitive"]=any(re.search(r"semaphore_wait|__ulock_wait|dispatch_semaphore_wait|mach_msg",l) for l in worker)
+              result["stderrTail"]=stderr.read_text(errors="replace")[-1600:] if stderr.exists() else ""
+              ev={x["kind"]:x for x in result["events"]}
+              result["sampleBeforeRelease"]=("sample-end" in ev and ev["sample-end"]["hostNs"]<=ev["sent-release"]["hostNs"])
+              result["candidate"]=bool(result.get("handshakeCompleted") and result.get("returncode")==0
+                  and result["sampleBeforeRelease"] and result["pidHeaderMatches"] and result["callGraphPresent"]
+                  and result["workerNamed"] and result["knownWaitFrame"] and result["waitPrimitive"])
+              (out/(token+".json")).write_text(json.dumps(result,indent=2,sort_keys=True))
+              print("CALIBRATION RESULT "+json.dumps(result,sort_keys=True),flush=True)
+          PY
+          python3 -m py_compile evidence/calibrate.py
+          for n in 1 2; do
+            token="cal-$BLOCK-$n"
+            xcrun simctl terminate "$ID" "$BUNDLE" 2>/dev/null || true
+            rm -f "$DATA/tmp"/cal.*
+            if SIMCTL_CHILD_APOLO_CAL_TOKEN="$token" xcrun simctl launch "$ID" "$BUNDLE" > "evidence/$token.launch" 2>&1; then
+              PID=$(awk -v b="$BUNDLE:" '$1==b && $2 ~ /^[0-9]+$/ {print $2}' "evidence/$token.launch")
+              if [[ "$PID" =~ ^[0-9]+$ ]]; then
+                python3 evidence/calibrate.py "$DATA/tmp" "$token" "$PID" | tee "evidence/$token.monitor.log"
+              else
+                echo "Ambiguous PID" > "evidence/$token.monitor.log"
+              fi
+            fi
+            for suffix in ready begin end error; do
+              if [[ -f "$DATA/tmp/cal.$suffix" ]]; then cp "$DATA/tmp/cal.$suffix" "evidence/$token.$suffix"; fi
+            done
+            xcrun simctl terminate "$ID" "$BUNDLE" 2>/dev/null || true
+          done
+      - name: Report calibration feasibility
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          p=pathlib.Path("evidence"); b=os.environ["BLOCK"]
+          items=[]
+          for n in (1,2):
+              token=f"cal-{b}-{n}"
+              f=p/f"{token}.json"
+              items.append(json.loads(f.read_text()) if f.exists() else {"token":token,"missing":True})
+          result={"block":int(b),"planned":2,"recorded":sum(not x.get("missing",False) for x in items),
+                  "handshakes":sum(x.get("handshakeCompleted",False) for x in items),
+                  "candidates":sum(x.get("candidate",False) for x in items),"items":items}
+          (p/"calibration-summary.json").write_text(json.dumps(result,indent=2))
+          print("CALIBRATION SUMMARY "+json.dumps(result,sort_keys=True),flush=True)
+          assert result["recorded"]==2 and result["handshakes"]==2, "Calibration harness incomplete"
+          # A sample failure is a negative feasibility result, not an audio failure.
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: b105-stack-calibration-block${{ matrix.block }}-${{ github.run_id }}
+          path: evidence/
+          if-no-files-found: error
