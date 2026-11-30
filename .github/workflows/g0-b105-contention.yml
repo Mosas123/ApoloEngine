@@ -678,7 +678,7 @@ jobs:
           p.write_text(s)
           p=Path("Sources/ApoloEngine/LibavcodecAudioHost.swift")
           s=p.read_text()
-          old="        guard renderer.isReadyForMoreMediaData else { return }"
+          old="        guard g0PendingAcceptance == nil, renderer.isReadyForMoreMediaData else { return }"
           # Count actual admitted refill invocations only; no extra logging on not-ready callbacks.
           s=once(s,old,old+"\n"+r'''        let g0RefillStart = ProcessInfo.processInfo.systemUptime
                   diagnostics.emit("g0.b105c.refillEnter id=\(decoder?.g0AuditID ?? "none") clock=\(synchronizer.currentTime().seconds)")
