@@ -553,6 +553,10 @@ final class B105ContentionTests: XCTestCase {
         let sends = ids("g0.b105a.hostSend "), accepts = ids("g0.b10u.advance "), commits = ids("g0.b10u.success ")
         let opens = es.filter { $0.hasPrefix("g0.b10w.prepared ") }.map(fields)
         let successorFrames = opens.map { f in f["id"].map { frames(es,id:$0) } ?? 0 }
+        let primaryID = es.first { $0.hasPrefix("g0.b10u.buffer ") }.flatMap { fields($0)["id"] }
+        let knownIDs = Set(opens.compactMap { $0["id"] } + (primaryID.map { [$0] } ?? []))
+        let unexpectedFrames = es.filter { $0.hasPrefix("g0.b10u.buffer ") && !knownIDs.contains(fields($0)["id"] ?? "") }.reduce(0) { $0 + (fields($1)["frames"].flatMap(Int.init) ?? 0) }
+        let primaryFrames = primaryID.map { frames(es,id:$0) } ?? 0
         let noEarly = opens.allSatisfy { f in
             guard let id = f["id"], let firstBuffer = es.firstIndex(where:{ $0.hasPrefix("g0.b10u.buffer ") && fields($0)["id"] == id }), let commit = es.firstIndex(where:{ $0.hasPrefix("g0.b10u.success ") && fields($0)["id"] == id }) else { return false }
             return commit < firstBuffer
@@ -560,7 +564,7 @@ final class B105ContentionTests: XCTestCase {
         let bookkeeping = es.last { $0.hasPrefix("g0.b10u.bookkeeping ") }.map(fields) ?? [:]
         let expired = es.contains { $0.hasPrefix("g0.b105c.headRelease ") && fields($0)["expired"] == "true" }
         let scheduler = try XCTUnwrap(es.first { $0.hasPrefix("g0.b105b.scheduler ") }.flatMap { fields($0)["kind"] })
-        let row:[String:Any] = ["schema":"apolo.b105.contentionMulti.v1","case":mode,"scheduler":scheduler,"initial":initial,"head":head,"secondReserved":secondReserved,"behind":behind,"sentBefore":sentBefore,"settled":settled,"expired":expired,"sends":sends,"accepts":accepts,"commits":commits,"successorFrames":successorFrames,"noEarly":noEarly,"workerEnds":ids("g0.b105a.workerEnd ").sorted(),"drops":ids("g0.b10u.drop "),"preparedRemaining":bookkeeping["prepared"] ?? "unknown","sentRemaining":bookkeeping["sent"] ?? "unknown","remaining":engine.nextTracks.count,"epochChanged":engine.loadEpoch != epoch,"state":String(describing:engine.state)]
+        let row:[String:Any] = ["schema":"apolo.b105.contentionMulti.v1","case":mode,"scheduler":scheduler,"initial":initial,"head":head,"secondReserved":secondReserved,"behind":behind,"sentBefore":sentBefore,"settled":settled,"expired":expired,"sends":sends,"accepts":accepts,"commits":commits,"successorFrames":successorFrames,"primaryFrames":primaryFrames,"unexpectedFrames":unexpectedFrames,"noEarly":noEarly,"workerEnds":ids("g0.b105a.workerEnd ").sorted(),"drops":ids("g0.b10u.drop "),"preparedRemaining":bookkeeping["prepared"] ?? "unknown","sentRemaining":bookkeeping["sent"] ?? "unknown","remaining":engine.nextTracks.count,"epochChanged":engine.loadEpoch != epoch,"state":String(describing:engine.state)]
         let a = XCTAttachment(data:try JSONSerialization.data(withJSONObject:row,options:[.sortedKeys]),uniformTypeIdentifier:"public.json")
         a.name="B105-Contention-\(mode).json"; a.lifetime = .keepAlways; add(a)
         complete = true; phase = "complete"
@@ -571,6 +575,8 @@ final class B105ContentionTests: XCTestCase {
         XCTAssertEqual(commits, fifo ? ["1","2","3"] : [])
         XCTAssertEqual(successorFrames, fifo ? [48000,48000,48000] : [])
         XCTAssertTrue(noEarly)
+        XCTAssertEqual(unexpectedFrames,0)
+        if fifo { XCTAssertEqual(primaryFrames,384000) }
         XCTAssertEqual(engine.nextTracks.count,0)
         #endif
     }
