@@ -405,7 +405,7 @@ jobs:
                       if FileManager.default.fileExists(atPath: delayFile.path) {
                           let delayStart = ProcessInfo.processInfo.systemUptime
                           diagnostics.emit("g0.b10x.delayOffsetStart id=\(decoder.g0AuditID)")
-                          Thread.sleep(forTimeInterval: 2.25
+                          Thread.sleep(forTimeInterval: 2.25)
                           diagnostics.emit("g0.b10x.delayOffsetEnd id=\(decoder.g0AuditID) elapsedMs=\((ProcessInfo.processInfo.systemUptime - delayStart) * 1000)")
                       }
                       let g0OffsetClock = synchronizer.currentTime().seconds
