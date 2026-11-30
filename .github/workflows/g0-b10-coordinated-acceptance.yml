@@ -1,0 +1,471 @@
+name: G0 B10 coordinated acceptance audit
+
+on:
+  pull_request:
+    branches: [diag/g0-b10-acceptance-window-20261129]
+    paths:
+      - '.github/workflows/g0-b10-coordinated-acceptance.yml'
+      - 'Tests/ApoloEngineTests/B10CoordinatedAcceptanceTests.swift'
+
+concurrency:
+  group: apolo-b10-coordinated-acceptance-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fixtures:
+    if: github.head_ref == 'diag/g0-b10-coordinated-acceptance-20261129'
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - name: Generate synthetic conventional audio, never JOC
+        run: |
+          set -euo pipefail
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          mkdir -p B10MulticodecReopen
+          ffmpeg -version > B10MulticodecReopen/generator.txt
+          for spec in first:2:-4:440 good:1:-9:550 other:1:-6:660 late:1:-12:770 long:8:-4:330; do
+            IFS=: read -r name duration gain freq <<< "$spec"
+            ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=$freq:sample_rate=48000:duration=$duration" -ac 2 -c:a flac -metadata "REPLAYGAIN_TRACK_GAIN=$gain dB" -y "B10MulticodecReopen/b10l-$name.flac"
+          done
+          cd B10MulticodecReopen
+          shasum -a 256 *.* | grep -v 'generator.txt' > SHA256SUMS
+          for file in *.flac; do ffprobe -v error -show_streams -show_packets -show_data_hash sha256 -of json "$file" > "$file.json"; done
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: b10-coordinated-acceptance-fixtures-${{ github.run_id }}
+          path: B10MulticodecReopen/
+          if-no-files-found: error
+
+  paired:
+    needs: fixtures
+    runs-on: macos-26
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        pin: [baseline, a1]
+        reset: [atomic]
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: '26.6'
+      - uses: actions/download-artifact@v4
+        with:
+          name: b10-coordinated-acceptance-fixtures-${{ github.run_id }}
+          path: Tests/ApoloEngineTests/Fixtures/G0/B10MulticodecReopen
+      - name: Verify same fixture bytes for both pins
+        run: |
+          cd Tests/ApoloEngineTests/Fixtures/G0/B10MulticodecReopen
+          shasum -a 256 -c SHA256SUMS
+      - name: Audit deferred decoder commit and PCM admission
+        env:
+          PIN: ${{ matrix.pin }}
+          RESET: ${{ matrix.reset }}
+          TEST_RUNNER_APOLO_G0_LAB: '1'
+          TEST_RUNNER_APOLO_G0_B10_COORDINATED_ACCEPTANCE: '1'
+        run: |
+          set -euo pipefail
+          ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["name"].startswith("iPhone")))')
+          python3 scripts/g0_select_dependency.py "$PIN"
+          if [[ "$PIN" == baseline ]]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          p = Path("Package.swift")
+          text = p.read_text()
+          old = 'branch: "apolo-union"'
+          assert text.count(old) == 1
+          p.write_text(text.replace(old, 'revision: "c12701ebf9b51fab0940948dd630c22f041fcfe9"'))
+          PY
+          fi
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          reset = os.environ["RESET"]
+          assert reset in {"checked", "atomic"}
+          def once(s,old,new):
+              assert s.count(old)==1, old
+              return s.replace(old,new)
+          p=Path("Sources/ApoloEngine/AudioDecoder.swift")
+          s=p.read_text()
+          old="    func close() {\n        seekTargetTicks = nil"
+          s=once(s,old,"    let g0AuditID = UUID().uuidString\n    var g0AuditFailConfigure = false\n\n"+old)
+          old="        sampleRate = codecpar.pointee.sample_rate > 0"
+          s=once(s,old,"        if g0AuditFailConfigure { throw ApoloError.unsupportedFormat }\n\n"+old)
+          p.write_text(s)
+          p=Path("Sources/ApoloEngine/LibavcodecAudioHost.swift")
+          s=p.read_text()
+          # Same gain candidate in both arms isolates FIFO behavior.
+          s=once(s,"            self.trackGainDB = track.effectiveGainDB\n","")
+          s=once(s,"            self.decoder?.close()\n            self.decoder = decoder","            self.trackGainDB = track.effectiveGainDB\n            self.decoder?.close()\n            self.decoder = decoder")
+          s=once(s,"    private func start(next track: ApoloTrack) -> Bool {\n        do {","    private func start(next track: ApoloTrack) -> Bool {\n        let auditGainBefore = trackGainDB\n        let auditClock = synchronizer.currentTime().seconds\n        let auditPriorEnd = timelineEnd\n        diagnostics.emit(\"g0.b10u.attempt epoch=\\(currentPlaybackEpoch) reservation=\\(track.g0Reservation)\")\n        do {")
+          s=once(s,"            decoder.trackGainDB = track.effectiveGainDB\n","            decoder.trackGainDB = track.effectiveGainDB\n            decoder.g0AuditFailConfigure = track.url.lastPathComponent == \"b10l-late.flac\"\n")
+          s=once(s,"            self.decoder?.close()\n            self.decoder = decoder",r'''            if let previous = self.decoder {
+                          diagnostics.emit("g0.b10u.close epoch=\(currentPlaybackEpoch) id=\(previous.g0AuditID)")
+                      }
+                      self.decoder?.close()
+                      self.decoder = decoder''')
+          s=once(s,"            onTrackChange(track, currentPlaybackEpoch)",r'''            diagnostics.emit("g0.b10u.success epoch=\(currentPlaybackEpoch) track=\(track.url.lastPathComponent) reservation=\(track.g0Reservation) id=\(decoder.g0AuditID) gain=\(trackGainDB) offset=\(decoder.startOffsetSeconds) clock=\(auditClock) priorEnd=\(auditPriorEnd)")
+                      onTrackChange(track, currentPlaybackEpoch)''')
+          s=once(s,"        } catch {\n            return false\n        }\n    }\n\n    private func reset()",r'''        } catch {
+                      diagnostics.emit("g0.b10u.failure epoch=\(currentPlaybackEpoch) track=\(track.url.lastPathComponent) reservation=\(track.g0Reservation) before=\(auditGainBefore) after=\(trackGainDB) decoderGain=\(decoder?.trackGainDB ?? 0)")
+                      return false
+                  }
+              }
+
+              private func reset()''')
+          s=once(s,"            self.nextTrack = track",r'''            self.diagnostics.emit("g0.b10u.queued epoch=\(self.currentPlaybackEpoch) track=\(track.url.lastPathComponent) reservation=\(track.g0Reservation) previous=\(self.nextTrack?.url.lastPathComponent ?? "none")")
+                      self.nextTrack = track''')
+          s=once(s,"        renderer.enqueue(buffer)",r'''        renderer.enqueue(buffer)
+                  diagnostics.emit("g0.b10u.buffer epoch=\(currentPlaybackEpoch) id=\(decoder?.g0AuditID ?? "none") pts=\(CMSampleBufferGetPresentationTimeStamp(buffer).seconds) end=\(Self.endSeconds(of: buffer)) frames=\(CMSampleBufferGetNumSamples(buffer))")''')
+          s=once(s,"        decoder?.close()\n        decoder = nil",r'''        if let previous = decoder {
+                      diagnostics.emit("g0.b10u.close epoch=\(currentPlaybackEpoch) id=\(previous.g0AuditID)")
+                  }
+                  decoder?.close()
+                  decoder = nil''')
+          s=once(s,"        setTrackStart(0)\n        finishToken &+= 1",r'''        setTrackStart(0)
+                  finishToken &+= 1
+                  diagnostics.emit("g0.b10u.reset epoch=\(currentPlaybackEpoch) token=\(finishToken)")''')
+          s=once(s,"            self?.nextTrack = nil",r'''            self?.nextTrack = nil
+                      self?.diagnostics.emit("g0.b10u.clear")''')
+          if reset in {"checked", "atomic"}:
+              s=once(s,"    private var nextTrack: ApoloTrack?","    private var nextTrack: [ApoloTrack] = []")
+              s=once(s,"if let next = nextTrack, start(next: next) {\n            nextTrack = nil","if let next = nextTrack.first, start(next: next) {\n            nextTrack.removeFirst()")
+              s=once(s,"self.nextTrack?.url.lastPathComponent","self.nextTrack.first?.url.lastPathComponent")
+              s=once(s,"self.nextTrack = track","self.nextTrack.append(track)")
+              s=once(s,"self?.nextTrack = nil","self?.nextTrack.removeAll()")
+              s=once(s,"        nextTrack = nil\n        timelineEnd = 0","        nextTrack.removeAll()\n        timelineEnd = 0")
+          s=once(s,"        let token = finishToken\n",r'''        let token = finishToken
+                  let auditFinishID = decoder.g0AuditID
+                  diagnostics.emit("g0.b10u.schedule epoch=\(currentPlaybackEpoch) token=\(token) id=\(auditFinishID) remaining=\(remaining) timeline=\(timelineEnd)") 
+          ''')
+          s=once(s,"            guard let self, self.finishToken == token else { return }",r'''            guard let self else { return }
+                      guard self.finishToken == token else {
+                          self.diagnostics.emit("g0.b10u.cancel token=\(token) id=\(auditFinishID) currentToken=\(self.finishToken) currentID=\(self.decoder?.g0AuditID ?? "none")")
+                          return
+                      }
+                      self.diagnostics.emit("g0.b10u.fire epoch=\(self.currentPlaybackEpoch) token=\(token) id=\(auditFinishID) currentToken=\(self.finishToken) currentID=\(self.decoder?.g0AuditID ?? "none")")''')
+          s=once(s,"            onTrackChange(track, currentPlaybackEpoch)",r'''            onTrackChange(track, currentPlaybackEpoch)
+                      if FileManager.default.fileExists(atPath: FileManager.default.temporaryDirectory.appendingPathComponent("apolo-b10u-duplicate").path) {
+                          diagnostics.emit("g0.b10u.inject kind=duplicate reservation=\(track.g0Reservation)")
+                          onTrackChange(track, currentPlaybackEpoch)
+                      }
+                      if FileManager.default.fileExists(atPath: FileManager.default.temporaryDirectory.appendingPathComponent("apolo-b10u-stale").path) {
+                          diagnostics.emit("g0.b10u.inject kind=stale reservation=\(track.g0Reservation)")
+                          onTrackChange(track, currentPlaybackEpoch &- 1)
+                      }''')
+          if reset in {"checked", "atomic"}:
+              s=once(s,"    private var nextTrack: [ApoloTrack] = []","    private var nextTrack: [ApoloTrack] = []\n    private var g0FailedHead: UInt64?")
+              s=once(s,"if let next = nextTrack.first, start(next: next) {","if let next = nextTrack.first, g0FailedHead != next.g0Reservation, start(next: next) {")
+              old=r'''            diagnostics.emit("g0.b10u.failure epoch=\(currentPlaybackEpoch) track=\(track.url.lastPathComponent) reservation=\(track.g0Reservation) before=\(auditGainBefore) after=\(trackGainDB) decoderGain=\(decoder?.trackGainDB ?? 0)")'''
+              s=once(s,old,"            g0FailedHead = track.g0Reservation\n"+old)
+              s=once(s,"            self.nextTrack.append(track)\n            self.finishToken &+= 1",r'''            self.nextTrack.append(track)
+                          if let failed = self.g0FailedHead, self.nextTrack.first?.g0Reservation == failed {
+                              self.diagnostics.emit("g0.b10u.suppressed epoch=\(self.currentPlaybackEpoch) reservation=\(failed) appended=\(track.g0Reservation)")
+                              return
+                          }
+                          self.finishToken &+= 1''')
+              s=once(s,"            self?.nextTrack.removeAll()", "            self?.nextTrack.removeAll()\n            self?.g0FailedHead = nil")
+              s=once(s,"        nextTrack.removeAll()\n        timelineEnd = 0","        nextTrack.removeAll()\n        g0FailedHead = nil\n        timelineEnd = 0")
+          retryMethod="    private var g0RetryCount = 0\n\n    func g0RetryHead(epoch: UInt64, reservation: UInt64) {\n        queue.async { [weak self] in\n            guard let self else { return }\n            var decision = \"admit\"\n            if self.currentPlaybackEpoch != epoch {\n                decision = \"epoch\"\n            } else if self.nextTrack.first?.g0Reservation != reservation || self.g0FailedHead != reservation {\n                decision = \"identity\"\n            } else if self.requesting {\n                decision = \"busy\"\n            } else if self.g0RetryCount >= RETRY_LIMIT {\n                decision = \"limit\"\n            }\n            self.diagnostics.emit(\"g0.b10u.retry epoch=\\(epoch) reservation=\\(reservation) decision=\\(decision)\")\n            guard decision == \"admit\" else { return }\n            self.g0RetryCount += 1\n            self.g0FailedHead = nil\n            self.finishToken &+= 1\n            self.started = false\n            self.startRequesting()\n        }\n    }\n\n"
+          retryMethod=retryMethod.replace("RETRY_LIMIT","2")
+          s=once(s,"    func clearNext() {",retryMethod+"    func clearNext() {")
+          s=once(s,"            self?.g0FailedHead = nil","            self?.g0FailedHead = nil\n            self?.g0RetryCount = 0")
+          s=once(s,"        g0FailedHead = nil\n        timelineEnd = 0","        g0FailedHead = nil\n        g0RetryCount = 0\n        timelineEnd = 0")
+          s=once(s,"            nextTrack.removeFirst()","            nextTrack.removeFirst()\n            g0RetryCount = 0")
+          import re
+          s=once(s,"    func clearNext() {","    private let g0GenerationLock = NSLock()\n    private var g0Generation: UInt64 = 0\n    private var g0SessionGeneration: UInt64 = 0\n    // Only the host serial queue accesses this decoder's tag.\n    private var g0CommittedSession: UInt64?\n\n    private func g0Snapshot() -> (generation: UInt64, session: UInt64) {\n        g0GenerationLock.lock()\n        defer { g0GenerationLock.unlock() }\n        return (g0Generation, g0SessionGeneration)\n    }\n\n    func g0InvalidateOpen(_ reason: String) {\n        g0GenerationLock.lock()\n        g0Generation &+= 1\n        if reason == \"epoch\" { g0SessionGeneration &+= 1 }\n        let generation = g0Generation\n        let session = g0SessionGeneration\n        g0GenerationLock.unlock()\n        diagnostics.emit(\"g0.b10u.boundary reason=\\(reason) generation=\\(generation) session=\\(session)\")\n    }\n\n    private func g0Gate(id: String, phase: String, snapshot: (generation: UInt64, session: UInt64)) {\n        let name = phase == \"commit\" ? \"apolo-b10u-open-gate\" : \"apolo-b10u-pcm-gate\"\n        let path = FileManager.default.temporaryDirectory.appendingPathComponent(name).path\n        guard FileManager.default.fileExists(atPath: path) else { return }\n        diagnostics.emit(\"g0.b10u.opened epoch=\\(currentPlaybackEpoch) id=\\(id) phase=\\(phase) generation=\\(snapshot.generation)\")\n        let deadline = ProcessInfo.processInfo.systemUptime + 30\n        while FileManager.default.fileExists(atPath: path), ProcessInfo.processInfo.systemUptime < deadline {\n            Thread.sleep(forTimeInterval: 0.01)\n        }\n        let current = g0Snapshot()\n        diagnostics.emit(\"g0.b10u.releaseOpen id=\\(id) phase=\\(phase) changed=\\(current.generation != snapshot.generation) sessionChanged=\\(current.session != snapshot.session) gateStillPresent=\\(FileManager.default.fileExists(atPath: path))\")\n    }\n\n"+"    func clearNext() {")
+          s=once(s,"        let auditGainBefore = trackGainDB","        let auditSnapshot = g0Snapshot()\n        let auditGainBefore = trackGainDB")
+          commitPattern=r"            self\.trackGainDB = track\.effectiveGainDB\n\s*if let previous = self\.decoder \{.*?self\.decoder = decoder"
+          matches=list(re.finditer(commitPattern,s,re.S))
+          assert len(matches)==1
+          commit="            guard g0Snapshot().generation == auditSnapshot.generation else {\n                decoder.close()\n                diagnostics.emit(\"g0.b10u.close epoch=\\(currentPlaybackEpoch) id=\\(decoder.g0AuditID)\")\n                diagnostics.emit(\"g0.b10u.discardOpen epoch=\\(currentPlaybackEpoch) reservation=\\(track.g0Reservation) id=\\(decoder.g0AuditID) before=\\(auditGainBefore) after=\\(trackGainDB)\")\n                return false\n            }\n            if track.g0Reservation == 1 {\n                g0Gate(id: decoder.g0AuditID, phase: \"commit\", snapshot: auditSnapshot)\n            }\n"+("            let previous = self.decoder\n            g0GenerationLock.lock()\n            guard g0Generation == auditSnapshot.generation else {\n                g0GenerationLock.unlock()\n                decoder.close()\n                diagnostics.emit(\"g0.b10u.close epoch=\\(currentPlaybackEpoch) id=\\(decoder.g0AuditID)\")\n                diagnostics.emit(\"g0.b10u.discardOpen epoch=\\(currentPlaybackEpoch) reservation=\\(track.g0Reservation) id=\\(decoder.g0AuditID) before=\\(auditGainBefore) after=\\(trackGainDB)\")\n                return false\n            }\n            self.trackGainDB = track.effectiveGainDB\n            self.decoder = decoder\n            g0CommittedSession = auditSnapshot.session\n            g0GenerationLock.unlock()\n            if let previous {\n                diagnostics.emit(\"g0.b10u.close epoch=\\(currentPlaybackEpoch) id=\\(previous.g0AuditID)\")\n                previous.close()\n            }" if reset=="atomic" else "            let previous = self.decoder\n            self.trackGainDB = track.effectiveGainDB\n            self.decoder = decoder\n            g0CommittedSession = auditSnapshot.session\n            if let previous {\n                diagnostics.emit(\"g0.b10u.close epoch=\\(currentPlaybackEpoch) id=\\(previous.g0AuditID)\")\n                previous.close()\n            }")
+          s=s[:matches[0].start()]+commit+s[matches[0].end():]
+          pcmStart="        if g0CommittedSession != nil, let decoder {\n            g0Gate(id: decoder.g0AuditID, phase: \"pcm\", snapshot: g0Snapshot())\n        }\n"
+          if reset=="atomic":
+              pcmStart+="        if let session = g0CommittedSession, g0Snapshot().session != session {\n            diagnostics.emit(\"g0.b10u.discardPCM id=\\(decoder?.g0AuditID ?? \"none\")\")\n            return\n        }\n"
+              s=once(s,"        renderer.enqueue(buffer)","        if let session = g0CommittedSession {\n            g0GenerationLock.lock()\n            guard g0SessionGeneration == session else {\n                g0GenerationLock.unlock()\n                diagnostics.emit(\"g0.b10u.discardPCM id=\\(decoder?.g0AuditID ?? \"none\")\")\n                return\n            }\n            renderer.enqueue(buffer)\n            g0GenerationLock.unlock()\n        } else {\n            renderer.enqueue(buffer)\n        }")
+          s=once(s,"    private func enqueueDecoded(_ buffer: CMSampleBuffer) {\n","    private func enqueueDecoded(_ buffer: CMSampleBuffer) {\n"+pcmStart)
+          s=once(s,"        g0RetryCount = 0\n        timelineEnd = 0","        g0RetryCount = 0\n        g0CommittedSession = nil\n        timelineEnd = 0")
+          p.write_text(s)
+          p=Path("Sources/ApoloEngine/ApoloEngine.swift")
+          s=p.read_text()
+          s=once(s,"    private func advance(to track: ApoloTrack) {",r'''    private func advance(to track: ApoloTrack) {
+                  diagnosticEvents.emit("g0.b10u.advance epoch=\(loadEpoch) track=\(track.url.lastPathComponent) reservation=\(track.g0Reservation)")''')
+          s=once(s,"    private var queue = PlayQueue()","    private var queue = PlayQueue()\n    private var g0ReservationSequence: UInt64 = 0")
+          s=once(s,"        queue.enqueue(track)\n\n        var prepared = track","        var track = track\n        g0ReservationSequence &+= 1\n        track.g0Reservation = g0ReservationSequence\n        queue.enqueue(track)\n\n        var prepared = track")
+          # Snapshot the mutable reservation before crossing the detached-task boundary.
+          s=once(s,"                info = try? await Task.detached(priority: .utility) {\n                    try MediaProbe.probe(\n                        url: track.url,\n                        httpHeaders: track.httpHeaders\n                    )\n                }.value","                let probeURL = track.url\n                let probeHeaders = track.httpHeaders\n                info = try? await Task.detached(priority: .utility) {\n                    try MediaProbe.probe(\n                        url: probeURL,\n                        httpHeaders: probeHeaders\n                    )\n                }.value")
+          p.write_text(s)
+          p=Path("Sources/ApoloEngine/Models.swift")
+          s=p.read_text()
+          s=once(s,"    var effectiveGainDB: Double = 0","    var effectiveGainDB: Double = 0\n    var g0Reservation: UInt64 = 0")
+          p.write_text(s)
+          if reset in {"checked", "atomic"}:
+              p=Path("Sources/ApoloEngine/PlayQueue.swift")
+              s=p.read_text()
+              assert s.count("upcoming.firstIndex(of: track)")==2
+              s=s.replace("upcoming.firstIndex(of: track)","upcoming.firstIndex(where: { track.g0Reservation == 0 ? $0 == track : $0.g0Reservation == track.g0Reservation })")
+              s=once(s,"        if current == track {","        if let active = current, (track.g0Reservation == 0 ? active == track : active.g0Reservation == track.g0Reservation) {")
+              s=once(s,"        } else if current != track {\n            return false\n        }","        } else {\n            return false\n        }")
+              s=once(s,"        if let current, current != track {","        if let current, (track.g0Reservation == 0 ? current != track : current.g0Reservation != track.g0Reservation) {")
+              p.write_text(s)
+              p=Path("Sources/ApoloEngine/ApoloEngine.swift")
+              s=p.read_text()
+              s=once(s,"        if !queue.consume(track) {\n            queue.start(track)\n        }","        guard queue.consume(track) else { return }")
+              event=r'''        diagnosticEvents.emit("g0.b10u.advance epoch=\(loadEpoch) track=\(track.url.lastPathComponent) reservation=\(track.g0Reservation)")'''
+              s=once(s,event+"\n        guard queue.consume(track) else { return }","        guard queue.consume(track) else { return }\n"+event)
+          s=once(s,"        queue.enqueue(track)\n\n        var prepared = track",r'''        let auditEpoch = loadEpoch
+                  queue.enqueue(track)
+                  diagnosticEvents.emit("g0.b10u.reserve epoch=\(auditEpoch) reservation=\(track.g0Reservation)")
+
+                  var prepared = track''')
+          s=once(s,"        switch route {\n        case .avPlayer:\n            await host.enqueueNext(prepared)",r'''        if track.g0Reservation == 1 {
+                      let gatePath = FileManager.default.temporaryDirectory.appendingPathComponent("apolo-b10u-gate").path
+                      diagnosticEvents.emit("g0.b10u.gate reservation=\(track.g0Reservation)")
+                      let deadline = ProcessInfo.processInfo.systemUptime + 15
+                      while FileManager.default.fileExists(atPath: gatePath), ProcessInfo.processInfo.systemUptime < deadline {
+                          try? await Task.sleep(for: .milliseconds(10))
+                      }
+                      diagnosticEvents.emit("g0.b10u.release reservation=\(track.g0Reservation) gateStillPresent=\(FileManager.default.fileExists(atPath: gatePath))")
+                  }
+                  diagnosticEvents.emit("g0.b10u.ready epoch=\(auditEpoch) reservation=\(track.g0Reservation)")
+                  switch route {
+                  case .avPlayer:
+                      await host.enqueueNext(prepared)''')
+          s=once(s,"        guard queue.consume(track) else { return }",r'''        guard queue.consume(track) else {
+                      diagnosticEvents.emit("g0.b10u.reject kind=identity reservation=\(track.g0Reservation)")
+                      return
+                  }''')
+          s=once(s,"                    self.advance(to: track)",r'''                    self.advance(to: track)''')
+          s=once(s,"            onTrackChange: { [weak self] track, epoch in\n                Task { @MainActor [weak self] in\n                    guard let self, Self.acceptsDecoderCallback(\n                        callbackEpoch: epoch,\n                        engineEpoch: self.loadEpoch,\n                        route: self.route\n                    ) else { return }\n                    self.advance(to: track)\n                }\n            },","            onTrackChange: { [weak self] track, epoch in\n                Task { @MainActor [weak self] in\n                    guard let self else { return }\n                    self.diagnosticEvents.emit(\"g0.b10u.callback epoch=\\(epoch) reservation=\\(track.g0Reservation)\")\n                    guard Self.acceptsDecoderCallback(\n                        callbackEpoch: epoch,\n                        engineEpoch: self.loadEpoch,\n                        route: self.route\n                    ) else {\n                        self.diagnosticEvents.emit(\"g0.b10u.reject kind=epoch reservation=\\(track.g0Reservation)\")\n                        return\n                    }\n                    self.advance(to: track)\n                }\n            },")
+          if reset in {"checked", "atomic"}:
+              s=once(s,"    private var g0ReservationSequence: UInt64 = 0","    private var g0ReservationSequence: UInt64 = 0\n    private var g0Prepared: [UInt64: ApoloTrack] = [:]\n    private var g0Sent: Set<UInt64> = []")
+              s=once(s,"        queue.clearUpcoming()\n        host.clearUpcoming()","        queue.clearUpcoming()\n        g0Prepared.removeAll()\n        g0Sent.removeAll()\n        host.clearUpcoming()")
+              s=once(s,"            libavHost?.enqueueNext(prepared)","            guard auditEpoch == loadEpoch, queue.upcoming.contains(where: { $0.g0Reservation == track.g0Reservation }) else {\n                diagnosticEvents.emit(\"g0.b10u.drop reservation=\\(track.g0Reservation)\")\n                return\n            }\n            g0Prepared[track.g0Reservation] = prepared\n            for entry in queue.upcoming {\n                let id = entry.g0Reservation\n                if g0Sent.contains(id) { continue }\n                guard let ready = g0Prepared.removeValue(forKey: id) else { break }\n                g0Sent.insert(id)\n                libavHost?.enqueueNext(ready)\n            }")
+          # Both arms retain the ordered candidate and share a route/epoch guard.
+          s=once(s,"        switch route {\n        case .avPlayer:\n            await host.enqueueNext(prepared)",r'''        guard auditEpoch == loadEpoch, queue.upcoming.contains(where: { $0.g0Reservation == track.g0Reservation }), route == .libavcodec else {
+                      diagnosticEvents.emit("g0.b10u.drop reservation=\(track.g0Reservation)")
+                      g0Bookkeeping("drop")
+                      return
+                  }
+                  switch route {
+                  case .avPlayer:
+                      await host.enqueueNext(prepared)''')
+          # Only the bounded arm retires consumed IDs and resets at epoch changes.
+          s=once(s,"    private var g0Sent: Set<UInt64> = []",r'''    private var g0Sent: Set<UInt64> = []
+
+              private func g0Bookkeeping(_ reason: String) {
+                  diagnosticEvents.emit("g0.b10u.bookkeeping reason=\(reason) epoch=\(loadEpoch) prepared=\(g0Prepared.count) sent=\(g0Sent.count) upcoming=\(queue.upcoming.count)")
+              }
+
+              private func g0EpochBoundary() {
+                  g0Bookkeeping("epoch")
+              }''')
+          if reset in {"checked", "atomic"}:
+              s=once(s,'    private func g0EpochBoundary() {\n        g0Bookkeeping("epoch")', '    private func g0EpochBoundary() {\n        g0Prepared.removeAll()\n        g0Sent.removeAll()\n        g0Bookkeeping("epoch")')
+          assert s.count("        loadEpoch &+= 1\n")==5
+          s=s.replace("        loadEpoch &+= 1\n","        loadEpoch &+= 1\n        g0EpochBoundary()\n")
+          s=once(s,"            self.loadEpoch &+= 1\n","            self.loadEpoch &+= 1\n            self.g0EpochBoundary()\n")
+          s=once(s,"        g0Sent.removeAll()\n        host.clearUpcoming()", '        g0Sent.removeAll()\n        g0Bookkeeping("clear")\n        host.clearUpcoming()')
+          s=once(s,"                libavHost?.enqueueNext(ready)\n            }", '                libavHost?.enqueueNext(ready)\n            }\n            g0Bookkeeping("dispatch")')
+          event=r'''        diagnosticEvents.emit("g0.b10u.advance epoch=\(loadEpoch) track=\(track.url.lastPathComponent) reservation=\(track.g0Reservation)")'''
+          if reset in {"checked", "atomic"}:
+              s=once(s,event,'        g0Sent.remove(track.g0Reservation)\n        g0Prepared.removeValue(forKey: track.g0Reservation)\n'+event+'\n        g0Bookkeeping("consume")')
+          else:
+              s=once(s,event,event+'\n        g0Bookkeeping("consume")')
+          if reset in {"checked", "atomic"}:
+              s=once(s,"        }\n\n        refreshNowPlaying()\n    }\n\n    public func play()","        }\n        if route == .libavcodec, epoch == loadEpoch {\n            for entry in queue.upcoming {\n                // This laboratory uses local FLAC whose metadata is already\n                // prepared by the previous reservation's probe.\n                guard entry.g0Reservation != 0 else { break }\n                var ready = entry\n                ready.effectiveGainDB = (entry.replayGainDB ?? 0) + trackGainDB\n                g0Sent.insert(entry.g0Reservation)\n                libavHost?.enqueueNext(ready)\n            }\n            g0Bookkeeping(\"rebuild\")\n        }\n\n        refreshNowPlaying()\n    }\n\n    public func play()")
+          s=once(s,"    public func clearQueue() {","    func g0RetryHead(epoch: UInt64, reservation: UInt64) {\n        guard epoch == loadEpoch else {\n            diagnosticEvents.emit(\"g0.b10u.retry epoch=\\(epoch) reservation=\\(reservation) decision=epoch\")\n            return\n        }\n        guard route == .libavcodec, queue.upcoming.first?.g0Reservation == reservation else {\n            diagnosticEvents.emit(\"g0.b10u.retry epoch=\\(epoch) reservation=\\(reservation) decision=identity\")\n            return\n        }\n        libavHost?.g0RetryHead(epoch: epoch, reservation: reservation)\n    }\n\n"+"    public func clearQueue() {")
+          s=once(s,"    private func g0EpochBoundary() {","    private func g0EpochBoundary() {\n        libavHost?.g0InvalidateOpen(\"epoch\")")
+          s=once(s,"    public func clearQueue() {","    public func clearQueue() {\n        libavHost?.g0InvalidateOpen(\"clear\")")
+          # Pause the MainActor callback without blocking the actor, after host commit.
+          event=r'''                    self.diagnosticEvents.emit("g0.b10u.callback epoch=\(epoch) reservation=\(track.g0Reservation)")'''
+          s=once(s,event,event+r'''
+                              let gate = FileManager.default.temporaryDirectory.appendingPathComponent("apolo-b10v-accept-gate").path
+                              if FileManager.default.fileExists(atPath: gate) {
+                                  let deadline = ProcessInfo.processInfo.systemUptime + 30
+                                  while FileManager.default.fileExists(atPath: gate), ProcessInfo.processInfo.systemUptime < deadline {
+                                      try? await Task.sleep(for: .milliseconds(10))
+                                  }
+                                  self.diagnosticEvents.emit("g0.b10u.acceptRelease expired=\(FileManager.default.fileExists(atPath: gate))")
+                              }''')
+          p.write_text(s)
+          # B10.4w: retain the old EOF decoder until the MainActor resolves the reservation.
+          # Only the host queue owns the pending decoder. No synchronous cross-queue wait.
+          p=Path("Sources/ApoloEngine/LibavcodecAudioHost.swift")
+          s=p.read_text()
+          s=once(s,"    private var g0CommittedSession: UInt64?",r'''    private struct G0PendingAcceptance {
+                  let decoder: AudioDecoder
+                  let track: ApoloTrack
+                  let epoch: UInt64
+                  let session: UInt64
+                  let priorEnd: Double
+                  let clock: Double
+              }
+              private var g0PendingAcceptance: G0PendingAcceptance?
+              private var g0CommittedSession: UInt64?''')
+          s=once(s,"        guard !requesting, decoder != nil else { return }","        guard !requesting, decoder != nil, g0PendingAcceptance == nil else { return }")
+          s=once(s,"        guard renderer.isReadyForMoreMediaData else { return }","        guard g0PendingAcceptance == nil, renderer.isReadyForMoreMediaData else { return }")
+          old=r'''            if let newDecoder = self.decoder,
+                         let first = try? newDecoder.readNextBuffer() {
+                          enqueueDecoded(first)
+                      }
+                      return'''
+          s=once(s,old,"            // The host resumes requesting only after the acceptance decision.\n            return")
+          # Replace the #211 internal commit and callback tail, leaving open/error instrumentation.
+          pattern=r"            let previous = self\.decoder\n            g0GenerationLock\.lock\(\).*?            return true\n        \} catch \{"
+          matches=list(re.finditer(pattern,s,re.S))
+          assert len(matches)==1, "unique atomic commit tail"
+          pending=r'''            g0PendingAcceptance = G0PendingAcceptance(
+                          decoder: decoder, track: track, epoch: currentPlaybackEpoch,
+                          session: auditSnapshot.session, priorEnd: auditPriorEnd, clock: auditClock
+                      )
+                      requesting = false
+                      renderer.stopRequestingMediaData()
+                      diagnostics.emit("g0.b10w.prepared epoch=\(currentPlaybackEpoch) reservation=\(track.g0Reservation) id=\(decoder.g0AuditID) priorEnd=\(auditPriorEnd)")
+                      onTrackChange(track, currentPlaybackEpoch)
+                      return true
+                  } catch {'''
+          s=s[:matches[0].start()]+pending+s[matches[0].end():]
+          resolve=r'''    func g0ResolveAcceptance(epoch: UInt64, reservation: UInt64, accepted: Bool) {
+                  queue.async { [weak self] in
+                      guard let self, let pending = self.g0PendingAcceptance,
+                            pending.epoch == epoch, pending.track.g0Reservation == reservation else { return }
+                      self.g0PendingAcceptance = nil
+                      let candidate = pending.decoder
+                      let prior = self.decoder
+                      self.g0GenerationLock.lock()
+                      let sameSession = self.g0SessionGeneration == pending.session
+                      if accepted && sameSession {
+                          self.trackGainDB = pending.track.effectiveGainDB
+                          self.decoder = candidate
+                          self.g0CommittedSession = pending.session
+                      }
+                      self.g0GenerationLock.unlock()
+                      guard accepted && sameSession else {
+                          candidate.close()
+                          self.diagnostics.emit("g0.b10u.close epoch=\(self.currentPlaybackEpoch) id=\(candidate.g0AuditID)")
+                          self.diagnostics.emit("g0.b10w.discardPrepared id=\(candidate.g0AuditID) reservation=\(reservation)")
+                          // Keep the old EOF decoder and its timeline; allow normal finish.
+                          // A session boundary instead owns the queued reset/load.
+                          if sameSession { self.startRequesting() }
+                          return
+                      }
+                      if let prior {
+                          self.diagnostics.emit("g0.b10u.close epoch=\(self.currentPlaybackEpoch) id=\(prior.g0AuditID)")
+                          prior.close()
+                      }
+                      self.setTrackStart(candidate.startOffsetSeconds)
+                      self.finishToken &+= 1
+                      self.diagnostics.emit("g0.b10u.success epoch=\(self.currentPlaybackEpoch) track=\(pending.track.url.lastPathComponent) reservation=\(reservation) id=\(candidate.g0AuditID) gain=\(self.trackGainDB) offset=\(candidate.startOffsetSeconds) clock=\(pending.clock) priorEnd=\(pending.priorEnd)")
+                      self.startRequesting()
+                  }
+              }
+          
+          '''
+          s=once(s,"    private func reset() {",resolve+r'''    private func reset() {
+                  if let pending = g0PendingAcceptance {
+                      g0PendingAcceptance = nil
+                      pending.decoder.close()
+                      diagnostics.emit("g0.b10u.close epoch=\(currentPlaybackEpoch) id=\(pending.decoder.g0AuditID)")
+                      diagnostics.emit("g0.b10w.discardPrepared id=\(pending.decoder.g0AuditID) reservation=\(pending.track.g0Reservation)")
+                  }''')
+          p.write_text(s)
+          p=Path("Sources/ApoloEngine/ApoloEngine.swift")
+          s=p.read_text()
+          # MainActor decides once after the existing diagnostic gate, before host commit.
+          old="                    self.advance(to: track)"
+          s=once(s,old,r'''                    guard self.queue.upcoming.first?.g0Reservation == track.g0Reservation else {
+                                  self.diagnosticEvents.emit("g0.b10u.reject kind=identity reservation=\(track.g0Reservation)")
+                                  self.libavHost?.g0ResolveAcceptance(epoch: epoch, reservation: track.g0Reservation, accepted: false)
+                                  return
+                              }
+                              self.advance(to: track)
+                              self.libavHost?.g0ResolveAcceptance(epoch: epoch, reservation: track.g0Reservation, accepted: self.queue.current?.g0Reservation == track.g0Reservation)''')
+          event=r'''self.diagnosticEvents.emit("g0.b10u.reject kind=epoch reservation=\(track.g0Reservation)")'''
+          s=once(s,event,event+"\n                        self.libavHost?.g0ResolveAcceptance(epoch: epoch, reservation: track.g0Reservation, accepted: false)")
+          p.write_text(s)
+          p=Path("Tests/ApoloEngineTests/B10CoordinatedAcceptanceTests.swift")
+          s=p.read_text()
+          s=once(s,"        #if APOLO_G0_COORDINATED_ACCEPTANCE_OVERLAY\n","")
+          s=once(s,"        #endif\n","")
+          p.write_text(s)
+          PY
+          git diff -- Sources/ApoloEngine/AudioDecoder.swift Sources/ApoloEngine/LibavcodecAudioHost.swift Sources/ApoloEngine/ApoloEngine.swift Sources/ApoloEngine/Models.swift Sources/ApoloEngine/PlayQueue.swift > b10-reset.patch
+          test -s b10-reset.patch
+          git diff -- Package.swift | tee "b10-$PIN-pin.patch"
+          rc=0
+          xcodebuild test -scheme ApoloEngine \
+            -destination "platform=iOS Simulator,id=$ID" \
+            -derivedDataPath ".build/b10-$PIN" \
+            -resultBundlePath "b10-$PIN.xcresult" \
+            -only-testing:ApoloEngineTests/B10CoordinatedAcceptanceTests \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee "b10-$PIN.log" || rc=$?
+          mkdir -p b10-attachments
+          xcrun xcresulttool export attachments --path "b10-$PIN.xcresult" --output-path b10-attachments
+          python3 - <<'PY'
+          import json, pathlib, os
+          rows=[]
+          for p in pathlib.Path("b10-attachments").rglob("*"):
+              if not p.is_file() or p.stat().st_size > 1000000:
+                  continue
+              try:
+                  r=json.loads(p.read_text())
+              except (ValueError, UnicodeError):
+                  continue
+              if isinstance(r,dict) and r.get("schema")=="apolo.b10.coordinatedAcceptance.v1":
+                  rows.append(r)
+          rows.sort(key=lambda r:r["case"])
+          pathlib.Path("b10-results.json").write_text(json.dumps(rows,indent=2)+"\n")
+          print(json.dumps(rows,indent=2),flush=True)
+          assert len(rows)==5
+          assert {r["case"] for r in rows}=={"control","clearBefore","stopBefore","clearAfter","stopAfter"}
+          for r in rows:
+              case=r["case"]
+              pre=case in {"clearBefore","stopBefore"}
+              stop=case in {"stopBefore","stopAfter"}
+              legitimate=not pre and not stop
+              assert r["initialPCM"] and r["prepared"] and r["noCommitBeforeAcceptance"]
+              assert r["noAcceptanceBeforeRelease"] and r["noPriorClose"]
+              assert r["callbackReleased"] and not r["callbackExpired"] and r["settled"]
+              assert r["framesBeforeAcceptance"]==0 and not r["remaining"]
+              assert r["initialFrames"]==96000
+              assert r["pcmGated"]==(not pre) and not r["pcmExpired"]
+              assert r["commitCount"]==(0 if pre else 1)
+              assert r["commitAfterAcceptance"]==(not pre)
+              assert r["candidateCloseCount"]==(1 if pre or stop else 0)
+              assert r["acceptedIDs"]==([] if pre else ["1"])
+              assert r["rejectedIDs"]==(["1"] if pre else [])
+              assert r["successorFrames"]==(48000 if legitimate else 0)
+              assert r["discardPCMCount"]==(1 if case=="stopAfter" else 0)
+              assert r["currentAfter"]==("none" if stop else "b10l-first.flac" if pre else "b10l-good.flac")
+              assert r["finalState"]==("idle" if stop else "finished")
+              if legitimate:
+                  assert r["joinGapFrames"] is not None
+                  assert r["maxInternalGapFrames"]<=1.0
+              else:
+                  assert r["joinGapFrames"] is None
+          # Boundary join-gap is observational; no claim of physical gapless playback.
+          PY
+          if [[ "$rc" != 0 ]]; then exit "$rc"; fi
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: b10-coordinated-acceptance-${{ matrix.pin }}-${{ matrix.reset }}-${{ github.run_id }}
+          path: |
+            b10-*.log
+            b10-*.txt
+            b10-*.patch
+            b10-results.json
+            b10-attachments/
+          if-no-files-found: warn
