@@ -453,14 +453,14 @@ final class B105SchedulerTests: XCTestCase {
         let accepted = events.filter { $0.hasPrefix("g0.b10u.advance ") && fields($0)["reservation"] == "1" }.count
         let scheduler = try XCTUnwrap(events.first { $0.hasPrefix("g0.b105b.scheduler ") }.flatMap { fields($0)["kind"] })
         let finishedWorker = events.filter { $0.hasPrefix("g0.b105a.workerEnd ") }.count
-        let row: [String:Any] = ["schema":"apolo.b105.schedulerInvalidation.v1","case":mode,"scheduler":scheduler,"initial":initial,"reached":reached,"dropped":dropped,"expired":expired,"hostSent":sent,"accepted":accepted,"workerEndCount":finishedWorker,"remaining":engine.upcomingTracks.count,"epochChanged":engine.loadEpoch != epoch]
+        let row: [String:Any] = ["schema":"apolo.b105.schedulerInvalidation.v1","case":mode,"scheduler":scheduler,"initial":initial,"reached":reached,"dropped":dropped,"expired":expired,"hostSent":sent,"accepted":accepted,"workerEndCount":finishedWorker,"remaining":engine.nextTracks.count,"epochChanged":engine.loadEpoch != epoch]
         let a = XCTAttachment(data: try JSONSerialization.data(withJSONObject: row, options:[.sortedKeys]), uniformTypeIdentifier:"public.json")
         a.name = "B105-Scheduler-invalidate-\(mode).json"; a.lifetime = .keepAlways; add(a)
         XCTAssertTrue(dropped)
         XCTAssertFalse(expired)
         XCTAssertEqual(sent, 0)
         XCTAssertEqual(accepted, 0)
-        XCTAssertEqual(engine.upcomingTracks.count, 0)
+        XCTAssertEqual(engine.nextTracks.count, 0)
         #endif
     }
     @MainActor func testInvalidatePreparationClear() async throws { try await invalidatePreparation("clear") }
