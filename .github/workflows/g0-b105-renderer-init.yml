@@ -1035,7 +1035,10 @@ jobs:
               fine.append({k:r[k] for k in ("case","repetition","checkpoint","captureMono","complete","ready","state","frameCounts","fineCount","fineMax","fineSlowest","finePending","fineInvalid")})
           pathlib.Path("b10-fine-summary.json").write_text(json.dumps(fine,indent=2)+"\n")
           pathlib.Path("b10-deadlines.json").write_text(json.dumps(deadlines,indent=2)+"\n")
-          print("FINE SUMMARY "+json.dumps(fine,sort_keys=True),flush=True)
+          print("FINE SUMMARY "+json.dumps([{k:r[k] for k in ("case","repetition","checkpoint","captureMono","complete","ready","state","fineCount","fineMax","fineInvalid")} for r in fine],sort_keys=True),flush=True)
+          for r in fine:
+              if r["finePending"] or any(v>=1000 for v in r["fineMax"].values()):
+                  print("FINE EXTREME "+json.dumps(r,sort_keys=True),flush=True)
           for r in deadlines:
               print("DEADLINE SNAPSHOT "+json.dumps(r,sort_keys=True),flush=True)
           for r in snapshots+deadlines:
