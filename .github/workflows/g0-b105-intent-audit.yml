@@ -53,7 +53,7 @@ jobs:
           ID=$(cat evidence/device.txt)
           xcrun simctl boot "$ID" || true
           xcrun simctl bootstatus "$ID" -b
-          xcodebuild build-for-testing -scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID" -derivedDataPath .build/IntentData ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 300 2>&1 | tee evidence/build.log
+          xcodebuild build-for-testing -scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID" -derivedDataPath .build/IntentData ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO 'OTHER_SWIFT_FLAGS=$(inherited) -D B105_INTENT_AUDIT' -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 300 2>&1 | tee evidence/build.log
       - name: Eight separately launched test invocations
         shell: bash
         run: |
@@ -117,11 +117,16 @@ jobs:
                   assert polls and all(r["epoch"]==epoch and r["target"] for r in polls)
                   assert polls[-1]["ns"]-polls[0]["ns"]>=750_000_000
                   valid=[r["clock"] for r in polls if isinstance(r["clock"],(int,float))]
+                  first_ns=first[0]["ns"] if first else None
+                  after_pcm=[r["clock"] for r in polls if first_ns is not None and r["ns"]>=first_ns and isinstance(r["clock"],(int,float))]
                   result={"token":token,"scenario":t["scenario"],"pid":t["pid"],"epoch":epoch,
                       "routeBeforeLoad":before["route"],"routeAtProbe":probe["route"],
                       "probeState":probe["state"],"stateAtPlay":play["state"],
                       "clockAtPlay":play["clock"],"clockMaxBeforePlay":max(valid) if valid else None,
                       "clockAdvancedBeforePlay":any(v>=.1 for v in valid),
+                      "clockAtLeast100msAfterFirstPCMBeforePlay":any(v>=.1 for v in after_pcm),
+                      "postFirstPCMPollCount":len(after_pcm),
+                      "firstPCMWantsPlay":next((r["event"].split("wantsPlay=",1)[1].split()[0] for r in first if "wantsPlay=" in r["event"]),None),
                       "statesBeforePlay":list(dict.fromkeys(r["state"] for r in polls)),
                       "firstPCM":first,"firstPCMBeforePlay":any(r["ns"]<play["ns"] for r in first),
                       "explicitPlay":outcome["explicitPlay"],"finished":outcome["finished"],
