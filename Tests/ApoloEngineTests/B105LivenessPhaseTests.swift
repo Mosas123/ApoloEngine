@@ -1,0 +1,373 @@
+import Foundation
+import CoreMedia
+import XCTest
+@testable import ApoloEngine
+
+final class B105LivenessPhaseTests: XCTestCase {
+    private final class Trace: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String] = []
+        func record(_ event: String) {
+            guard event.hasPrefix("g0.b10u.") || event.hasPrefix("g0.b10w.") || event.hasPrefix("g0.b10x.") || event.hasPrefix("g0.b10y.") || event.hasPrefix("g0.b10z.") || event.hasPrefix("g0.b105a.") || event.hasPrefix("renderer.decoderEOF") || event.hasPrefix("renderer.finish") || event.hasPrefix("renderer.firstPCM ") else { return }
+            lock.lock(); entries.append(event + " mono=\(ProcessInfo.processInfo.systemUptime)"); lock.unlock()
+        }
+        func all() -> [String] { lock.lock(); defer { lock.unlock() }; return entries }
+    }
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["APOLO_G0_B105_LIVENESS_PHASES"] == "1")
+    }
+    private func fixture(_ name: String) throws -> URL {
+        try XCTUnwrap(Bundle.module.url(forResource: name, withExtension: "flac", subdirectory: "Fixtures/G0/B10MulticodecReopen"))
+    }
+    @MainActor private func wait(_ seconds: Double = 20, _ condition: () -> Bool) async -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + seconds
+        repeat {
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        return condition()
+    }
+    private func fields(_ line: String) -> [String: String] {
+        var result: [String: String] = [:]
+        for item in line.split(separator: " ") {
+            let pair = item.split(separator: "=", maxSplits: 1)
+            if pair.count == 2 { result[String(pair[0])] = String(pair[1]) }
+        }
+        return result
+    }
+    private func frames(_ events: [String], id: String) -> Int {
+        events.filter { $0.hasPrefix("g0.b10u.buffer ") && fields($0)["id"] == id }
+            .reduce(0) { $0 + (fields($1)["frames"].flatMap(Int.init) ?? 0) }
+    }
+    @MainActor private func run(_ mode: String, repetition: Int) async throws {
+        #if APOLO_G0_LIVENESS_PHASES_OVERLAY
+        let primaryName = mode == "odd48" || mode == "cross48to44" ? "b10l-odd" : mode == "odd44" || mode == "cross44to48" || mode == "warmCross" ? "b10l-odd44" : "b10l-first"
+        let first = try fixture(primaryName)
+        let successorName = mode == "odd44" || mode == "cross48to44" ? "b10l-good44" : "b10l-good"
+        let source = try fixture(successorName)
+        let unique = FileManager.default.temporaryDirectory.appendingPathComponent("b105-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: unique, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: unique) }
+        let good = unique.appendingPathComponent(source.lastPathComponent)
+        try FileManager.default.copyItem(at: source, to: good)
+        if mode == "warmCross" {
+            _ = try await Task.detached(priority: .utility) { try MediaProbe.probe(url: good) }.value
+        }
+        let tmp = FileManager.default.temporaryDirectory
+        let acceptGate = tmp.appendingPathComponent("apolo-b10v-accept-gate")
+        let pcmGate = tmp.appendingPathComponent("apolo-b10u-pcm-gate")
+        let delayGate = tmp.appendingPathComponent("apolo-b10x-offset-delay")
+        let phaseGate = tmp.appendingPathComponent("apolo-b105a-phase")
+        let gates = [acceptGate, pcmGate, delayGate, phaseGate]
+        for gate in gates { try? FileManager.default.removeItem(at: gate) }
+        let trace = Trace()
+        let engine = ApoloEngine(managesSystemMediaControls: false, managesAudioSession: false)
+        engine.setDiagnosticHandler { trace.record($0) }
+        defer {
+            for gate in gates { try? FileManager.default.removeItem(at: gate) }
+            let attachment = XCTAttachment(string: trace.all().joined(separator: "\n"))
+            attachment.name = "B105-LivenessPhases-\(mode)-\(repetition)-raw"
+            attachment.lifetime = .keepAlways; add(attachment)
+            engine.stop()
+            engine.setDiagnosticHandler(nil)
+        }
+        engine.limiterEnabled = false
+        engine.trackGainDB = 1
+        try await engine.load(url: first)
+        let epoch = engine.loadEpoch
+        XCTAssertEqual(engine.diagnostics.route, .libavcodec)
+        let initialPCM = await wait { trace.all().contains { $0.hasPrefix("renderer.firstPCM epoch=\(epoch) ") } }
+        XCTAssertTrue(initialPCM)
+        let pairedGates = mode == "gatedControl" || mode == "clearAfter"
+        let gateAccept = pairedGates || mode == "acceptDelay"
+        if gateAccept { try Data().write(to: acceptGate) }
+        if pairedGates { try Data().write(to: pcmGate) }
+        if mode == "offsetDelay" { try Data().write(to: delayGate) }
+        if ["probeDelay", "resumeDelay", "hostDelay"].contains(mode) {
+            try Data(mode.utf8).write(to: phaseGate)
+        }
+        trace.record("g0.b10x.dispatch mode=\(mode)")
+        await engine.enqueueNext(ApoloTrack(url: good))
+        let ready = await wait { trace.all().contains { $0.hasPrefix("g0.b10w.prepared ") } }
+        XCTAssertTrue(ready)
+        let preparation = try XCTUnwrap(trace.all().first { $0.hasPrefix("g0.b10w.prepared ") })
+        let id = try XCTUnwrap(fields(preparation)["id"])
+        if gateAccept {
+            let entered = await wait { trace.all().contains { $0.hasPrefix("g0.b10u.callback ") } }
+            XCTAssertTrue(entered)
+            if mode == "acceptDelay" {
+                trace.record("g0.b10x.delayAcceptStart")
+                try await Task.sleep(for: .milliseconds(2250))
+                trace.record("g0.b10x.delayAcceptEnd")
+            }
+            trace.record("g0.b10x.releaseAccept")
+            try FileManager.default.removeItem(at: acceptGate)
+        }
+        if pairedGates {
+            let entered = await wait {
+                trace.all().contains { $0.hasPrefix("g0.b10u.opened ") && self.fields($0)["id"] == id && self.fields($0)["phase"] == "pcm" }
+            }
+            XCTAssertTrue(entered)
+            XCTAssertEqual(engine.currentTrack?.url.lastPathComponent, "\(successorName).flac")
+            XCTAssertEqual(frames(trace.all(), id: id), 0)
+            if mode == "clearAfter" { engine.clearQueue() }
+            trace.record("g0.b10x.releasePCM")
+            try FileManager.default.removeItem(at: pcmGate)
+        }
+        let settled = await wait {
+            let entries = trace.all()
+            let fires = entries.filter { $0.hasPrefix("g0.b10u.fire ") && self.fields($0)["id"] == id }.map(self.fields)
+            return fires.contains { fire in
+                entries.contains {
+                    let f = self.fields($0)
+                    return $0.hasPrefix("g0.b105a.stateApplied ") && f["state"] == "finished" &&
+                        f["id"] == id && f["token"] == fire["token"] && f["epoch"] == String(epoch)
+                }
+            } && engine.state == .finished
+        }
+        XCTAssertTrue(settled)
+        let events = trace.all()
+        let firstID = try XCTUnwrap(events.first { $0.hasPrefix("g0.b10u.buffer ") }.flatMap { fields($0)["id"] })
+        let primary = events.filter { $0.hasPrefix("g0.b10u.buffer ") && fields($0)["id"] == firstID }
+        let successor = events.filter { $0.hasPrefix("g0.b10u.buffer ") && fields($0)["id"] == id }
+        let firstBuffer = try XCTUnwrap(successor.first)
+        let lastPrimary = try XCTUnwrap(primary.last)
+        func event(_ prefix: String) throws -> [String: String] {
+            fields(try XCTUnwrap(events.first { $0.hasPrefix(prefix) }))
+        }
+        func number(_ f: [String:String], _ key: String) throws -> Double {
+            let n = try XCTUnwrap(f[key].flatMap(Double.init), key)
+            XCTAssertTrue(n.isFinite, key)
+            return n
+        }
+        let attempt = try event("g0.b10u.attempt ")
+        let dispatch = try event("g0.b10x.dispatch ")
+        let queued = try event("g0.b10y.queued ")
+        let eof = fields(try XCTUnwrap(events.last { $0.hasPrefix("g0.b10y.eof ") && fields($0)["id"] == firstID && fields($0)["pending"] == "true" }))
+        let primaryAdmission = fields(try XCTUnwrap(events.last { $0.hasPrefix("g0.b10y.delivered ") && fields($0)["id"] == firstID }))
+        let offset = try event("g0.b10x.offset ")
+        let choice = try event("g0.b10z.choice ")
+        let primaryRational = fields(try XCTUnwrap(events.last { $0.hasPrefix("g0.b10z.buffer ") && fields($0)["id"] == firstID }))
+        let successorRational = events.filter { $0.hasPrefix("g0.b10z.buffer ") && fields($0)["id"] == id }.map(fields)
+        let successorFirst = try XCTUnwrap(successorRational.first)
+        func rational(_ f: [String:String], _ name: String) throws -> CMTime {
+            let value = try XCTUnwrap(f[name + "Value"].flatMap(Int64.init))
+            let scale = try XCTUnwrap(f[name + "Scale"].flatMap(Int32.init))
+            XCTAssertGreaterThan(scale, 0)
+            return CMTime(value: value, timescale: scale)
+        }
+        let exactEnd = try rational(primaryRational, "end")
+        let exactStart = try rational(successorFirst, "pts")
+        let chosen = try rational(choice, "chosen")
+        let joinExact = CMTimeCompare(exactEnd, exactStart) == 0
+        let chosenExact = CMTimeCompare(chosen, exactStart) == 0
+        var internalExact = true
+        for (a,b) in zip(successorRational, successorRational.dropFirst()) {
+            if CMTimeCompare(try rational(a, "end"), try rational(b, "pts")) != 0 { internalExact = false }
+        }
+        let opened = try event("g0.b10x.opened ")
+        let prepared = fields(preparation)
+        let callback = try event("g0.b10u.callback ")
+        let accepted = try event("g0.b10u.advance ")
+        let resolved = try event("g0.b10x.resolve ")
+        let committed = try event("g0.b10u.success ")
+        let admission = fields(try XCTUnwrap(events.first { $0.hasPrefix("g0.b10x.admission ") && fields($0)["id"] == id }))
+        let firstPTS = try number(fields(firstBuffer), "pts")
+        let priorEnd = try number(fields(lastPrimary), "end")
+        let offsetClock = try number(offset, "clock")
+        let offsetEnd = try number(offset, "priorEnd")
+        let assignedOffset = try number(offset, "offset")
+        let openClock = try number(opened, "clock")
+        let resolveClock = try number(resolved, "clock")
+        let admitClock = try number(admission, "clock")
+        let join = (firstPTS - priorEnd) * 48000
+        let predicted = (max(offsetEnd, offsetClock) - priorEnd) * 48000
+        let stages = [attempt, offset, opened, prepared, callback, accepted, resolved, committed, admission, fields(firstBuffer)]
+        let mono = try stages.map { try number($0, "mono") }
+        let ordered = zip(mono, mono.dropFirst()).allSatisfy { $0.0 <= $0.1 }
+        let precommitPCM = events.prefix(while: { !$0.hasPrefix("g0.b10u.success ") }).filter {
+            $0.hasPrefix("g0.b10u.buffer ") && fields($0)["id"] == id
+        }.count
+        var internalGap = 0.0
+        for (a,b) in zip(successor, successor.dropFirst()) {
+            internalGap = max(internalGap, abs(try number(fields(b), "pts") - number(fields(a), "end")) * 48000)
+        }
+        let delayOffset = events.first { $0.hasPrefix("g0.b10x.delayOffsetEnd ") }.map { fields($0)["elapsedMs"].flatMap(Double.init) ?? -1 } ?? 0
+        let acceptDelayStart = events.first { $0.hasPrefix("g0.b10x.delayAcceptStart ") }
+        let acceptDelayEnd = events.first { $0.hasPrefix("g0.b10x.delayAcceptEnd ") }
+        let actualAcceptDelay = (acceptDelayEnd.flatMap { fields($0)["mono"].flatMap(Double.init) } ?? 0) -
+            (acceptDelayStart.flatMap { fields($0)["mono"].flatMap(Double.init) } ?? 0)
+        let acceptExpired = events.contains { $0.hasPrefix("g0.b10u.acceptRelease ") && fields($0)["expired"] != "false" }
+        let pcmExpired = events.contains { $0.hasPrefix("g0.b10u.releaseOpen ") && fields($0)["gateStillPresent"] != "false" }
+        var row: [String:Any] = [:]
+        row["schema"] = "apolo.b105.livenessPhases.v1"
+        row["case"] = mode
+        row["repetition"] = repetition
+        row["initialPCM"] = initialPCM
+        row["settled"] = settled
+        row["ordered"] = ordered
+        row["precommitPCM"] = precommitPCM
+        row["primaryFrames"] = frames(events, id: firstID)
+        row["successorFrames"] = frames(events, id: id)
+        row["acceptedIDs"] = events.filter { $0.hasPrefix("g0.b10u.advance ") }.compactMap { fields($0)["reservation"] }
+        row["rejectedIDs"] = events.filter { $0.hasPrefix("g0.b10u.reject ") }.compactMap { fields($0)["reservation"] }
+        row["currentAfter"] = engine.currentTrack?.url.lastPathComponent ?? "none"
+        row["remaining"] = engine.nextTracks.map { $0.url.lastPathComponent }
+        row["finalState"] = String(describing: engine.state)
+        row["acceptExpired"] = acceptExpired
+        row["pcmExpired"] = pcmExpired
+        row["acceptGateUsed"] = events.contains { $0.hasPrefix("g0.b10u.acceptRelease ") }
+        row["pcmGateUsed"] = events.contains { $0.hasPrefix("g0.b10u.releaseOpen ") }
+        row["offsetDelayMs"] = delayOffset
+        row["acceptDelayMs"] = actualAcceptDelay * 1000
+        row["priorEnd"] = priorEnd
+        row["offsetPriorEnd"] = offsetEnd
+        row["offsetClock"] = offsetClock
+        row["assignedOffset"] = assignedOffset
+        row["openClock"] = openClock
+        row["resolveClock"] = resolveClock
+        row["admissionClock"] = admitClock
+        row["firstPTS"] = firstPTS
+        row["joinGapFrames"] = join
+        row["predictedGapFrames"] = predicted
+        row["predictionResidualFrames"] = join - predicted
+        row["offsetResidualFrames"] = (assignedOffset - max(offsetEnd, offsetClock)) * 48000
+        row["maxInternalGapFrames"] = internalGap
+        row["attemptToOffsetMs"] = (mono[1]-mono[0])*1000
+        row["openMs"] = (mono[2]-mono[1])*1000
+        row["preparedToCallbackMs"] = (mono[4]-mono[3])*1000
+        row["callbackToAcceptMs"] = (mono[5]-mono[4])*1000
+        row["acceptToResolveMs"] = (mono[6]-mono[5])*1000
+        row["commitToAdmissionMs"] = (mono[8]-mono[7])*1000
+        row["attemptToFirstPCMms"] = (mono[9]-mono[0])*1000
+        let quantized = CMTime(seconds: assignedOffset, preferredTimescale: 600).seconds
+        let sampleQuantized = CMTime(seconds: assignedOffset, preferredTimescale: 48000).seconds
+        row["quantized600"] = quantized
+        row["quantized48000"] = sampleQuantized
+        row["quantization600Frames"] = (quantized - assignedOffset) * 48000
+        row["quantization48000Frames"] = (sampleQuantized - assignedOffset) * 48000
+        row["actualMinusQuantized600Frames"] = (firstPTS - quantized) * 48000
+        row["dispatchToHostQueueMs"] = (try number(queued, "mono") - number(dispatch, "mono")) * 1000
+        row["hostQueueClock"] = try number(queued, "clock")
+        row["hostQueueEnd"] = try number(queued, "priorEnd")
+        row["eofReadBeforeClock"] = try number(eof, "before")
+        row["eofReadAfterClock"] = try number(eof, "after")
+        row["eofReadMs"] = try number(eof, "readMs")
+        row["eofEnd"] = try number(eof, "priorEnd")
+        row["lastPrimaryAdmissionClock"] = try number(primaryAdmission, "clock")
+        row["lastPrimaryToEOFMs"] = (try number(eof, "mono") - number(primaryAdmission, "mono")) * 1000
+        row["eofToOffsetMs"] = (try number(offset, "mono") - number(eof, "mono")) * 1000
+        row["clockOverrunAtOffsetFrames"] = max(0, offsetClock - offsetEnd) * 48000
+        row["clockOverrunAtAdmissionFrames"] = max(0, admitClock - firstPTS) * 48000
+        row["clockAdvanceDuringOffsetDelay"] = offsetClock - (try number(eof, "after"))
+        row["representation"] = try XCTUnwrap(choice["representation"])
+        row["selection"] = try XCTUnwrap(choice["selection"])
+        row["priorEndValue"] = exactEnd.value
+        row["priorEndScale"] = exactEnd.timescale
+        row["firstPTSValue"] = exactStart.value
+        row["firstPTSScale"] = exactStart.timescale
+        row["chosenValue"] = chosen.value
+        row["chosenScale"] = chosen.timescale
+        row["joinExact"] = joinExact
+        row["chosenExact"] = chosenExact
+        row["internalExact"] = internalExact
+        row["primaryRate"] = try XCTUnwrap(primaryRational["rate"].flatMap(Int.init))
+        row["successorRate"] = try XCTUnwrap(successorFirst["rate"].flatMap(Int.init))
+        row["roundedPTSCount"] = successorRational.filter { $0["rounded"] == "true" }.count
+        let reservation = try event("g0.b105a.reserve ")
+        let cacheBegin = try event("g0.b105a.cacheBegin ")
+        let cacheEnd = try event("g0.b105a.cacheEnd ")
+        let resume = try event("g0.b105a.probeResume ")
+        let send = try event("g0.b105a.hostSend ")
+        let hostEnter = try event("g0.b105a.hostEnter ")
+        func stageMs(_ a: [String:String], _ b: [String:String]) throws -> Double {
+            (try number(b, "mono") - number(a, "mono")) * 1000
+        }
+        func jsonNumber(_ value: Double?) -> Any {
+            if let value { return value }
+            return NSNull()
+        }
+        let workerBegin = events.first { $0.hasPrefix("g0.b105a.workerBegin ") }.map(fields)
+        let workerEnd = events.first { $0.hasPrefix("g0.b105a.workerEnd ") }.map(fields)
+        let actualProbeBegin = events.first { $0.hasPrefix("g0.b105a.actualProbeBegin ") }.map(fields)
+        let actualProbeEnd = events.first { $0.hasPrefix("g0.b105a.actualProbeEnd ") }.map(fields)
+        let launch = events.first { $0.hasPrefix("g0.b105a.workerLaunch ") }.map(fields)
+        row["cacheHit"] = cacheEnd["hit"] == "true"
+        row["reserveToCacheMs"] = try stageMs(reservation, cacheBegin)
+        row["cacheLookupMs"] = try stageMs(cacheBegin, cacheEnd)
+        row["workerLaunchToEntryMs"] = jsonNumber(try launch.flatMap { a in try workerBegin.map { b in try stageMs(a,b) } })
+        row["workerMs"] = jsonNumber(try workerBegin.flatMap { a in try workerEnd.map { b in try stageMs(a,b) } })
+        row["actualProbeMs"] = jsonNumber(try actualProbeBegin.flatMap { a in try actualProbeEnd.map { b in try stageMs(a,b) } })
+        row["workerEndToResumeMs"] = jsonNumber(try workerEnd.map { try stageMs($0,resume) })
+        row["resumeToSendMs"] = try stageMs(resume, send)
+        row["sendToHostEntryMs"] = try stageMs(send, hostEnter)
+        row["hostEntryToQueueMs"] = try stageMs(hostEnter, queued)
+        let successorEOF = events.filter { $0.hasPrefix("g0.b10y.eof ") && fields($0)["id"] == id }.map(fields)
+        let schedules = events.filter { $0.hasPrefix("g0.b10u.schedule ") && fields($0)["id"] == id }.map(fields)
+        let fires = events.filter { $0.hasPrefix("g0.b10u.fire ") && fields($0)["id"] == id }.map(fields)
+        let cancels = events.filter { $0.hasPrefix("g0.b10u.cancel ") && fields($0)["id"] == id }.map(fields)
+        let publishes = events.filter { $0.hasPrefix("g0.b105a.publish ") && fields($0)["id"] == id && fields($0)["state"] == "finished" }.map(fields)
+        let finishDispatches = events.filter { $0.hasPrefix("g0.b105a.finishDispatch ") && fields($0)["id"] == id }.map(fields)
+        let finishToken = fires.last?["token"]
+        func matchingFinish(_ prefix: String) -> [[String:String]] {
+            events.filter {
+                let f = fields($0)
+                return $0.hasPrefix(prefix) && f["state"] == "finished" && f["id"] == id &&
+                    f["epoch"] == String(epoch) && finishToken != nil && f["token"] == finishToken
+            }.map(fields)
+        }
+        let submits = matchingFinish("g0.b105a.stateSubmit ")
+        let received = matchingFinish("g0.b105a.stateReceive ")
+        let applied = matchingFinish("g0.b105a.stateApplied ")
+        row["finishToken"] = finishToken.map { $0 as Any } ?? NSNull()
+        row["otherFinishApplyCount"] = events.filter { $0.hasPrefix("g0.b105a.stateApplied ") && fields($0)["state"] == "finished" && fields($0)["id"] != id }.count
+        row["successorEOFCount"] = successorEOF.count
+        row["scheduleCount"] = schedules.count
+        row["fireCount"] = fires.count
+        row["cancelCount"] = cancels.count
+        row["finishPublishCount"] = publishes.count
+        row["finishDispatchCount"] = finishDispatches.count
+        row["finishSubmitCount"] = submits.count
+        row["finishDispatchToSubmitMs"] = jsonNumber(try finishDispatches.last.flatMap { a in try submits.last.map { b in try stageMs(a,b) } })
+        row["finishSubmitToReceiveMs"] = jsonNumber(try submits.last.flatMap { a in try received.last.map { b in try stageMs(a,b) } })
+        row["finishReceiveCount"] = received.count
+        row["finishApplyCount"] = applied.count
+        row["finishScheduleToFireMs"] = jsonNumber(try schedules.last.flatMap { a in try fires.last.map { b in try stageMs(a,b) } })
+        row["finishExpectedDelayMs"] = jsonNumber(schedules.last.flatMap { $0["remaining"].flatMap(Double.init) }.map { ($0 + 0.3)*1000 })
+        row["finishPublishToReceiveMs"] = jsonNumber(try publishes.last.flatMap { a in try received.last.map { b in try stageMs(a,b) } })
+        row["finishReceiveToApplyMs"] = jsonNumber(try received.last.flatMap { a in try applied.last.map { b in try stageMs(a,b) } })
+        row["phaseDelayMs"] = events.first { $0.hasPrefix("g0.b105a.delayEnd ") }.flatMap { fields($0)["ms"].flatMap(Double.init) } ?? 0
+        row["phaseDelayKind"] = events.first { $0.hasPrefix("g0.b105a.delayEnd ") }.flatMap { fields($0)["kind"] } ?? "none"
+        row["tokenBumps"] = events.filter { $0.hasPrefix("g0.b105a.token ") }.count
+        let attachment = XCTAttachment(data: try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]), uniformTypeIdentifier: "public.json")
+        attachment.name = "B105-LivenessPhases-\(mode)-\(repetition).json"; attachment.lifetime = .keepAlways; add(attachment)
+        let log = XCTAttachment(string: events.joined(separator: "\n"))
+        log.name = "B105-LivenessPhases-\(mode)-\(repetition)-trace"; log.lifetime = .keepAlways; add(log)
+        #endif
+    }
+    @MainActor func testUngated1() async throws { try await run("ungated", repetition: 1) }
+    @MainActor func testUngated2() async throws { try await run("ungated", repetition: 2) }
+    @MainActor func testOdd481() async throws { try await run("odd48", repetition: 1) }
+    @MainActor func testOdd482() async throws { try await run("odd48", repetition: 2) }
+    @MainActor func testOdd441() async throws { try await run("odd44", repetition: 1) }
+    @MainActor func testOdd442() async throws { try await run("odd44", repetition: 2) }
+    @MainActor func testCross48to441() async throws { try await run("cross48to44", repetition: 1) }
+    @MainActor func testCross48to442() async throws { try await run("cross48to44", repetition: 2) }
+    @MainActor func testCross44to481() async throws { try await run("cross44to48", repetition: 1) }
+    @MainActor func testCross44to482() async throws { try await run("cross44to48", repetition: 2) }
+    @MainActor func testOffsetDelay1() async throws { try await run("offsetDelay", repetition: 1) }
+    @MainActor func testOffsetDelay2() async throws { try await run("offsetDelay", repetition: 2) }
+    @MainActor func testAcceptDelay1() async throws { try await run("acceptDelay", repetition: 1) }
+    @MainActor func testAcceptDelay2() async throws { try await run("acceptDelay", repetition: 2) }
+    @MainActor func testClearAfter1() async throws { try await run("clearAfter", repetition: 1) }
+    @MainActor func testClearAfter2() async throws { try await run("clearAfter", repetition: 2) }
+    @MainActor func testWarmCross1() async throws { try await run("warmCross", repetition: 1) }
+    @MainActor func testWarmCross2() async throws { try await run("warmCross", repetition: 2) }
+    @MainActor func testProbeDelay1() async throws { try await run("probeDelay", repetition: 1) }
+    @MainActor func testProbeDelay2() async throws { try await run("probeDelay", repetition: 2) }
+    @MainActor func testResumeDelay1() async throws { try await run("resumeDelay", repetition: 1) }
+    @MainActor func testResumeDelay2() async throws { try await run("resumeDelay", repetition: 2) }
+    @MainActor func testHostDelay1() async throws { try await run("hostDelay", repetition: 1) }
+    @MainActor func testHostDelay2() async throws { try await run("hostDelay", repetition: 2) }
+}
