@@ -234,9 +234,9 @@ jobs:
                       explicitSession = session
                   }
                   let arms = ["ra", "sa", "rd", "sd"].filter { launch.contains("-" + $0 + "-") }
-                  guard arms.count == 1, let arm = arms.first else { throw NSError(domain: "ProbeArmInvalid", code: 2) }
-                  let rendererFirst = arm == "ra" || arm == "rd"
-                  let attached = arm == "ra" || arm == "sa"
+                  guard arms.count == 1, let experimentArm = arms.first else { throw NSError(domain: "ProbeArmInvalid", code: 2) }
+                  let rendererFirst = experimentArm == "ra" || experimentArm == "rd"
+                  let attached = experimentArm == "ra" || experimentArm == "sa"
                   let renderer: AVSampleBufferAudioRenderer
                   let synchronizer: AVSampleBufferRenderSynchronizer
                   if rendererFirst {
@@ -255,7 +255,7 @@ jobs:
                   let observedSession = AVAudioSession.sharedInstance()
                   try record("state", ["rateAfter": Double(synchronizer.rate),
                                        "preroll": synchronizer.delaysRateChangeUntilHasSufficientMediaData,
-                                       "arm": arm,
+                                       "arm": experimentArm,
                                        "rendererCount": synchronizer.renderers.count,
                                        "rendererStatus": renderer.status.rawValue,
                                        "category": observedSession.category.rawValue,
