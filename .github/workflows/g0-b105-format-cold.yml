@@ -1,0 +1,259 @@
+name: G0 B10.5h isolated CoreMedia format cold-warm
+
+on:
+  pull_request:
+    branches: [diag/g0-b105-preroll-20261130]
+    paths:
+      - '.github/workflows/g0-b105-format-cold.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apolo-b105-format-cold-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  isolated:
+    if: github.head_ref == 'diag/g0-b105-format-cold-20261130'
+    runs-on: macos-26
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        rate: [44100, 48000]
+        block: [1, 2, 3]
+    env:
+      RATE: ${{ matrix.rate }}
+      BLOCK: ${{ matrix.block }}
+      BUNDLE: com.apolo.diag.formatcold
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: '26.6'
+      - name: Build standalone simulator probe (no engine dependency)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence Probe.app
+          { sw_vers; xcodebuild -version; uname -m; xcrun simctl list runtimes; xcrun simctl list devices available; } > evidence/environment.txt
+          git rev-parse HEAD > evidence/head.txt
+          git show HEAD:Sources/ApoloEngine/AudioDecoder.swift > evidence/reference-AudioDecoder.swift
+          cat > evidence/Probe.swift <<'SWIFT'
+          import UIKit
+          import CoreMedia
+          import AudioToolbox
+          import Darwin
+
+          private func cpuNs() -> UInt64? {
+              var t = timespec()
+              guard clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) == 0 else { return nil }
+              return UInt64(t.tv_sec) * 1_000_000_000 + UInt64(t.tv_nsec)
+          }
+
+          private func probe(rate: Int, launch: String) {
+              let fm = FileManager.default
+              let dir = fm.temporaryDirectory
+              let output = dir.appendingPathComponent("format-probe.jsonl")
+              let done = dir.appendingPathComponent("format-probe.done")
+              _ = fm.createFile(atPath: output.path, contents: nil)
+              do {
+                  let handle = try FileHandle(forWritingTo: output)
+                  defer { try? handle.close() }
+                  func emit(_ row: [String: Any]) throws {
+                      var data = try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])
+                      data.append(10)
+                      try handle.write(contentsOf: data)
+                      try handle.synchronize()
+                  }
+                  try emit(["kind": "start", "pid": Int(getpid()), "launch": launch, "rate": rate,
+                            "uptimeNs": DispatchTime.now().uptimeNanoseconds])
+                  for index in 0...100 {
+                      try autoreleasepool {
+                          // Match AudioDecoder.createFormatDescription for stereo PCM.
+                          var asbd = AudioStreamBasicDescription(
+                              mSampleRate: Float64(rate),
+                              mFormatID: kAudioFormatLinearPCM,
+                              mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+                              mBytesPerPacket: 8, mFramesPerPacket: 1,
+                              mBytesPerFrame: 8, mChannelsPerFrame: 2,
+                              mBitsPerChannel: 32, mReserved: 0)
+                          var layout = AudioChannelLayout(
+                              mChannelLayoutTag: kAudioChannelLayoutTag_Stereo,
+                              mChannelBitmap: [], mNumberChannelDescriptions: 0,
+                              mChannelDescriptions: AudioChannelDescription())
+                          var description: CMAudioFormatDescription?
+                          let cpu0 = cpuNs()
+                          let t0 = DispatchTime.now().uptimeNanoseconds
+                          let status = CMAudioFormatDescriptionCreate(
+                              allocator: kCFAllocatorDefault,
+                              asbd: &asbd,
+                              layoutSize: MemoryLayout<AudioChannelLayout>.size,
+                              layout: &layout,
+                              magicCookieSize: 0, magicCookie: nil,
+                              extensions: nil, formatDescriptionOut: &description)
+                          let t1 = DispatchTime.now().uptimeNanoseconds
+                          let cpu1 = cpuNs()
+                          var valid = false
+                          if status == noErr, let d = description,
+                             let got = CMAudioFormatDescriptionGetStreamBasicDescription(d) {
+                              var size = 0
+                              let gotLayout = CMAudioFormatDescriptionGetChannelLayout(d, sizeOut: &size)
+                              valid = got.pointee.mSampleRate == asbd.mSampleRate
+                                  && got.pointee.mFormatID == asbd.mFormatID
+                                  && got.pointee.mFormatFlags == asbd.mFormatFlags
+                                  && got.pointee.mBytesPerPacket == asbd.mBytesPerPacket
+                                  && got.pointee.mFramesPerPacket == asbd.mFramesPerPacket
+                                  && got.pointee.mBytesPerFrame == asbd.mBytesPerFrame
+                                  && got.pointee.mChannelsPerFrame == asbd.mChannelsPerFrame
+                                  && got.pointee.mBitsPerChannel == asbd.mBitsPerChannel
+                                  && gotLayout?.pointee.mChannelLayoutTag == layout.mChannelLayoutTag
+                          }
+                          let cpu: Any
+                          if let a = cpu0, let b = cpu1, b >= a { cpu = b - a }
+                          else { cpu = NSNull() }
+                          try emit(["kind": "call", "pid": Int(getpid()), "launch": launch,
+                                    "rate": rate, "index": index, "status": Int(status),
+                                    "valid": valid, "wallNs": t1 - t0, "cpuNs": cpu,
+                                    "beginNs": t0, "endNs": t1])
+                      }
+                  }
+                  try emit(["kind": "end", "pid": Int(getpid()), "launch": launch, "rate": rate])
+                  try Data(launch.utf8).write(to: done, options: .atomic)
+              } catch {
+                  try? Data(String(describing: error).utf8).write(to: dir.appendingPathComponent("format-probe.error"))
+              }
+          }
+
+          @main
+          final class ProbeDelegate: UIResponder, UIApplicationDelegate {
+              var window: UIWindow?
+              func application(_ application: UIApplication,
+                  didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+                  let w = UIWindow(frame: UIScreen.main.bounds)
+                  w.rootViewController = UIViewController()
+                  w.makeKeyAndVisible()
+                  window = w
+                  let env = ProcessInfo.processInfo.environment
+                  guard let value = env["APOLO_FORMAT_RATE"], let rate = Int(value),
+                        let launch = env["APOLO_FORMAT_LAUNCH"] else { return true }
+                  Thread.detachNewThread { probe(rate: rate, launch: launch) }
+                  return true
+              }
+          }
+          SWIFT
+          cat > Probe.app/Info.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>CFBundleIdentifier</key><string>com.apolo.diag.formatcold</string>
+          <key>CFBundleExecutable</key><string>Probe</string>
+          <key>CFBundleName</key><string>FormatProbe</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleVersion</key><string>1</string>
+          <key>CFBundleShortVersionString</key><string>1.0</string>
+          <key>MinimumOSVersion</key><string>26.0</string>
+          <key>CFBundleSupportedPlatforms</key><array><string>iPhoneSimulator</string></array>
+          <key>UIDeviceFamily</key><array><integer>1</integer></array>
+          <key>LSRequiresIPhoneOS</key><true/>
+          <key>UILaunchScreen</key><dict/>
+          </dict></plist>
+          PLIST
+          cp Probe.app/Info.plist evidence/
+          SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+          ARCH=$(uname -m)
+          xcrun --sdk iphonesimulator swiftc -swift-version 5 -parse-as-library -O \
+            -sdk "$SDK" -target "$ARCH-apple-ios26.0-simulator" \
+            evidence/Probe.swift -o Probe.app/Probe 2>&1 | tee evidence/build.log
+          codesign --force --sign - Probe.app 2>&1 | tee evidence/codesign.log
+          otool -L Probe.app/Probe > evidence/linked-libraries.txt
+          shasum -a 256 evidence/Probe.swift Probe.app/Probe > evidence/build-sha256.txt
+      - name: Six distinct processes per arm, same-format 100 warm calls each
+        shell: bash
+        run: |
+          set -euo pipefail
+          ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["name"].startswith("iPhone")))')
+          echo "$ID" > evidence/simulator-id.txt
+          xcrun simctl boot "$ID" || true
+          xcrun simctl bootstatus "$ID" -b
+          xcrun simctl install "$ID" Probe.app
+          DATA=$(xcrun simctl get_app_container "$ID" "$BUNDLE" data)
+          rc=0
+          for n in 1 2 3 4 5 6; do
+            token="$RATE-$BLOCK-$n"
+            xcrun simctl terminate "$ID" "$BUNDLE" 2>/dev/null || true
+            rm -f "$DATA/tmp/format-probe.jsonl" "$DATA/tmp/format-probe.done" "$DATA/tmp/format-probe.error"
+            if ! SIMCTL_CHILD_APOLO_FORMAT_RATE="$RATE" SIMCTL_CHILD_APOLO_FORMAT_LAUNCH="$token" \
+              xcrun simctl launch "$ID" "$BUNDLE" > "evidence/$token.launch" 2>&1; then
+              rc=1
+              continue
+            fi
+            start=$SECONDS
+            while [[ ! -f "$DATA/tmp/format-probe.done" && ! -f "$DATA/tmp/format-probe.error" && $((SECONDS-start)) -lt 180 ]]; do
+              sleep 1
+            done
+            for suffix in jsonl done error; do
+              if [[ -f "$DATA/tmp/format-probe.$suffix" ]]; then
+                cp "$DATA/tmp/format-probe.$suffix" "evidence/$token.$suffix"
+              fi
+            done
+            if [[ ! -f "evidence/$token.done" ]] || [[ "$(cat "evidence/$token.done")" != "$token" ]]; then
+              echo "Incomplete process $token (180s watchdog or error)" | tee "evidence/$token.incomplete"
+              rc=1
+            fi
+            xcrun simctl terminate "$ID" "$BUNDLE" 2>/dev/null || true
+          done
+          exit "$rc"
+      - name: Validate coverage and report distributions
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p evidence
+          python3 - <<'PY'
+          import json, math, os, pathlib, statistics
+          p=pathlib.Path("evidence")
+          rate=int(os.environ["RATE"]); block=int(os.environ["BLOCK"])
+          errors=[]; cold=[]; warm=[]; process=[]; pids=set()
+          def dist(vals):
+              vals=sorted(vals)
+              if not vals: return {"n":0}
+              return {"n":len(vals),"minMs":vals[0]/1e6,"medianMs":statistics.median(vals)/1e6,
+                      "p95Ms":vals[math.ceil(.95*len(vals))-1]/1e6,"maxMs":vals[-1]/1e6,
+                      "ge20s":sum(v>=20e9 for v in vals)}
+          for n in range(1,7):
+              token=f"{rate}-{block}-{n}"
+              try:
+                  rows=[json.loads(l) for l in (p/f"{token}.jsonl").read_text().splitlines()]
+                  starts=[r for r in rows if r["kind"]=="start"]
+                  ends=[r for r in rows if r["kind"]=="end"]
+                  calls=[r for r in rows if r["kind"]=="call"]
+                  assert len(starts)==len(ends)==1
+                  pid=starts[0]["pid"]
+                  assert pid not in pids
+                  pids.add(pid)
+                  assert all(r["pid"]==pid and r["launch"]==token and r["rate"]==rate for r in rows)
+                  assert (p/f"{token}.done").read_text()==token
+                  assert [r["index"] for r in calls]==list(range(101))
+                  assert all(r["status"]==0 and r["valid"] and r["wallNs"]>=0 and isinstance(r["cpuNs"],int) and r["cpuNs"]>=0 and r["endNs"]-r["beginNs"]==r["wallNs"] for r in calls)
+                  assert all(b["beginNs"]>=a["endNs"] for a,b in zip(calls,calls[1:]))
+                  cold.append(calls[0]); warm.extend(calls[1:])
+                  process.append({"launch":token,"pid":pid,"cold":calls[0],"warmWall":dist([r["wallNs"] for r in calls[1:]]),"warmCpu":dist([r["cpuNs"] for r in calls[1:]])})
+              except Exception as e:
+                  errors.append({"launch":token,"error":repr(e)})
+          summary={"rate":rate,"block":block,"processes":process,"errors":errors,
+                   "coldWall":dist([r["wallNs"] for r in cold]),"coldCpu":dist([r["cpuNs"] for r in cold]),
+                   "warmWall":dist([r["wallNs"] for r in warm]),"warmCpu":dist([r["cpuNs"] for r in warm])}
+          (p/"summary.json").write_text(json.dumps(summary,indent=2,sort_keys=True))
+          print("FORMAT COLD SUMMARY "+json.dumps(summary,sort_keys=True),flush=True)
+          assert not errors and len(cold)==6 and len(warm)==600
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: b105-format-cold-${{ matrix.rate }}-block${{ matrix.block }}-${{ github.run_id }}
+          path: evidence/
+          if-no-files-found: error
