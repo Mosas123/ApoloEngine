@@ -436,7 +436,13 @@ jobs:
           old="        if let next = nextTrack.first, g0FailedHead != next.g0Reservation, start(next: next) {"
           s=once(s,old,r'''        diagnostics.emit("g0.b10y.eof id=\(decoder.g0AuditID) before=\(beforeClock) after=\(synchronizer.currentTime().seconds) priorEnd=\(timelineEnd) readMs=\(readMs) pending=\(!nextTrack.isEmpty)")
           '''+old)
-          pattern=r'(?m)^([ \t]*)diagnostics\.emit\("g0\.b10u\.buffer [^\n]+
+          pattern=r'(?m)^([ \t]*)diagnostics\.emit\("g0\.b10u\.buffer [^\n]+$'
+          matches=list(re.finditer(pattern,s))
+          assert len(matches)==1, "unique delivered buffer trace"
+          m=matches[0]
+          s=s[:m.end()]+"\n"+m.group(1)+r'''diagnostics.emit("g0.b10y.delivered id=\(decoder?.g0AuditID ?? "none") clock=\(synchronizer.currentTime().seconds) priorEnd=\(timelineEnd)")'''+s[m.end():]
+          p.write_text(s)
+          p=Path("Tests/ApoloEngineTests/B10ClockOverrunTests.swift")
           s=p.read_text()
           s=once(s,"        #if APOLO_G0_CLOCK_OVERRUN_OVERLAY\n","")
           s=once(s,"        #endif\n","")
@@ -510,94 +516,6 @@ jobs:
                   "lastPrimaryToEOFMs":[r["lastPrimaryToEOFMs"] for r in group],
                   "offsetOverrunPositiveCount":sum(r["clockOverrunAtOffsetFrames"]>0 for r in group),
                   "admissionOverrunPositiveCount":sum(r["clockOverrunAtAdmissionFrames"]>0 for r in group),
-                  "predictionResidualFrames":[r["predictionResidualFrames"] for r in group],
-                  "clockOverrunAtOffsetFrames":[(r["offsetClock"]-r["offsetPriorEnd"])*48000 for r in group],
-                  "clockOverrunAtAdmissionFrames":[(r["admissionClock"]-r["firstPTS"])*48000 for r in group],
-                  "medianAttemptToFirstPCMms":statistics.median(r["attemptToFirstPCMms"] for r in group),
-              }
-          pathlib.Path("b10-clock-summary.json").write_text(json.dumps(summary,indent=2)+"\n")
-          print("CLOCK SUMMARY "+json.dumps(summary,sort_keys=True),flush=True)
-          PY
-          if [[ "$rc" != 0 ]]; then exit "$rc"; fi
-      - name: Preserve evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: b10-clock-overrun-${{ matrix.pin }}-${{ matrix.reset }}-${{ github.run_id }}
-          path: |
-            b10-*.log
-            b10-*.txt
-            b10-*.patch
-            b10-results.json
-            b10-clock-summary.json
-            b10-attachments/
-          if-no-files-found: warn
-
-          matches=list(re.finditer(pattern,s))
-          assert len(matches)==1, "unique delivered buffer trace"
-          m=matches[0]
-          s=s[:m.end()]+"\n"+m.group(1)+r'''diagnostics.emit("g0.b10y.delivered id=\(decoder?.g0AuditID ?? "none") clock=\(synchronizer.currentTime().seconds) priorEnd=\(timelineEnd)")'''+s[m.end():]
-          p.write_text(s)
-          p=Path("Tests/ApoloEngineTests/B10ClockOverrunTests.swift")
-          s=p.read_text()
-          s=once(s,"        #if APOLO_G0_CLOCK_OVERRUN_OVERLAY\n","")
-          s=once(s,"        #endif\n","")
-          p.write_text(s)
-          PY
-          git diff -- Sources/ApoloEngine/AudioDecoder.swift Sources/ApoloEngine/LibavcodecAudioHost.swift Sources/ApoloEngine/ApoloEngine.swift Sources/ApoloEngine/Models.swift Sources/ApoloEngine/PlayQueue.swift > b10-reset.patch
-          test -s b10-reset.patch
-          git diff -- Package.swift | tee "b10-$PIN-pin.patch"
-          rc=0
-          xcodebuild test -scheme ApoloEngine \
-            -destination "platform=iOS Simulator,id=$ID" \
-            -derivedDataPath ".build/b10-$PIN" \
-            -resultBundlePath "b10-$PIN.xcresult" \
-            -only-testing:ApoloEngineTests/B10ClockOverrunTests \
-            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO \
-            2>&1 | tee "b10-$PIN.log" || rc=$?
-          mkdir -p b10-attachments
-          xcrun xcresulttool export attachments --path "b10-$PIN.xcresult" --output-path b10-attachments
-          python3 - <<'PY'
-          import json, pathlib, os
-          rows=[]
-          for p in pathlib.Path("b10-attachments").rglob("*"):
-              if not p.is_file() or p.stat().st_size > 1000000:
-                  continue
-              try:
-                  r=json.loads(p.read_text())
-              except (ValueError, UnicodeError):
-                  continue
-              if isinstance(r,dict) and r.get("schema")=="apolo.b10.clockOverrun.v1":
-                  rows.append(r)
-          rows.sort(key=lambda r:(r["case"],r["repetition"]))
-          pathlib.Path("b10-results.json").write_text(json.dumps(rows,indent=2)+"\n")
-          print(json.dumps(rows,indent=2),flush=True)
-          import math, statistics
-          modes={"ungated","gatedControl","clearAfter","offsetDelay","acceptDelay"}
-          assert len(rows)==15
-          assert {(r["case"],r["repetition"]) for r in rows}=={(m,n) for m in modes for n in (1,2,3)}
-          for r in rows:
-              mode=r["case"]
-              assert r["initialPCM"] and r["settled"] and r["ordered"]
-              assert r["primaryFrames"]==96000 and r["successorFrames"]==48000
-              assert r["precommitPCM"]==0
-              assert r["acceptedIDs"]==["1"] and not r["rejectedIDs"]
-              assert r["currentAfter"]=="b10l-good.flac" and not r["remaining"] and r["finalState"]=="finished"
-              assert not r["acceptExpired"] and not r["pcmExpired"]
-              assert r["acceptGateUsed"]==(mode in {"gatedControl","clearAfter","acceptDelay"})
-              assert r["pcmGateUsed"]==(mode in {"gatedControl","clearAfter"})
-              assert r["offsetDelayMs"]>=2240 if mode=="offsetDelay" else r["offsetDelayMs"]==0
-              assert r["acceptDelayMs"]>=2240 if mode=="acceptDelay" else r["acceptDelayMs"]==0
-              assert r["maxInternalGapFrames"]<=1.0
-              assert abs(r["offsetResidualFrames"])<=1.0
-              for key in ("priorEnd","offsetPriorEnd","offsetClock","assignedOffset","openClock","resolveClock","admissionClock","firstPTS","joinGapFrames","predictedGapFrames","predictionResidualFrames","attemptToFirstPCMms"):
-                  assert math.isfinite(r[key]), key
-          # Boundary separation and prediction residual are observational, not retimed.
-          summary={}
-          for mode in sorted(modes):
-              group=[r for r in rows if r["case"]==mode]
-              summary[mode]={
-                  "joinGapFrames":[r["joinGapFrames"] for r in group],
                   "predictionResidualFrames":[r["predictionResidualFrames"] for r in group],
                   "clockOverrunAtOffsetFrames":[(r["offsetClock"]-r["offsetPriorEnd"])*48000 for r in group],
                   "clockOverrunAtAdmissionFrames":[(r["admissionClock"]-r["firstPTS"])*48000 for r in group],
