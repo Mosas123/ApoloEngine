@@ -1,0 +1,129 @@
+name: G0 B10.5ac drain clock seam
+
+on:
+  pull_request:
+    branches: [diag/g0-b105-enqueue-clock-order-20261201]
+    paths:
+      - '.github/workflows/g0-b105-drain-clock-seam.yml'
+      - 'Tests/ApoloEngineTests/B105DrainSeamTests.swift'
+      - 'scripts/g0_b105_drain_clock_seam.py'
+      - 'scripts/g0_b105_drain_seam_validate.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apolo-b105-enqueue-clock-order-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  intent:
+    if: github.head_ref == 'diag/g0-b105-drain-clock-seam-20261201'
+    runs-on: macos-26
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        block: [1, 2]
+        pin: [baseline, a1]
+      max-parallel: 8
+    env:
+      BLOCK: ${{ matrix.block }}
+      PIN: ${{ matrix.pin }}
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: '26.6'
+      - name: Build runner-only trace overlay and diagnostic tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 scripts/g0_b105_intent_trace.py
+          python3 scripts/g0_b105_intent_factorial.py
+          python3 scripts/g0_b105_event_bounded.py
+          python3 scripts/g0_b105_clock_finish.py
+          python3 scripts/g0_b105_drain_interactions.py
+          python3 scripts/g0_b105_seek_bridge.py
+          python3 scripts/g0_b105_successor_boundary.py
+          python3 scripts/g0_b105_enqueue_clock_order.py
+          python3 scripts/g0_b105_drain_clock_seam.py
+          python3 scripts/g0_select_dependency.py "$PIN"
+          if [[ "$PIN" == baseline ]]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          p=Path("Package.swift")
+          s=p.read_text()
+          old='branch: "apolo-union"'
+          assert s.count(old)==1
+          p.write_text(s.replace(old,'revision: "c12701ebf9b51fab0940948dd630c22f041fcfe9"'))
+          PY
+          fi
+          git diff -- Sources/ApoloEngine Package.swift > evidence/overlay.patch
+          git rev-parse HEAD > evidence/overlay-head.txt
+          xcodebuild -version | tee evidence/xcode.txt
+          git rev-parse HEAD | tee evidence/head.txt
+          xcrun simctl list devices available -j > evidence/devices.json
+          python3 - <<'PY'
+          import json
+          d=json.load(open("evidence/devices.json"))["devices"]
+          candidates=[(runtime,x) for runtime,devices in d.items() for x in devices if x["name"].startswith("iPhone") and x.get("isAvailable")]
+          assert candidates
+          runtime,device=sorted(candidates,key=lambda pair:(pair[0],pair[1]["name"]),reverse=True)[0]
+          open("evidence/device.txt","w").write(device["udid"])
+          print(runtime,device["name"],device["udid"])
+          PY
+          ID=$(cat evidence/device.txt)
+          xcrun simctl boot "$ID" || true
+          xcrun simctl bootstatus "$ID" -b
+          FLAGS='$(inherited) -D B105_DRAIN_SEAM_TEST -D B105_SUCCESSOR_TEST -D B105_FIX_INTENT -D B105_FIX_STATE -D B105_FINISH_CLOCK -D B105_SEEK_NO_EXTRA_FLUSH -D B105_SUCCESSOR_NO_JUMP -D B105_SUCCESSOR_CLOCK -D B105_RATE_AFTER_ENQUEUE'
+          printf '%s\n' "$FLAGS" > evidence/flags.txt
+          xcodebuild build-for-testing -scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID" -derivedDataPath .build/IntentData ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO "OTHER_SWIFT_FLAGS=$FLAGS" -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 300 2>&1 | tee evidence/build.log
+      - name: Verify resolved dependency identity
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json,os,pathlib,subprocess
+          expected={"baseline":"c12701ebf9b51fab0940948dd630c22f041fcfe9","a1":"0760ac161498ced0c63d6057abf52cd3432c5086"}[os.environ["PIN"]]
+          root=pathlib.Path(".build/IntentData/SourcePackages/checkouts")
+          actual={}
+          for path in root.iterdir():
+              if path.is_dir():
+                  actual[path.name]=subprocess.check_output(["git","-C",str(path),"rev-parse","HEAD"],text=True).strip()
+          print(actual)
+          pathlib.Path("evidence/dependency.json").write_text(json.dumps({"expected":expected,"actual":actual},indent=2))
+          assert list(actual.values()).count(expected)==1
+          PY
+      - name: Seven separately launched test invocations
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          ID=$(cat evidence/device.txt)
+          names=(Control LocalPlaying StallRecover StallStop NaN PosInf NegInf)
+          rc=0
+          for n in $(seq 0 6); do
+            idx=$n
+            if (( BLOCK==2 )); then idx=$((6-idx)); fi
+            name=${names[$idx]}
+            token="$BLOCK-$n-$name"
+            xcodebuild test-without-building -scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID" -derivedDataPath .build/IntentData -only-testing:"ApoloEngineTests/B105DrainSeamTests/test$name" -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 300 -resultBundlePath "evidence/$token.xcresult" 2>&1 | tee "evidence/$token.log"
+            status=${PIPESTATUS[0]}
+            echo "$status" > "evidence/$token.exit"
+            if (( status!=0 )); then rc=1; fi
+          done
+          exit "$rc"
+      - name: Validate and preserve drain seam evidence
+        if: always()
+        shell: bash
+        run: python3 scripts/g0_b105_drain_seam_validate.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: b105-drain-seam-${{ matrix.pin }}-block${{ matrix.block }}-${{ github.run_id }}-attempt${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
