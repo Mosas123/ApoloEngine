@@ -1,0 +1,95 @@
+name: G0 B06 B14.4 live CI context
+on:
+  pull_request:
+    branches: [diag/g0-b06-live-waiter-20261201]
+    paths:
+      - '.github/workflows/g0-b06-live-ci-context.yml'
+      - 'scripts/g0_b06_live_ci_context.py'
+      - 'scripts/g0_b06_live_ci_context_validate.py'
+permissions:
+  contents: read
+concurrency:
+  group: apolo-b06-live-ci-context-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  context:
+    if: github.head_ref == 'diag/g0-b06-live-ci-context-20261201'
+    runs-on: macos-26
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        block: [1, 2]
+        scope: [isolated, full]
+    env:
+      BLOCK: ${{ matrix.block }}
+      SCOPE: ${{ matrix.scope }}
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: latest-stable
+      - name: Apply timestamp-only overlay and freeze production dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 scripts/g0_b06_live_waiter.py
+          python3 scripts/g0_b06_live_ci_context.py
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("Package.swift")
+          s=p.read_text()
+          old='branch: "apolo-union"'
+          assert s.count(old)==1
+          p.write_text(s.replace(old,'revision: "c12701ebf9b51fab0940948dd630c22f041fcfe9"'))
+          PY
+          git diff -- Sources/ApoloEngine Tests/ApoloEngineTests/LiveRetryTests.swift Package.swift > evidence/overlay.patch
+          git rev-parse HEAD > evidence/head.txt
+          swift --version | tee evidence/swift.txt
+          xcodebuild -version | tee evidence/xcode.txt
+      - name: Resolve and build as ordinary CI
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies -scheme ApoloEngine -destination 'generic/platform=iOS Simulator' 2>&1 | tee evidence/resolve.log
+          xcodebuild build -scheme ApoloEngine -destination 'generic/platform=iOS Simulator' -derivedDataPath .build/DerivedData ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 300 2>&1 | tee evidence/build.log
+      - name: Pick ordinary CI simulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun simctl list devices available > evidence/devices.txt
+          NAME=$(sed -n 's/^[[:space:]]*\(iPhone[^()]*\) (.*/\1/p' evidence/devices.txt | head -1 | sed 's/[[:space:]]*$//')
+          test -n "$NAME"
+          printf '%s\n' "$NAME" > evidence/device.txt
+      - name: Run original XCTest either isolated or in real suite
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          NAME=$(cat evidence/device.txt)
+          command=(xcodebuild test -scheme ApoloEngine -destination "platform=iOS Simulator,name=$NAME" -derivedDataPath .build/DerivedData ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 300 -resultBundlePath evidence/context.xcresult)
+          if [[ "$SCOPE" == isolated ]]; then
+            command+=(-only-testing:ApoloEngineTests/LiveRetryTests/testCancelWakesReadWithoutWaitingForNetworkTimeout)
+          fi
+          printf '%q ' "${command[@]}" > evidence/test-command.txt
+          printf '\n' >> evidence/test-command.txt
+          "${command[@]}" 2>&1 | tee evidence/test.log
+          status=${PIPESTATUS[0]}
+          echo "$status" > evidence/test.exit
+          exit "$status"
+      - name: Verify pin and preserve diagnosis even on red
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/g0_b06_live_ci_context_validate.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: b06-live-ci-context-${{ matrix.scope }}-block${{ matrix.block }}-${{ github.run_id }}-attempt${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
