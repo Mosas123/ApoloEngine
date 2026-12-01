@@ -249,7 +249,7 @@ jobs:
                           causalOrder=[{k:r[k] for k in ("ns","event")} for r in [probe_return,install,reset_before,reset_after,adopt_before,adopt_after,auto,first[0],rates[0],after[0],publications[0]]],
                           postPCMClockMin=min(post) if post else None,postPCMClockMax=max(post) if post else None,
                           postPCMPollCount=len(post),postPCMStates=list(dict.fromkeys(r["state"] for r in polls if r["ns"]>=first[0]["ns"])),
-                          pendingIntentEvents=[r for r in matching("b105.engine.pendingIntent value=true")+matching("b105.engine.pendingIntent value=false") if r["ns"]<play["ns"]],
+                          pendingIntentEvents=[r for r in events if r["event"].startswith("b105.engine.pendingIntent ") and f"epoch={epoch}" in r["event"].split() and r["ns"]<play["ns"]],
                           prePlayCallbacks=[r for r in events if r["event"].startswith("b105.engine.callback ") and r["ns"]<play["ns"]],
                           prePlayHostPause=[r for r in events if r["event"].startswith("b105.host.pauseAfter ") and probe["ns"]<=r["ns"]<play["ns"]])
                   results.append(result)
@@ -258,7 +258,7 @@ jobs:
                   errors.append({"token":token,"error":repr(e)})
           summary={"block":block,"pin":os.environ["PIN"],"variant":os.environ["VARIANT"],"results":results,"errors":errors}
           (p/"summary.json").write_text(json.dumps(summary,indent=2))
-          print("B105_FACTOR_SUMMARY "+json.dumps({**summary,"results":[{k:v for k,v in r.items() if k!="events"} for r in results]},sort_keys=True),flush=True)
+          print("B105_FACTOR_SUMMARY "+json.dumps({**summary,"results":[{k:v for k,v in r.items() if k not in ("events","causalOrder","prePlayCallbacks","prePlayHostPause")} for r in results]},sort_keys=True),flush=True)
           assert len(results)==8 and not errors and len(pids)==8
           PY
       - uses: actions/upload-artifact@v4
