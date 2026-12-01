@@ -33,6 +33,8 @@ for n,name in enumerate(names):
         assert loaded["epoch"]==epoch and loaded["route"]=="libavcodec" and loaded["track"]=="first" and out["covered"]
         def ev(prefix):
             return [r for r in rows if r.get("event","").startswith(prefix+" ") and f"epoch={epoch}" in r["event"].split()]
+        def discard_events():
+            return [r for r in rows if r.get("event","").startswith("b105.host.drainDiscard ") and f"targetEpoch={epoch}" in r["event"].split()]
         def fields(r): return dict(s.split("=",1) for s in r["event"].split() if "=" in s)
         samples=ev("b105.host.drainSeam")
         returned=ev("b105.host.orderEnqueueReturned"); rate=ev("b105.host.orderPostRate")
@@ -48,7 +50,7 @@ for n,name in enumerate(names):
         if name=="PosInf": assert float(fs[0]["clock"])==math.inf
         if name=="NegInf": assert float(fs[0]["clock"])==-math.inf
         applied=ev("b105.engine.callbackApplied")
-        result={"scenario":name,"pid":t["pid"],"epoch":epoch,"sha256":hashlib.sha256(raw).hexdigest(),"samples":fs,"pcmFrames":144000,"return":returned[0],"postRate":rate[0],"stateApplied":applied,"firstFinitePublication":ev("b105.host.firstFinitePublication"),"rearm":ev("b105.host.drainRearm"),"discard":ev("b105.host.drainDiscard"),"nonfinite":ev("b105.host.drainNonfinite"),"finish":ev("renderer.finishFired"),"outcome":out,"final":one("final"),"stop": [r for r in rows if r["kind"]=="stopReturn"],"beforeStop":[r for r in rows if r["kind"]=="beforeStop"]}
+        result={"scenario":name,"pid":t["pid"],"epoch":epoch,"sha256":hashlib.sha256(raw).hexdigest(),"samples":fs,"pcmFrames":144000,"return":returned[0],"postRate":rate[0],"stateApplied":applied,"firstFinitePublication":ev("b105.host.firstFinitePublication"),"rearm":ev("b105.host.drainRearm"),"discard":discard_events(),"nonfinite":ev("b105.host.drainNonfinite"),"finish":ev("renderer.finishFired"),"outcome":out,"final":one("final"),"stop": [r for r in rows if r["kind"]=="stopReturn"],"beforeStop":[r for r in rows if r["kind"]=="beforeStop"]}
         results.append(result)
         print("B105_DRAIN_SEAM_PROCESS "+json.dumps(result,sort_keys=True),flush=True)
     except Exception as e: errors.append({"token":token,"error":repr(e)})

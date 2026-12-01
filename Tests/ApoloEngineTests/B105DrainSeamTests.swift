@@ -93,7 +93,8 @@ final class B105DrainSeamTests: XCTestCase {
         func eventCount(_ prefix:String) -> Int {
             trace.snapshot().filter {
                 guard let e=$0["event"] as? String else { return false }
-                return e.hasPrefix(prefix+" ") && e.split(separator:" ").contains("epoch=\(epoch)")
+                let identity = prefix == "b105.host.drainDiscard" ? "targetEpoch=\(epoch)" : "epoch=\(epoch)"
+                return e.hasPrefix(prefix+" ") && e.split(separator:" ").contains(identity)
             }.count
         }
         let required = mode == "StallRecover" || mode == "StallStop" ? 2 : 1
