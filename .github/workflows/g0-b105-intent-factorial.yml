@@ -1,0 +1,269 @@
+name: G0 B10.5v playback intent factorial
+
+on:
+  pull_request:
+    branches: [diag/g0-b105-intent-causality-20261130]
+    paths:
+      - '.github/workflows/g0-b105-intent-factorial.yml'
+      - 'Tests/ApoloEngineTests/B105IntentFactorialTests.swift'
+      - 'scripts/g0_b105_intent_factorial.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apolo-b105-intent-audit-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  intent:
+    if: github.head_ref == 'diag/g0-b105-intent-factorial-20261130'
+    runs-on: macos-26
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        block: [1, 2]
+        pin: [baseline, a1]
+        variant: [control, intent, state, both]
+      max-parallel: 8
+    env:
+      BLOCK: ${{ matrix.block }}
+      PIN: ${{ matrix.pin }}
+      VARIANT: ${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: '26.6'
+      - name: Build runner-only trace overlay and diagnostic tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 scripts/g0_b105_intent_trace.py
+          python3 scripts/g0_b105_intent_factorial.py
+          python3 scripts/g0_select_dependency.py "$PIN"
+          if [[ "$PIN" == baseline ]]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          p=Path("Package.swift")
+          s=p.read_text()
+          old='branch: "apolo-union"'
+          assert s.count(old)==1
+          p.write_text(s.replace(old,'revision: "c12701ebf9b51fab0940948dd630c22f041fcfe9"'))
+          PY
+          fi
+          git diff -- Sources/ApoloEngine Package.swift > evidence/overlay.patch
+          git rev-parse HEAD > evidence/overlay-head.txt
+          xcodebuild -version | tee evidence/xcode.txt
+          git rev-parse HEAD | tee evidence/head.txt
+          xcrun simctl list devices available -j > evidence/devices.json
+          python3 - <<'PY'
+          import json
+          d=json.load(open("evidence/devices.json"))["devices"]
+          candidates=[(runtime,x) for runtime,devices in d.items() for x in devices if x["name"].startswith("iPhone") and x.get("isAvailable")]
+          assert candidates
+          runtime,device=sorted(candidates,key=lambda pair:(pair[0],pair[1]["name"]),reverse=True)[0]
+          open("evidence/device.txt","w").write(device["udid"])
+          print(runtime,device["name"],device["udid"])
+          PY
+          ID=$(cat evidence/device.txt)
+          xcrun simctl boot "$ID" || true
+          xcrun simctl bootstatus "$ID" -b
+          FLAGS='$(inherited) -D B105_INTENT_FACTORIAL'
+          case "$VARIANT" in
+            control) ;;
+            intent) FLAGS="$FLAGS -D B105_FIX_INTENT" ;;
+            state) FLAGS="$FLAGS -D B105_FIX_STATE" ;;
+            both) FLAGS="$FLAGS -D B105_FIX_INTENT -D B105_FIX_STATE" ;;
+            *) exit 1 ;;
+          esac
+          printf '%s\n' "$FLAGS" > evidence/flags.txt
+          xcodebuild build-for-testing -scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID" -derivedDataPath .build/IntentData ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO "OTHER_SWIFT_FLAGS=$FLAGS" -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 300 2>&1 | tee evidence/build.log
+      - name: Verify resolved dependency identity
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json,os,pathlib,subprocess
+          expected={"baseline":"c12701ebf9b51fab0940948dd630c22f041fcfe9","a1":"0760ac161498ced0c63d6057abf52cd3432c5086"}[os.environ["PIN"]]
+          root=pathlib.Path(".build/IntentData/SourcePackages/checkouts")
+          actual={}
+          for path in root.iterdir():
+              if path.is_dir():
+                  actual[path.name]=subprocess.check_output(["git","-C",str(path),"rev-parse","HEAD"],text=True).strip()
+          print(actual)
+          pathlib.Path("evidence/dependency.json").write_text(json.dumps({"expected":expected,"actual":actual},indent=2))
+          assert list(actual.values()).count(expected)==1
+          PY
+      - name: Eight separately launched test invocations
+        shell: bash
+        run: |
+          set -uo pipefail
+          ID=$(cat evidence/device.txt)
+          names=(FreshDefault FreshPause WarmDefault WarmPause FreshPausePlay WarmPausePlay FreshStop WarmReplace)
+          rc=0
+          for n in $(seq 0 7); do
+            idx=$n
+            if (( BLOCK==2 )); then idx=$((7-idx)); fi
+            name=${names[$idx]}
+            token="$BLOCK-$n-$name"
+            xcodebuild test-without-building -scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID" -derivedDataPath .build/IntentData -only-testing:"ApoloEngineTests/B105IntentFactorialTests/test$name" -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 300 -resultBundlePath "evidence/$token.xcresult" 2>&1 | tee "evidence/$token.log"
+            status=${PIPESTATUS[0]}
+            echo "$status" > "evidence/$token.exit"
+            if (( status!=0 )); then rc=1; fi
+          done
+          exit "$rc"
+      - name: Validate event chronology and report outcomes
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,os,pathlib,subprocess
+          p=pathlib.Path("evidence")
+          block=int(os.environ["BLOCK"])
+          names=["FreshDefault","FreshPause","WarmDefault","WarmPause","FreshPausePlay","WarmPausePlay","FreshStop","WarmReplace"]
+          results=[]; errors=[]; pids=set()
+          for n in range(8):
+              idx=n if block==1 else 7-n
+              name=names[idx]
+              token=f"{block}-{n}-{name}"
+              try:
+                  assert (p/f"{token}.exit").read_text().strip()=="0"
+                  bundle=p/f"{token}.xcresult"
+                  output=p/f"{token}.attachments"
+                  output.mkdir(exist_ok=False)
+                  cmd=["xcrun","xcresulttool","export","attachments","--path",str(bundle),"--output-path",str(output)]
+                  exported=subprocess.run(cmd,capture_output=True,text=True)
+                  (p/f"{token}.export.log").write_text(exported.stdout+"\n"+exported.stderr)
+                  assert exported.returncode==0, f"attachment export rc={exported.returncode}"
+                  candidates=[]
+                  for f in sorted(output.rglob("*")):
+                      if not f.is_file(): continue
+                      raw=f.read_bytes()
+                      try: obj=json.loads(raw)
+                      except (UnicodeDecodeError,json.JSONDecodeError): continue
+                      if isinstance(obj,dict) and obj.get("schema")=="B105FactorialTrace.v1":
+                          candidates.append((f,raw,obj))
+                  assert len(candidates)==1, f"expected one trace attachment, found {len(candidates)}"
+                  attachment,raw,t=candidates[0]
+                  (p/f"{token}.trace.json").write_bytes(raw)
+                  digest=hashlib.sha256(raw).hexdigest()
+                  assert set(t)=={"schema","scenario","pid","rows","intentFix","stateFix"}
+                  variant=os.environ["VARIANT"]
+                  assert t["intentFix"] is (variant in ("intent","both"))
+                  assert t["stateFix"] is (variant in ("state","both"))
+                  rows=t["rows"]
+                  assert isinstance(rows,list) and rows
+                  assert isinstance(t["pid"],int) and t["pid"]>0
+                  assert t["pid"] not in pids
+                  pids.add(t["pid"])
+                  prefix="Fresh" if name.startswith("Fresh") else "Warm"
+                  action=name[len(prefix):].lower()
+                  assert t["scenario"]==prefix.lower()+"-"+action
+                  assert all(b["ns"]>=a["ns"] for a,b in zip(rows,rows[1:]))
+                  def one(kind):
+                      found=[r for r in rows if r["kind"]==kind]
+                      assert len(found)==1,kind
+                      return found[0]
+                  before=one("beforeLoad"); probe=one("probeRequested"); returned=one("loadReturn")
+                  outcome=one("outcome"); final=one("final"); epoch=outcome["epoch"]
+                  assert before["ns"]<=one("loadEnter")["ns"]<=probe["ns"]<=final["ns"]
+                  assert probe["epoch"]==epoch and probe["target"]
+                  events=[r for r in rows if r["kind"]=="diagnostic" and r["event"].startswith("b105.")]
+                  def matching(prefix, target=epoch):
+                      return [r for r in events if r["event"].startswith(prefix+" ") and f"epoch={target}" in r["event"].split()]
+                  def event(prefix, target=epoch):
+                      found=matching(prefix,target)
+                      assert len(found)==1,(prefix,target,len(found))
+                      return found[0]
+                  loadstart=event("b105.engine.loadStart")
+                  assert loadstart["ns"]<=probe["ns"]
+                  first=[r for r in rows if r["kind"]=="diagnostic" and r["event"].startswith(f"renderer.firstPCM epoch={epoch} ")]
+                  result={"token":token,"scenario":t["scenario"],"pid":t["pid"],"epoch":epoch,
+                      "traceBytes":len(raw),"traceSHA256":digest,"traceAttachment":str(attachment.relative_to(p)),
+                      "pin":os.environ["PIN"],"variant":variant,"routeAtProbe":probe["route"],
+                      "explicitPlay":outcome["explicitPlay"],"finished":outcome["finished"],
+                      "events":events}
+                  if action in ("stop","replace"):
+                      invalid=one("invalidateEnter")
+                      assert probe["ns"]<=invalid["ns"]<=one("invalidateReturn")["ns"]<=final["ns"]
+                      assert outcome["invalidated"] and final["epoch"]==outcome["finalEpoch"]>epoch and not final["target"]
+                      discarded=[r for r in events if r["event"].startswith(f"b105.engine.probeDiscard targetEpoch={epoch} ")]
+                      assert len(discarded)==1 and discarded[0]["ns"]>=invalid["ns"]
+                      assert not matching("b105.engine.installLibav targetEpoch="+str(epoch)) and not first
+                      result.update(invalidated=True,discarded=True,finalEpoch=final["epoch"],finalState=final["state"])
+                  else:
+                      play=one("playEnter")
+                      assert probe["ns"]<=returned["ns"]<=play["ns"]<=final["ns"]
+                      assert returned["epoch"]==play["epoch"]==epoch and returned["target"] and returned["route"]=="libavcodec"
+                      probe_return=event("b105.engine.probeReturn targetEpoch="+str(epoch))
+                      install=event("b105.engine.installLibav targetEpoch="+str(epoch))
+                      adopt_before=event("b105.host.adoptBefore")
+                      rb=[r for r in matching("b105.host.resetBefore") if install["ns"]<=r["ns"]<=adopt_before["ns"]]
+                      ra=[r for r in matching("b105.host.resetAfter") if install["ns"]<=r["ns"]<=adopt_before["ns"]]
+                      assert len(rb)==len(ra)==1
+                      reset_before,reset_after=rb[0],ra[0]
+                      adopt_after=event("b105.host.adoptAfter")
+                      auto=event("b105.host.autoIntent")
+                      assert probe["ns"]<=probe_return["ns"]<=install["ns"]<=reset_before["ns"]<=reset_after["ns"]<=adopt_before["ns"]<=adopt_after["ns"]<=auto["ns"]
+                      assert "wantsPlay=false" in reset_after["event"].split()
+                      auto_intent="wantsPlay=true" in auto["event"].split()
+                      if action in ("pause","pauseplay"):
+                          pause=one("pauseEnter")
+                          assert probe["ns"]<=pause["ns"]<=one("pauseReturn")["ns"]<=probe_return["ns"]
+                          ep=event("b105.engine.pause")
+                          assert pause["ns"]<=ep["ns"]<=one("pauseReturn")["ns"]
+                      else: assert not matching("b105.engine.pause")
+                      if action=="pauseplay":
+                          early=one("probePlayEnter")
+                          assert one("pauseReturn")["ns"]<=early["ns"]<=one("probePlayReturn")["ns"]<=probe_return["ns"]
+                      rate=matching("b105.host.firstRateBefore requested=1")
+                      rate0=matching("b105.host.firstRateBefore requested=0")
+                      rates=rate+rate0
+                      assert len(rates)==len(first)==1
+                      assert auto["ns"]<=first[0]["ns"]<=rates[0]["ns"]
+                      # Actual rate is observational; retain any representation/value.
+                      after=[r for r in events if r["event"].startswith("b105.host.firstRateAfter ") and f"epoch={epoch}" in r["event"].split()]
+                      assert len(after)==1 and rates[0]["ns"]<=after[0]["ns"]
+                      skipped=matching("b105.host.firstPlayingSkipped")
+                      finite=[r for r in matching("b105.host.firstFinitePublication value=playing")+matching("b105.host.firstFinitePublication value=paused")]
+                      publications=skipped+finite
+                      assert len(publications)==1 and after[0]["ns"]<=publications[0]["ns"]
+                      polls=[r for r in rows if r["kind"]=="beforePlayPoll"]
+                      assert polls and all(r["epoch"]==epoch and r["target"] for r in polls)
+                      assert polls[-1]["ns"]-polls[0]["ns"]>=750_000_000
+                      valid=[r["clock"] for r in polls if isinstance(r["clock"],(int,float))]
+                      post=[r["clock"] for r in polls if r["ns"]>=first[0]["ns"] and isinstance(r["clock"],(int,float))]
+                      pub=[r for r in matching("b105.host.publish value=playing") if r["ns"]<play["ns"]]
+                      result.update(invalidated=False,firstPCMBeforePlay=first[0]["ns"]<play["ns"],
+                          firstPCM=first,firstRate=rates[0],actualRate=after[0],
+                          autoIntent=auto_intent,firstPublication=publications[0],playingPublishedBeforePlay=len(pub),
+                          pausedPublishedBeforePlay=len([r for r in matching("b105.host.publish value=paused") if r["ns"]<play["ns"]]),
+                          stateAtPlay=play["state"],statesBeforePlay=list(dict.fromkeys(r["state"] for r in polls)),
+                          clockAtPlay=play["clock"],clockMaxBeforePlay=max(valid) if valid else None,
+                          clockAtLeast100msAfterFirstPCMBeforePlay=any(v>=.1 for v in post),
+                          causalOrder=[{k:r[k] for k in ("ns","event")} for r in [probe_return,install,reset_before,reset_after,adopt_before,adopt_after,auto,first[0],rates[0],after[0],publications[0]]],
+                          postPCMClockMin=min(post) if post else None,postPCMClockMax=max(post) if post else None,
+                          postPCMPollCount=len(post),postPCMStates=list(dict.fromkeys(r["state"] for r in polls if r["ns"]>=first[0]["ns"])),
+                          pendingIntentEvents=[r for r in matching("b105.engine.pendingIntent value=true")+matching("b105.engine.pendingIntent value=false") if r["ns"]<play["ns"]],
+                          prePlayCallbacks=[r for r in events if r["event"].startswith("b105.engine.callback ") and r["ns"]<play["ns"]],
+                          prePlayHostPause=[r for r in events if r["event"].startswith("b105.host.pauseAfter ") and probe["ns"]<=r["ns"]<play["ns"]])
+                  results.append(result)
+                  print("B105_FACTOR_PROCESS "+json.dumps({k:v for k,v in result.items() if k!="events"},sort_keys=True),flush=True)
+              except Exception as e:
+                  errors.append({"token":token,"error":repr(e)})
+          summary={"block":block,"pin":os.environ["PIN"],"variant":os.environ["VARIANT"],"results":results,"errors":errors}
+          (p/"summary.json").write_text(json.dumps(summary,indent=2))
+          print("B105_FACTOR_SUMMARY "+json.dumps({**summary,"results":[{k:v for k,v in r.items() if k!="events"} for r in results]},sort_keys=True),flush=True)
+          assert len(results)==8 and not errors and len(pids)==8
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: b105-factor-${{ matrix.pin }}-${{ matrix.variant }}-block${{ matrix.block }}-${{ github.run_id }}
+          path: evidence/
+          if-no-files-found: error
