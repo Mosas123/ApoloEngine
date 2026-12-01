@@ -99,7 +99,7 @@ final class B105ClockFinishTests: XCTestCase {
         func event(_ prefix: String, epoch: UInt64) -> Bool {
             trace.snapshot().contains { r in
                 guard let s = r["event"] as? String else { return false }
-                return s.hasPrefix(prefix + " ") && s.split(separator: " ").contains("epoch=\(epoch)")
+                return s.hasPrefix(prefix + " ") && s.split(separator: " ").contains { $0 == "epoch=\(epoch)" }
             }
         }
         let load = Task { @MainActor in
@@ -176,11 +176,17 @@ final class B105ClockFinishTests: XCTestCase {
         } while true
         sample("holdEnd")
         sample("resumeEnter")
+        let resumeNS = DispatchTime.now().uptimeNanoseconds
         engine.play()
         sample("resumeReturn")
         let finished = try await waitUntil(seconds: 12) {
             sample("resumePoll")
-            return engine.state == .finished && event("renderer.finishFired", epoch: epoch)
+            let delivered = trace.snapshot().contains { r in
+                guard let ns = r["ns"] as? UInt64, ns >= resumeNS,
+                      let value = r["event"] as? String else { return false }
+                return value.hasPrefix("b105.engine.callbackApplied callbackEpoch=\(epoch) value=finished ")
+            }
+            return engine.state == .finished && delivered
         }
         sample("final")
         trace.add("outcome", ["epoch": epoch, "finished": finished, "invalidated": false])
