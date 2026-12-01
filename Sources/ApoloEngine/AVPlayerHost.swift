@@ -23,6 +23,8 @@ final class AVPlayerHost {
     private(set) var loadGeneration: UInt64 = 0
     private var lastState: PlaybackState = .idle
     private var tapProcessors: [AudioTapProcessor] = []
+    /// Read-only copies of the decoded audio for the app (set by the engine).
+    var pcmTap: PCMTap?
     private var endObservers: [NSObjectProtocol] = []
     private var equalizer = EqualizerSettings.flat
     private var limiterEnabled = true
@@ -109,7 +111,7 @@ final class AVPlayerHost {
         observeEnd(of: item)
         observeFailure(of: item)
         if !(track.isAtmos || Self.isSpatialCompressed(track.sourceMIMEType)) {
-            attachTap(to: item, track: audioTrack)
+            attachTap(to: item, track: audioTrack, source: track.url)
         }
         player.insert(item, after: nil)
         // loadTracks suspends the main actor. An explicit Pause can happen
@@ -186,7 +188,7 @@ final class AVPlayerHost {
         observeEnd(of: item)
         observeFailure(of: item)
         if !(track.isAtmos || Self.isSpatialCompressed(track.sourceMIMEType)) {
-            attachTap(to: item, track: audioTrack)
+            attachTap(to: item, track: audioTrack, source: track.url)
         }
         player.insert(item, after: player.items().last)
         if finished {
@@ -251,11 +253,13 @@ final class AVPlayerHost {
             || normalized.contains("ac3")
     }
 
-    private func attachTap(to item: AVPlayerItem, track: AVAssetTrack) {
+    private func attachTap(to item: AVPlayerItem, track: AVAssetTrack, source: URL? = nil) {
         let processor = AudioTapProcessor(
             equalizer: equalizer,
             limiterEnabled: limiterEnabled,
-            trackGainDB: trackGainDB
+            trackGainDB: trackGainDB,
+            pcmTap: pcmTap,
+            source: source
         )
         guard let tap = processor.makeTap() else { return }
         tapProcessors.append(processor)
