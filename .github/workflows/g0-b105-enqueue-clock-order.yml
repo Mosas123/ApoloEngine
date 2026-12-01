@@ -106,7 +106,7 @@ jobs:
           pathlib.Path("evidence/dependency.json").write_text(json.dumps({"expected":expected,"actual":actual},indent=2))
           assert list(actual.values()).count(expected)==1
           PY
-      - name: Four separately launched test invocations
+      - name: Two separately launched test invocations
         shell: bash
         run: |
           set +e
