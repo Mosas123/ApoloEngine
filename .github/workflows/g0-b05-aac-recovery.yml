@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   intent:
-    if: github.head_ref == 'diag/g0-b05-codec-pressure-20261201'
+    if: github.head_ref == 'diag/g0-b05-aac-recovery-20261201'
     runs-on: macos-26
     timeout-minutes: 90
     strategy:
