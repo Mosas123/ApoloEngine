@@ -26,14 +26,23 @@ final class AudioTapProcessor: @unchecked Sendable {
     /// Reused on the audio thread only, to avoid a malloc per callback.
     private var planarPointers: [UnsafeMutablePointer<Float>] = []
 
+    /// Read-only copies of the audio for analysis (before the EQ), if the
+    /// app asked for them.
+    private let pcmTap: PCMTap?
+    private let source: URL?
+
     init(
         equalizer: EqualizerSettings,
         limiterEnabled: Bool,
-        trackGainDB: Double
+        trackGainDB: Double,
+        pcmTap: PCMTap? = nil,
+        source: URL? = nil
     ) {
         self.equalizer = equalizer
         self.limiterEnabled = limiterEnabled
         self.trackGainDB = trackGainDB
+        self.pcmTap = pcmTap
+        self.source = source
     }
 
     func makeTap() -> MTAudioProcessingTap? {
@@ -95,11 +104,13 @@ final class AudioTapProcessor: @unchecked Sendable {
         let float = isFloat
         let planar = isNonInterleaved
         let channelCount = channels
+        let rate = sampleRate
         lock.unlock()
 
-        guard float, let chain else { return }
-
+        guard float else { return }
         let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
+        deliverToTap(buffers, frames: frames, planar: planar, channels: channelCount, sampleRate: rate)
+        guard let chain else { return }
 
         if planar {
             planarPointers.removeAll(keepingCapacity: true)
@@ -113,6 +124,32 @@ final class AudioTapProcessor: @unchecked Sendable {
             chain.process(
                 interleaved: data.assumingMemoryBound(to: Float.self),
                 frames: frames
+            )
+        }
+    }
+
+    /// Hands the untouched source audio to the PCM tap: the first channel
+    /// of planar audio, or the interleaved buffer as it is. No allocation.
+    private func deliverToTap(
+        _ buffers: UnsafeMutableAudioBufferListPointer,
+        frames: Int,
+        planar: Bool,
+        channels: Int,
+        sampleRate rate: Double
+    ) {
+        guard let pcmTap, pcmTap.isActive, let first = buffers.first, let data = first.mData else { return }
+        let floats = data.assumingMemoryBound(to: Float.self)
+        if planar {
+            pcmTap.deliver(
+                UnsafeBufferPointer(start: floats, count: frames),
+                format: ApoloPCMFormat(channels: 1, sampleRate: rate),
+                source: source
+            )
+        } else {
+            pcmTap.deliver(
+                UnsafeBufferPointer(start: floats, count: frames * channels),
+                format: ApoloPCMFormat(channels: channels, sampleRate: rate),
+                source: source
             )
         }
     }

@@ -113,6 +113,27 @@ await engine.enqueueNext(
 so a codec change between tracks is handled. `LoudnessAnalyzer.gain(toTarget:)`
 computes a per-track gain when the container has no ReplayGain tag.
 
+### Listening to the decoded audio
+
+For analysis (a genre or energy model), the app can read the decoded audio of
+what plays, on both routes, without changing playback:
+
+```swift
+engine.setPCMHandler { samples, format, source in
+    // Float32, `format.channels` interleaved, at `format.sampleRate`.
+    // A borrowed view: copy what you need, never block, return quickly.
+    analyzer.append(samples, format: format, from: source)
+}
+engine.setPCMHandler(nil) // off; costs one lock per buffer while unset
+```
+
+The libavcodec route hands over its decoded buffers (after the EQ chain); the
+AVPlayer route hands over the source audio before the EQ, from the processing
+tap (the first channel when the tap's format is planar). `source` is the URL
+of the track the samples belong to, so gapless transitions can be told apart.
+Atmos and other passthrough sources are never decoded, so they are not handed
+over.
+
 ### Live radio
 
 Use `loadLive` for continuous streams. It resolves bounded M3U/PLS playlists,
