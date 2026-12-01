@@ -7,7 +7,7 @@ if root.exists():
     for d in root.iterdir():
         if d.is_dir():
             actual[d.name]=subprocess.check_output(["git","-C",str(d),"rev-parse","HEAD"],text=True).strip()
-pin="13f1dc4f0b2e6bc637e085ac73bc01797bf127f8"
+pin="c12701ebf9b51fab0940948dd630c22f041fcfe9"
 status=int((p/"test.exit").read_text()) if (p/"test.exit").exists() else None
 log=(p/"test.log").read_text(errors="replace") if (p/"test.log").exists() else ""
 results=[]
