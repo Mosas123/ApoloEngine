@@ -22,6 +22,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private let onTime: @Sendable (TimeInterval, UInt64) -> Void
     private let onTrackChange: @Sendable (ApoloTrack, UInt64) -> Void
     private let diagnostics: AudioDiagnostics
+    private let pcmTap: PCMTap
+    /// The URL of the track being decoded, for the PCM tap. Queue only.
+    private var currentSource: URL?
     private let epochLock = NSLock()
     private var playbackEpoch: UInt64 = 0
 
@@ -52,12 +55,14 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         onState: @escaping @Sendable (PlaybackState, UInt64) -> Void,
         onTime: @escaping @Sendable (TimeInterval, UInt64) -> Void,
         onTrackChange: @escaping @Sendable (ApoloTrack, UInt64) -> Void,
-        diagnostics: AudioDiagnostics = AudioDiagnostics()
+        diagnostics: AudioDiagnostics = AudioDiagnostics(),
+        pcmTap: PCMTap = PCMTap()
     ) {
         self.onState = onState
         self.onTime = onTime
         self.onTrackChange = onTrackChange
         self.diagnostics = diagnostics
+        self.pcmTap = pcmTap
         synchronizer.addRenderer(renderer)
         // Delay the initial rate change until AVFoundation has buffered enough
         // audio for a reliable start. Without this, the media clock can run
@@ -234,6 +239,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                     url: url, httpHeaders: httpHeaders, diagnostics: self.diagnostics
                 )
                 self.decoder = decoder
+                self.currentSource = url
                 self.wantsToPlay = true
                 self.publish(.loading)
                 self.startRequesting()
@@ -247,7 +253,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     func load(
         source: OpenedSource,
         isLive: Bool = false,
-        epoch: UInt64 = 0
+        epoch: UInt64 = 0,
+        sourceURL: URL? = nil
     ) {
         queue.async { [weak self] in
             guard let self else { return }
@@ -261,6 +268,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 decoder.trackGainDB = self.trackGainDB
                 try decoder.adopt(source)
                 self.decoder = decoder
+                self.currentSource = sourceURL
                 self.wantsToPlay = true
                 self.publish(.loading)
                 self.startRequesting()
@@ -491,6 +499,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             }
         }
         timelineEnd = max(timelineEnd, Self.endSeconds(of: buffer))
+        pcmTap.deliver(buffer, source: currentSource)
         renderer.enqueue(buffer)
     }
 
@@ -536,6 +545,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             )
             self.decoder?.close()
             self.decoder = decoder
+            self.currentSource = track.url
             self.setTrackStart(decoder.startOffsetSeconds)
             self.finishToken &+= 1
             onTrackChange(track, currentPlaybackEpoch)
@@ -553,6 +563,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         synchronizer.setRate(0, time: .zero)
         decoder?.close()
         decoder = nil
+        currentSource = nil
         started = false
         wantsToPlay = false
         lastPCMRouteWasExternal = false

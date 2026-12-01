@@ -38,6 +38,7 @@ public final class ApoloEngine {
     private(set) var loadEpoch: UInt64 = 0
 
     @ObservationIgnored private let diagnosticEvents = AudioDiagnostics()
+    @ObservationIgnored private let pcmTap = PCMTap()
     private let host = AVPlayerHost()
     private let session: AudioSessionController
     private let nowPlaying = NowPlayingController()
@@ -74,6 +75,7 @@ public final class ApoloEngine {
             managesSession: managesAudioSession
         )
 
+        host.pcmTap = pcmTap
         host.onState = { [weak self] state in
             guard let self, self.route == .avPlayer else { return }
             self.apply(state)
@@ -153,7 +155,8 @@ public final class ApoloEngine {
                     self.advance(to: track)
                 }
             },
-            diagnostics: diagnosticEvents
+            diagnostics: diagnosticEvents,
+            pcmTap: pcmTap
         )
     }
 
@@ -162,6 +165,14 @@ public final class ApoloEngine {
     /// No source URL, cookies, authorization headers or track identifiers.
     public func setDiagnosticHandler(_ handler: (@Sendable (String) -> Void)?) {
         diagnosticEvents.setHandler(handler)
+    }
+
+    /// Optional read-only copies of the decoded audio of what plays, on both
+    /// routes, for analysis (genre, energy). See `ApoloPCMHandler`: the
+    /// callback must be thread-safe and return quickly. Nil turns it off.
+    /// It never changes playback.
+    public func setPCMHandler(_ handler: ApoloPCMHandler?) {
+        pcmTap.setHandler(handler)
     }
 
     /// All queued libavcodec callbacks carry the source epoch. This prevents
@@ -500,7 +511,7 @@ public final class ApoloEngine {
             route = .libavcodec
             host.stop()
             if let source {
-                libavHost?.load(source: source, epoch: epoch)
+                libavHost?.load(source: source, epoch: epoch, sourceURL: track.url)
             } else {
                 libavHost?.load(
                     url: track.url,
