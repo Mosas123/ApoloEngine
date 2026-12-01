@@ -71,11 +71,13 @@ jobs:
           set +e
           set -uo pipefail
           NAME=$(cat evidence/device.txt)
-          extra=()
+          command=(xcodebuild test -scheme ApoloEngine -destination "platform=iOS Simulator,name=$NAME" -derivedDataPath .build/DerivedData ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 300 -resultBundlePath evidence/context.xcresult)
           if [[ "$SCOPE" == isolated ]]; then
-            extra+=(-only-testing:ApoloEngineTests/LiveRetryTests/testCancelWakesReadWithoutWaitingForNetworkTimeout)
+            command+=(-only-testing:ApoloEngineTests/LiveRetryTests/testCancelWakesReadWithoutWaitingForNetworkTimeout)
           fi
-          xcodebuild test -scheme ApoloEngine -destination "platform=iOS Simulator,name=$NAME" -derivedDataPath .build/DerivedData ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 300 -resultBundlePath evidence/context.xcresult "${extra[@]}" 2>&1 | tee evidence/test.log
+          printf '%q ' "${command[@]}" > evidence/test-command.txt
+          printf '\n' >> evidence/test-command.txt
+          "${command[@]}" 2>&1 | tee evidence/test.log
           status=${PIPESTATUS[0]}
           echo "$status" > evidence/test.exit
           exit "$status"
