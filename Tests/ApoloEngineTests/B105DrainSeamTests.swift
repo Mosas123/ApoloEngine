@@ -94,7 +94,7 @@ final class B105DrainSeamTests: XCTestCase {
             trace.snapshot().filter {
                 guard let e=$0["event"] as? String else { return false }
                 let identity = prefix == "b105.host.drainDiscard" ? "targetEpoch=\(epoch)" : "epoch=\(epoch)"
-                return e.hasPrefix(prefix+" ") && e.split(separator:" ").contains(identity)
+                return e.hasPrefix(prefix+" ") && e.split(separator:" ").contains { String($0) == identity }
             }.count
         }
         let required = mode == "StallRecover" || mode == "StallStop" ? 2 : 1
