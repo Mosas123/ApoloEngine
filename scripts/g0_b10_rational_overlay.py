@@ -127,9 +127,9 @@ t = replace(t, "    private func audit(_ ref: Reference, _ ext: String) throws {
                 pts: c.0, dts: c.1, num: c.2, den: c.3, offsetSeconds: c.4)
             let match = result?.value == c.5 && (result == nil || result?.timescale == 90_000)
             if match { matches += 1 }
-            XCTAssertTrue(match, "vector \\\\(i)")
+            XCTAssertTrue(match, "vector \\(i)")
         }
-        print("G0_B10_VECTOR count=\\\\(cases.count) matches=\\\\(matches)")
+        print("G0_B10_VECTOR count=\\(cases.count) matches=\\(matches)")
     }
 
     private func audit(_ ref: Reference, _ ext: String) throws {""")
