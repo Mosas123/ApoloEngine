@@ -87,7 +87,7 @@ final class B10PCMTailAuditTests: XCTestCase {
                     guard let sample=try d.readNextBuffer() else {eof=true;break}
                     rows.append(try row(sample))
                 }
-            } catch {error=String(describing:error).replacingOccurrences(of:" ",with:"_")}
+            } catch let caught {error=String(describing:caught).replacingOccurrences(of:" ",with:"_")}
             var timing=0,pcm=0,postFirst=0,postFirstCompared=0
             for (i,pair) in zip(rows,expected).enumerated() {
                 let (a,b)=pair
