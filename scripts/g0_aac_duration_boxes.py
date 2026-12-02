@@ -116,5 +116,8 @@ if __name__=="__main__":
         for parent,child in (("exact44","fullTail44"),("rounded44","fullTailRounded44")):
             a,b=by[parent],by[child]
             assert a["editList"]==b["editList"] and a["tableCount"]==b["tableCount"]
-            assert b["stts"][-1]==[1,1024] and b["tableTicks"]>a["tableTicks"]
+            assert b["stts"]==[[b["tableCount"],1024]] and b["tableTicks"]>a["tableTicks"]
+            raw={r["name"]:r for r in rows}
+            assert raw[parent]["payloadSHA256"]==raw[child]["payloadSHA256"]
+            assert raw[parent]["sha256"]!=raw[child]["sha256"]
         pathlib.Path("aac-duration-boxes.json").write_text(json.dumps(result,indent=2,sort_keys=True)+"\n")
