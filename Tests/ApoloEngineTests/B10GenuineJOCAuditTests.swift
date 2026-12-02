@@ -85,6 +85,36 @@ final class B10GenuineJOCAuditTests: XCTestCase {
         hash.update(data: Data(SHA256.hash(data: data)))
     }
 
+    // Independent integer rational oracle. Return nil on unavailable input or
+    // arithmetic overflow; never silently interpret either as a match.
+    private func nearest90k(_ ticks: Int64, num: Int32, den: Int32) -> Int64? {
+        guard ticks != Int64.min, num > 0, den > 0 else { return nil }
+        let (product, pOverflow) = ticks.multipliedReportingOverflow(by: Int64(num))
+        let (shifted, sOverflow) = product.addingReportingOverflow(2 * Int64(den))
+        let (scaled, mOverflow) = shifted.multipliedReportingOverflow(by: 90_000)
+        guard !pOverflow, !sOverflow, !mOverflow else { return nil }
+        let divisor = Int64(den)
+        let q = scaled / divisor
+        let r = scaled % divisor
+        if 2 * abs(r) < divisor { return q }
+        let (rounded, overflow) = q.addingReportingOverflow(r < 0 ? -1 : 1)
+        return overflow ? nil : rounded
+    }
+
+    private struct TimingSource {
+        let pts: Int64
+        let dts: Int64
+        let duration: Int64
+        let digest: String
+        let helper: CMTime
+        let requested: CMTime
+        let rational90k: Int64?
+    }
+
+    private func stamp(_ value: CMTime) -> String {
+        "\(value.value)/\(value.timescale)/\(value.flags.rawValue)"
+    }
+
     private func audit(_ ref: Reference, _ ext: String) throws {
         let url = try XCTUnwrap(Bundle.module.url(forResource: ref.name, withExtension: ext, subdirectory: "Fixtures/G0Dolby"))
         var context: UnsafeMutablePointer<AVFormatContext>?
@@ -106,6 +136,8 @@ final class B10GenuineJOCAuditTests: XCTestCase {
         let p = try XCTUnwrap(packet)
         var input = SHA256()
         var times: [Double] = []
+        var timing: [TimingSource] = []
+        var directFormat: CMAudioFormatDescription?
         var bytes = 0
         var dec3 = ""
         var detected = false
@@ -123,9 +155,24 @@ final class B10GenuineJOCAuditTests: XCTestCase {
                 }
                 dec3 = hex(box.dropFirst(8))
                 detected = EAC3Passthrough.carriesJOC(dec3: box)
+                if ref.joc {
+                    let entry = try XCTUnwrap(EAC3Passthrough.formatDescription(codecpar: par, packet: p))
+                    XCTAssertTrue(entry.carriesJOC)
+                    directFormat = entry.description
+                }
             }
             let ticks = p.pointee.pts != Int64.min ? p.pointee.pts : p.pointee.dts
             times.append(ticks == Int64.min ? 0 : Double(ticks) * Double(tb.num) / Double(tb.den))
+            if ref.joc {
+                let seconds = times[times.count - 1] + 2
+                let requested = CMTime(seconds: seconds, preferredTimescale: 90_000)
+                let direct = try XCTUnwrap(EAC3Passthrough.sampleBuffer(
+                    packet: p, seconds: seconds, formatDescription: try XCTUnwrap(directFormat)))
+                timing.append(TimingSource(pts: p.pointee.pts, dts: p.pointee.dts,
+                    duration: p.pointee.duration, digest: hex(SHA256.hash(data: payload)),
+                    helper: CMSampleBufferGetPresentationTimeStamp(direct), requested: requested,
+                    rational90k: nearest90k(ticks, num: tb.num, den: tb.den)))
+            }
             update(&input, payload)
             bytes += payload.count
             av_packet_unref(p)
@@ -152,6 +199,15 @@ final class B10GenuineJOCAuditTests: XCTestCase {
         var durationMatches = 0
         var cookieMatches = 0
         var bufferCount = 0
+        var actualTimes: [CMTime] = []
+        var mismatchIndices: [Int] = []
+        var helperMatches = 0
+        var rationalMatches = 0
+        var rationalUnavailable = 0
+        var helperVsRequest = 0
+        var sourceHashMatches = 0
+        var missingSource = 0
+        var maxAbsoluteDelta = 0.0
         while let sample = try decoder.readNextBuffer() {
             bufferCount += 1
             guard bufferCount <= 25000 else { XCTFail("unbounded output"); return }
@@ -176,7 +232,26 @@ final class B10GenuineJOCAuditTests: XCTestCase {
             XCTAssertEqual(status, kCMBlockBufferNoErr)
             update(&output, copied)
             outputBytes += length
-            if compressed < times.count && abs(CMSampleBufferGetPresentationTimeStamp(sample).seconds - (times[compressed] + 2)) <= 1.0 / 90000 { ptsMatches += 1 }
+            let actual = CMSampleBufferGetPresentationTimeStamp(sample)
+            actualTimes.append(actual)
+            // Original floating-point tolerance and gate retained verbatim in meaning.
+            if compressed < times.count && abs(actual.seconds - (times[compressed] + 2)) <= 1.0 / 90000 {
+                ptsMatches += 1
+            } else {
+                mismatchIndices.append(compressed)
+            }
+            if compressed < timing.count {
+                let src = timing[compressed]
+                if src.digest == hex(SHA256.hash(data: copied)) { sourceHashMatches += 1 }
+                if CMTimeCompare(actual, src.helper) == 0 { helperMatches += 1 }
+                if CMTimeCompare(src.helper, src.requested) == 0 { helperVsRequest += 1 }
+                if src.pts == Int64.min && src.dts == Int64.min { missingSource += 1 }
+                if let ideal = src.rational90k {
+                    if CMTimeCompare(actual, CMTime(value: ideal, timescale: 90_000)) == 0 { rationalMatches += 1 }
+                } else { rationalUnavailable += 1 }
+                let delta = abs(actual.seconds - (times[compressed] + 2))
+                if delta.isFinite { maxAbsoluteDelta = max(maxAbsoluteDelta, delta) }
+            }
             if abs(CMSampleBufferGetDuration(sample).seconds - 0.032) <= 1.0 / 48000 { durationMatches += 1 }
             var size = 0
             if let cookie = CMAudioFormatDescriptionGetMagicCookie(format, sizeOut: &size), size >= 8 {
@@ -188,6 +263,22 @@ final class B10GenuineJOCAuditTests: XCTestCase {
         let outputDigest = hex(output.finalize())
         print("G0_B10_JOC name=\(ref.name) ext=\(ext) joc=\(ref.joc) detected=\(detected) demux=\(times.count) bytes=\(bytes) digest=\(inputDigest) dec3=\(dec3) compressed=\(compressed) pcmBuffers=\(pcm) outBytes=\(outputBytes) outDigest=\(outputDigest) ptsMatches=\(ptsMatches) durationMatches=\(durationMatches) cookieMatches=\(cookieMatches)")
         if ref.joc {
+            // Emit only technical metadata around all deviations; no packet bytes.
+            var neighbors = Set<Int>()
+            for ordinal in mismatchIndices where ordinal < timing.count {
+                for i in max(0, ordinal - 2)...min(timing.count - 1, ordinal + 2) {
+                    neighbors.insert(i)
+                }
+            }
+            for i in neighbors.sorted() where i < actualTimes.count {
+                let src = timing[i]
+                let actual = actualTimes[i]
+                let delta = (actual.seconds - (times[i] + 2)) * 1_000_000
+                let rational = src.rational90k.map { String($0) } ?? "NA"
+                print("G0_B10_TIME name=\(ref.name) ext=\(ext) ordinal=\(i) mismatch=\(mismatchIndices.contains(i)) pts=\(src.pts) dts=\(src.dts) duration=\(src.duration) tb=\(tb.num)/\(tb.den) sha256=\(src.digest) requested=\(stamp(src.requested)) helper=\(stamp(src.helper)) actual=\(stamp(actual)) rational90k=\(rational) signedUs=\(String(format: "%.9f", delta))")
+            }
+            print("G0_B10_TIME_SUM name=\(ref.name) ext=\(ext) packets=\(compressed) originalMatches=\(ptsMatches) mismatches=\(mismatchIndices.count) helperMatches=\(helperMatches) helperVsRequest=\(helperVsRequest) rationalMatches=\(rationalMatches) rationalUnavailable=\(rationalUnavailable) sourceHashMatches=\(sourceHashMatches) missingSource=\(missingSource) maxAbsUs=\(String(format: "%.9f", maxAbsoluteDelta * 1_000_000))")
+            XCTAssertEqual(sourceHashMatches, ref.packets)
             XCTAssertEqual(pcm, 0)
             XCTAssertEqual(compressed, ref.packets)
             XCTAssertEqual(outputBytes, ref.bytes)
