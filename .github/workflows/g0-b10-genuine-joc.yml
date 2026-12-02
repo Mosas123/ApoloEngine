@@ -1,10 +1,11 @@
-name: G0 B10 rational JOC candidate
+name: G0 B10 JOC seek and continuity
 on:
   pull_request:
-    branches: [diag/g0-b10-joc-timing-20261202]
+    branches: [diag/g0-b10-joc-rational-20261202]
     paths:
       - '.github/workflows/g0-b10-genuine-joc.yml'
-      - 'Tests/ApoloEngineTests/B10GenuineJOCAuditTests.swift'
+      - 'Tests/ApoloEngineTests/B10JOCSeekAuditTests.swift'
+      - 'scripts/g0_b10_rational_overlay.py'
 permissions:
   contents: read
 concurrency:
@@ -12,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   paired:
-    if: github.head_ref == 'diag/g0-b10-joc-rational-20261202' && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.head_ref == 'diag/g0-b10-joc-seek-20261202' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: macos-26
     timeout-minutes: 55
     strategy:
@@ -21,7 +22,7 @@ jobs:
         pin: [baseline, a1]
     env:
       PIN: ${{ matrix.pin }}
-      TEST_RUNNER_APOLO_G0_B10_JOC: '1'
+      TEST_RUNNER_APOLO_G0_B10_JOC_SEEK: '1'
     steps:
       - uses: actions/checkout@v6.0.2
         with:
@@ -49,12 +50,9 @@ jobs:
               "ts": "666e399ba147f070c91831677cc1a0899deedb685ab669b5b935cc2903a03cab",
           }
           names = {
-              "Audio_ID_2ch_128kbps_ddp", "Audio_ID_514ch_448kbps_ddp",
-              "Audio_ID_6ch_1024kbps_ddp_joc", "Audio_ID_6ch_256kbps_ddp",
-              "Audio_ID_6ch_640kbps_ddp_joc", "Audio_ID_special_6ch_640kbps_ddp_joc",
-              "AVSync_2ch_384kbps_25fps_ddp", "AVSync_2ch_384kbps_2997fps_ddp",
-              "AVSync_6ch_640kbps_25fps_ddp_joc", "AVSync_6ch_640kbps_2997fps_ddp_joc",
-              "Holi_en_6ch_256kbps_ddp", "Holi_fr_6ch_256kbps_ddp",
+              "Audio_ID_514ch_448kbps_ddp",
+              "Audio_ID_6ch_1024kbps_ddp_joc",
+              "Audio_ID_special_6ch_640kbps_ddp_joc",
           }
           for ext, sha in expected.items():
               archive = work / (ext + ".zip")
@@ -70,8 +68,8 @@ jobs:
                       # Explicit allowed output names; never extract arbitrary paths.
                       (dest / filename).write_bytes(z.read(item))
               archive.unlink()
-              print(f"Verified {ext}: {digest}, 12 EAC3 files")
-          assert len(list(dest.iterdir())) == 36
+              print(f"Verified {ext}: {digest}, 3 genuine JOC files")
+          assert len(list(dest.iterdir())) == 9
           PY
       - name: Select immutable dependency in runner only
         run: |
@@ -95,7 +93,7 @@ jobs:
         run: |
           python3 scripts/g0_b10_rational_overlay.py
           git diff --stat
-      - name: Test rational JOC candidate and PCM controls
+      - name: Test JOC seek and decoder-boundary composition
         run: |
           set -euo pipefail
           ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["name"].startswith("iPhone")))')
@@ -115,7 +113,7 @@ jobs:
           xcodebuild test -scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID" \
             -derivedDataPath "$RUNNER_TEMP/apolo-joc-derived" \
             -clonedSourcePackagesDirPath "$deps" -disableAutomaticPackageResolution \
-            -only-testing:ApoloEngineTests/B10GenuineJOCAuditTests \
+            -only-testing:ApoloEngineTests/B10JOCSeekAuditTests \
             -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO \
             2>&1 | tee "$RUNNER_TEMP/apolo-joc-test.log" || rc=$?
           python3 - <<'PY'
@@ -123,13 +121,12 @@ jobs:
           log = pathlib.Path(os.environ["RUNNER_TEMP"]) / "apolo-joc-test.log"
           ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
           rows = [line for raw in log.read_text(errors="replace").splitlines()
-                  if (line := ansi.sub("", raw)).startswith(("G0_B10_JOC ", "G0_B10_TIME ", "G0_B10_TIME_SUM ", "G0_B10_VECTOR "))]
+                  if (line := ansi.sub("", raw)).startswith(("G0_B10_SEEK ", "G0_B10_SEEK_ERROR ", "G0_B10_COMPOSE "))]
           pathlib.Path("joc-results.txt").write_text("\n".join(rows) + "\n")
           print(f"Recorded {len(rows)} result rows")
           PY
-          test "$(grep -c '^G0_B10_JOC ' joc-results.txt)" = 36
-          test "$(grep -c '^G0_B10_TIME_SUM ' joc-results.txt)" = 18
-          test "$(grep -c '^G0_B10_VECTOR count=20 matches=20$' joc-results.txt)" = 1
+          test "$(grep -c '^G0_B10_SEEK ' joc-results.txt)" = 45
+          test "$(grep -c '^G0_B10_COMPOSE ' joc-results.txt)" = 3
           if [[ "$rc" != 0 ]]; then exit "$rc"; fi
       - name: Remove media, test bundles and temporary logs
         if: always()
@@ -140,7 +137,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: joc-rational-${{ matrix.pin }}-${{ github.run_id }}
+          name: joc-seek-${{ matrix.pin }}-${{ github.run_id }}
           path: joc-results.txt
           if-no-files-found: warn
           retention-days: 14
