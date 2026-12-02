@@ -75,6 +75,9 @@ jobs:
           mkdir -p evidence
           (cd fixtures && shasum -a 256 -c SHA256SUMS)
           cp fixtures/SHA256SUMS fixtures/*.json fixtures/generator.txt evidence/
+          mkdir -p Tests/ApoloEngineTests/Fixtures/G0QueueGain
+          cp fixtures/*.flac fixtures/*.m4a Tests/ApoloEngineTests/Fixtures/G0QueueGain/
+          (cd Tests/ApoloEngineTests/Fixtures/G0QueueGain && shasum -a 256 -c "$GITHUB_WORKSPACE/fixtures/SHA256SUMS")
           python3 scripts/g0_dsp_queue_gain.py overlay
           python3 scripts/g0_select_dependency.py "$PIN"
           if [[ "$PIN" == baseline ]]; then
@@ -128,10 +131,6 @@ jobs:
           set -euo pipefail
           ID=$(cat evidence/device.txt)
           export TEST_RUNNER_APOLO_G0_GAIN_BLOCK="$BLOCK"
-          names=(tagged.flac plain.flac tagged.m4a plain.m4a)
-          for i in 0 1 2 3; do
-            export "TEST_RUNNER_APOLO_G0_GAIN_FIXTURE_$i=$(base64 -i "fixtures/${names[$i]}" | tr -d '\n')"
-          done
           xcodebuild test-without-building -scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID" -derivedDataPath .build/IntentData -only-testing:"ApoloEngineTests/G0QueueGainTests/testQueueGain" -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 300 -resultBundlePath evidence/queue-gain.xcresult 2>&1 | tee evidence/test.log
       - name: Validate snapshot, first successor PCM and native tap configuration
         if: always()
