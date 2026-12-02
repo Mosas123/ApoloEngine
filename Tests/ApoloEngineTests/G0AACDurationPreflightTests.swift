@@ -65,6 +65,7 @@ final class G0AACDurationPreflightTests: XCTestCase {
     private func meta(_ c: UnsafeMutablePointer<AVFormatContext>, _ index: Int32) throws -> Meta {
         let s = try XCTUnwrap(c.pointee.streams[Int(index)]).pointee
         let par = s.codecpar.pointee
+        guard par.codec_id == AV_CODEC_ID_AAC else { throw ApoloError.unsupportedFormat }
         var name = "unknown"
         if let p = c.pointee.iformat?.pointee.name { name = String(cString: p) }
         return Meta(name: name, rate: par.sample_rate, profile: par.profile,
