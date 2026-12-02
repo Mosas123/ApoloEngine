@@ -1,0 +1,43 @@
+name: G0 B24 Gauss source-only patch preflight
+
+on:
+  pull_request:
+    branches: [diag/g0-dsp-truepeak-reference-20261202]
+    paths: ["scripts/g0_b24_gauss_preflight.py", ".github/workflows/g0-b24-gauss-preflight.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  patch-preflight:
+    if: github.head_ref == 'diag/g0-b24-gauss-preflight-20261202'
+    runs-on: macos-26
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: [n8.1.3, n8.1.4, n9.1]
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Record environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          { git rev-parse HEAD; git --version; zsh --version; perl -v; python3 --version; sw_vers; } | tee evidence/environment.txt
+      - name: Compare unmodified A1 patch functions on disposable source
+        shell: bash
+        env:
+          TAG: ${{ matrix.tag }}
+        run: |
+          set -euo pipefail
+          python3 scripts/g0_b24_gauss_preflight.py "$TAG" evidence 2>&1 | tee evidence/preflight.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: g0-b24-gauss-${{ matrix.tag }}-${{ github.run_id }}-attempt${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: warn
