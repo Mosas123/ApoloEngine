@@ -2,7 +2,7 @@ name: G0 DSP gain boundary audit
 
 on:
   pull_request:
-    branches: [diag/g0-dsp-gain-boundary-20261201]
+    branches: [diag/g0-dsp-intersample-20261201]
     paths: ["scripts/g0_dsp_gain_boundary.swift", ".github/workflows/g0-dsp-gain-boundary.yml"]
 
 permissions:
