@@ -12,7 +12,12 @@ old = """        // Drop packets the demuxer queued before the seek point.
 new = """        // G0 diagnostic candidate: preserve seek-established timing only
         // for the verified elementary eac3 demuxer and resolved JOC route.
         // All PCM, undecided and container paths retain the previous policy.
-        let demuxer = formatContext.pointee.iformat?.pointee.name.map { String(cString: $0) } ?? ""
+        let demuxer: String
+        if let name = formatContext.pointee.iformat?.pointee.name {
+            demuxer = String(cString: name)
+        } else {
+            demuxer = ""
+        }
         let omitAdditionalFlush = demuxer == "eac3" && passthroughMode == .passthrough
         print("G0_B10_POLICY demuxer=\\(demuxer) omit=\\(omitAdditionalFlush)")
         if !omitAdditionalFlush {
