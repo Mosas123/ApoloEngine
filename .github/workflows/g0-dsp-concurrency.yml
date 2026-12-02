@@ -89,6 +89,21 @@ jobs:
           FLAGS='$(inherited) -D G0_DSP_CONCURRENCY'
           printf '%s\n' "$FLAGS" > evidence/flags.txt
           xcodebuild build-for-testing -scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID" -derivedDataPath .build/IntentData ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO "OTHER_SWIFT_FLAGS=$FLAGS" -enableThreadSanitizer "$TSAN" -configuration Release ENABLE_TESTABILITY=YES -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 300 2>&1 | tee evidence/build.log
+      - name: Verify sanitizer build identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary=$(find .build/IntentData/Build/Products -path '*/ApoloEngineTests.xctest/ApoloEngineTests' -type f | head -1)
+          test -n "$binary"
+          nm -u "$binary" > evidence/test-symbols.txt
+          if [[ "$TSAN" == YES ]]; then
+            grep -E '__tsan_(func_entry|read|write|init)' evidence/test-symbols.txt > evidence/tsan-symbols.txt
+            test -s evidence/tsan-symbols.txt
+          else
+            if grep -E '__tsan_(func_entry|read|write|init)' evidence/test-symbols.txt; then
+              echo "Unexpected sanitizer instrumentation"; exit 1
+            fi
+          fi
       - name: Verify resolved dependency identity
         shell: bash
         run: |
@@ -110,7 +125,7 @@ jobs:
           set -euo pipefail
           ID=$(cat evidence/device.txt)
           export TEST_RUNNER_APOLO_G0_DSP_BLOCK="$BLOCK"
-          xcodebuild test-without-building -scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID" -derivedDataPath .build/IntentData -only-testing:"ApoloEngineTests/G0DSPConcurrencyTests/testSnapshotAndStress" -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 300 -resultBundlePath evidence/dsp-concurrency.xcresult 2>&1 | tee evidence/test.log
+          xcodebuild test-without-building -scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID" -derivedDataPath .build/IntentData -only-testing:"ApoloEngineTests/G0DSPConcurrencyTests/testSnapshotAndStress" -configuration Release -enableThreadSanitizer "$TSAN" -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 300 -resultBundlePath evidence/dsp-concurrency.xcresult 2>&1 | tee evidence/test.log
       - name: Validate coverage and sanitizer diagnostics
         if: always()
         shell: bash
