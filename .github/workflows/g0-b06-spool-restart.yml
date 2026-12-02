@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/g0-b06-spool-restart.yml'
       - 'scripts/g0_b06_spool_restart.swift'
+      - 'scripts/g0_b06_spool_restart_lock.h'
       - 'scripts/g0_b06_spool_restart.py'
 permissions:
   contents: read
@@ -38,7 +39,7 @@ jobs:
           git rev-parse HEAD | tee evidence/head.txt
           swiftc --version | tee evidence/swift.txt
           sw_vers | tee evidence/os.txt
-          swiftc -swift-version 6 scripts/g0_b06_spool_restart.swift -o evidence/spool-restart 2>&1 | tee evidence/build.log
+          swiftc -swift-version 6 -import-objc-header scripts/g0_b06_spool_restart_lock.h scripts/g0_b06_spool_restart.swift -o evidence/spool-restart 2>&1 | tee evidence/build.log
       - name: Controlled process deaths and recovery
         shell: bash
         run: |

@@ -86,7 +86,7 @@ private func run()throws{
     defer{_ = Darwin.close(fd)}
     var leaseInfo=stat()
     try require(Darwin.fstat(fd,&leaseInfo)==0 && safeFile(leaseInfo),"lease-type")
-    if Darwin.flock(fd,LOCK_EX|LOCK_NB) != 0 {
+    if b06_spool_try_exclusive_lock(fd) != 0 {
         if errno==EWOULDBLOCK {emit("busy");Darwin.exit(21)}
         throw Blocked(reason:"lease-lock")
     }
