@@ -106,6 +106,7 @@ if __name__=="__main__":
             row.update(parse(ROOT/r["file"],r["rate"]) if r["file"].endswith(".m4a") else {"unsupported":"ADTS"})
             result.append(row)
             print("G0_AAC_BOX "+json.dumps(row,sort_keys=True,separators=(",",":")))
+        pathlib.Path("aac-duration-boxes.json").write_text(json.dumps(result,indent=2,sort_keys=True)+"\n")
         by={r["name"]:r for r in result}
         assert by["exact44"]["movieScale"]==44100
         for key in ("aligned44","rounded44","rounded48","fullTailRounded44"):
@@ -116,8 +117,7 @@ if __name__=="__main__":
         for parent,child in (("exact44","fullTail44"),("rounded44","fullTailRounded44")):
             a,b=by[parent],by[child]
             assert a["editList"]==b["editList"] and a["tableCount"]==b["tableCount"]
-            assert b["stts"]==[[b["tableCount"],1024]] and b["tableTicks"]>a["tableTicks"]
+            assert b["stts"]==[(b["tableCount"],1024)] and b["tableTicks"]>a["tableTicks"]
             raw={r["name"]:r for r in rows}
             assert raw[parent]["payloadSHA256"]==raw[child]["payloadSHA256"]
             assert raw[parent]["sha256"]!=raw[child]["sha256"]
-        pathlib.Path("aac-duration-boxes.json").write_text(json.dumps(result,indent=2,sort_keys=True)+"\n")
