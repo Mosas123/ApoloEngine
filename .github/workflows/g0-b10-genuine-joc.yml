@@ -129,22 +129,7 @@ jobs:
           PY
           test "$(grep -c '^G0_B10_JOC ' joc-results.txt)" = 36
           test "$(grep -c '^G0_B10_TIME_SUM ' joc-results.txt)" = 18
-          test "$(grep -c '^G0_B10_VECTOR count=20 matches=20
-          if [[ "$rc" != 0 ]]; then exit "$rc"; fi
-      - name: Remove media, test bundles and temporary logs
-        if: always()
-        run: |
-          rm -rf -- Tests/ApoloEngineTests/Fixtures/G0Dolby "$RUNNER_TEMP/apolo-joc-input" "$RUNNER_TEMP/apolo-joc-derived" "$RUNNER_TEMP/apolo-joc-packages"
-          rm -f -- "$RUNNER_TEMP/apolo-joc-test.log"
-      - name: Preserve technical rows only
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: joc-rational-${{ matrix.pin }}-${{ github.run_id }}
-          path: joc-results.txt
-          if-no-files-found: warn
-          retention-days: 14
- joc-results.txt)" = 1
+          test "$(grep -c '^G0_B10_VECTOR count=20 matches=20$' joc-results.txt)" = 1
           if [[ "$rc" != 0 ]]; then exit "$rc"; fi
       - name: Remove media, test bundles and temporary logs
         if: always()
