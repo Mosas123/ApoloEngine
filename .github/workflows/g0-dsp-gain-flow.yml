@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: apolo-b06-disk-spool-${{ github.event.pull_request.number }}
+  group: apolo-dsp-gain-flow-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
@@ -141,6 +141,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: b06-disk-spool-${{ matrix.pin }}-block${{ matrix.block }}-${{ github.run_id }}-attempt${{ github.run_attempt }}
+          name: dsp-gain-flow-${{ matrix.pin }}-block${{ matrix.block }}-${{ github.run_id }}-attempt${{ github.run_attempt }}
           path: evidence/
           if-no-files-found: error
