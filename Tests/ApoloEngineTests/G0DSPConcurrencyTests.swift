@@ -25,7 +25,15 @@ final class G0DSPConcurrencyTests: XCTestCase {
         }
     }
     private static func signal(_ frames:Int)->[Float] {
-        (0..<frames).flatMap { i in [Float(i%7-3)*0.21,Float(i%5-2)*0.13] }
+        var result = [Float]()
+        result.reserveCapacity(frames * 2)
+        for i in 0..<frames {
+            let left: Float = Float(i % 7 - 3) * Float(0.21)
+            let right: Float = Float(i % 5 - 2) * Float(0.13)
+            result.append(left)
+            result.append(right)
+        }
+        return result
     }
     private static func same(_ a:[Float],_ b:[Float])->Bool {
         a.count==b.count && zip(a,b).allSatisfy{$0.0.bitPattern==$0.1.bitPattern}
