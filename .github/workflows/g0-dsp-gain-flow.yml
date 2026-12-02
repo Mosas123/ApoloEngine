@@ -1,0 +1,146 @@
+name: G0 B13 B15.3 ReplayGain flow
+
+on:
+  pull_request:
+    branches: [diag/g0-dsp-gain-boundary-20261201]
+    paths:
+      - '.github/workflows/g0-dsp-gain-flow.yml'
+      - 'Tests/ApoloEngineTests/G0GainFlowTests.swift'
+      - 'scripts/g0_dsp_gain_flow.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apolo-dsp-gain-flow-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  fixtures:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate shared synthetic tagged audio
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          mkdir fixtures
+          cd fixtures
+          ffmpeg -version > generator.txt
+          for name in tagged plain extreme; do
+            tags=()
+            if [[ "$name" == tagged ]]; then tags=(-metadata 'replaygain_track_gain=+6.00 dB'); fi
+            if [[ "$name" == extreme ]]; then tags=(-metadata 'replaygain_track_gain=+800.00 dB'); fi
+            ffmpeg -nostdin -v error -f lavfi -i 'aevalsrc=0.125|0:s=48000:d=2' -c:a flac -sample_fmt s16 "${tags[@]}" "$name.flac"
+          done
+          ffmpeg -nostdin -v error -f lavfi -i 'aevalsrc=0.125|0:s=48000:d=2' -c:a alac -movflags use_metadata_tags -metadata 'replaygain_track_gain=-6.00 dB' native.m4a
+          sha256sum *.flac *.m4a > SHA256SUMS
+          for file in *.flac *.m4a; do ffprobe -v error -show_format -show_streams -of json "$file" > "$file.json"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gain-flow-fixtures
+          path: fixtures/
+  intent:
+    needs: fixtures
+    if: github.head_ref == 'diag/g0-dsp-gain-flow-20261201'
+    runs-on: macos-26
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        block: [1, 2]
+        pin: [baseline, a1]
+      max-parallel: 8
+    env:
+      BLOCK: ${{ matrix.block }}
+      PIN: ${{ matrix.pin }}
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: gain-flow-fixtures
+          path: fixtures
+      - uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: '26.6'
+      - name: Build runner-only trace overlay and diagnostic tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          (cd fixtures && shasum -a 256 -c SHA256SUMS)
+          cp fixtures/SHA256SUMS fixtures/*.json fixtures/generator.txt evidence/
+          python3 scripts/g0_dsp_gain_flow.py overlay
+          python3 scripts/g0_select_dependency.py "$PIN"
+          if [[ "$PIN" == baseline ]]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          p=Path("Package.swift")
+          s=p.read_text()
+          old='branch: "apolo-union"'
+          assert s.count(old)==1
+          p.write_text(s.replace(old,'revision: "c12701ebf9b51fab0940948dd630c22f041fcfe9"'))
+          PY
+          fi
+          git diff -- Sources/ApoloEngine Package.swift > evidence/overlay.patch
+          git rev-parse HEAD > evidence/overlay-head.txt
+          xcodebuild -version | tee evidence/xcode.txt
+          git rev-parse HEAD | tee evidence/head.txt
+          xcrun simctl list devices available -j > evidence/devices.json
+          python3 - <<'PY'
+          import json
+          d=json.load(open("evidence/devices.json"))["devices"]
+          candidates=[(runtime,x) for runtime,devices in d.items() for x in devices if x["name"].startswith("iPhone") and x.get("isAvailable")]
+          assert candidates
+          runtime,device=sorted(candidates,key=lambda pair:(pair[0],pair[1]["name"]),reverse=True)[0]
+          open("evidence/device.txt","w").write(device["udid"])
+          print(runtime,device["name"],device["udid"])
+          PY
+          ID=$(cat evidence/device.txt)
+          xcrun simctl boot "$ID" || true
+          xcrun simctl bootstatus "$ID" -b
+          FLAGS='$(inherited) -D G0_GAIN_FLOW'
+          printf '%s\n' "$FLAGS" > evidence/flags.txt
+          xcodebuild build-for-testing -scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID" -derivedDataPath .build/IntentData ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO "OTHER_SWIFT_FLAGS=$FLAGS" -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 300 2>&1 | tee evidence/build.log
+      - name: Verify resolved dependency identity
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json,os,pathlib,subprocess
+          expected={"baseline":"c12701ebf9b51fab0940948dd630c22f041fcfe9","a1":"0760ac161498ced0c63d6057abf52cd3432c5086"}[os.environ["PIN"]]
+          root=pathlib.Path(".build/IntentData/SourcePackages/checkouts")
+          actual={}
+          for path in root.iterdir():
+              if path.is_dir():
+                  actual[path.name]=subprocess.check_output(["git","-C",str(path),"rev-parse","HEAD"],text=True).strip()
+          print(actual)
+          pathlib.Path("evidence/dependency.json").write_text(json.dumps({"expected":expected,"actual":actual},indent=2))
+          assert list(actual.values()).count(expected)==1
+          PY
+      - name: Probe and observe three playback loads
+        shell: bash
+        run: |
+          set -euo pipefail
+          ID=$(cat evidence/device.txt)
+          export TEST_RUNNER_APOLO_G0_GAIN_BLOCK="$BLOCK"
+          names=(tagged.flac plain.flac native.m4a extreme.flac)
+          for i in 0 1 2 3; do
+            export "TEST_RUNNER_APOLO_G0_GAIN_FIXTURE_$i=$(base64 -i "fixtures/${names[$i]}" | tr -d '\n')"
+          done
+          xcodebuild test-without-building -scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID" -derivedDataPath .build/IntentData -only-testing:"ApoloEngineTests/G0GainFlowTests/testPropagation" -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 300 -resultBundlePath evidence/gain-flow.xcresult 2>&1 | tee evidence/test.log
+      - name: Validate observed route and PCM
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/g0_dsp_gain_flow.py validate | tee evidence/validation.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dsp-gain-flow-${{ matrix.pin }}-block${{ matrix.block }}-${{ github.run_id }}-attempt${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
