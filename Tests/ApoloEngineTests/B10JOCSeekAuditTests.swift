@@ -255,7 +255,7 @@ final class B10JOCSeekAuditTests: XCTestCase {
                     count+=1
                 }
                 if drain && !eof {eof=try d.readNextBuffer()==nil}
-            } catch {error=String(describing:error).replacingOccurrences(of:" ",with:"_")}
+            } catch let caught {error=String(describing:caught).replacingOccurrences(of:" ",with:"_")}
             let ok=error=="none" && expected==ideal && count==n && exact==n && (!drain || eof)
             print("G0_B10_COLD ext=\(ext) phase=\(phase) expectedOrdinal=\(expected) idealOrdinal=\(ideal) expectedCount=\(n) count=\(count) payload=\(payload) time=\(time) exact=\(exact) first=\(actual) formatID=\(formatID) eof=\(eof) error=\(error) ok=\(ok)")
         }
