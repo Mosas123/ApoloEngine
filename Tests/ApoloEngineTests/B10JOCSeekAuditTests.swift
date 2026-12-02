@@ -217,6 +217,50 @@ final class B10JOCSeekAuditTests: XCTestCase {
         }
     }
 
+
+    // New scope: seek immediately after open, before any route-confirming read.
+    // Do not assert an unproven fix. Retain every scenario and its failures.
+    func testColdEC3() throws { try cold(refs[0],"ec3") }
+    func testColdMP4() throws { try cold(refs[0],"mp4") }
+    func testColdTS() throws { try cold(refs[0],"ts") }
+
+    private func cold(_ ref: Ref, _ ext: String) throws {
+        let s = try source(ref,ext)
+        let first = s.packets[0].tick90k
+        let last = s.packets[s.packets.count-1].tick90k
+        for (phase,target,drain) in [("origin",first,false),("forward",first+789930,false),("tail",last-7200,true)] {
+            let d = try decoder(s,offset:0)
+            defer { d.close() }
+            let seconds = Double(target)/90000
+            let raw = Int64(seconds/(Double(s.num)/Double(s.den)))
+            let expected = s.packets.firstIndex { $0.rawTick >= raw } ?? s.packets.count
+            let ideal = s.packets.firstIndex { $0.tick90k >= target } ?? s.packets.count
+            let n = min(6,s.packets.count-expected)
+            var count=0, payload=0, time=0, exact=0
+            var eof=false, error="none", actual="none", formatID="none"
+            do {
+                try d.seek(to:seconds)
+                while count<n {
+                    guard let sample=try d.readNextBuffer() else { eof=true;break }
+                    if let fmt=CMSampleBufferGetFormatDescription(sample),
+                       let asbd=CMAudioFormatDescriptionGetStreamBasicDescription(fmt) {
+                        formatID=String(asbd.pointee.mFormatID)
+                    }
+                    let o=try observation(sample,ref)
+                    if count==0 {actual=String(o.tick)}
+                    let p=s.packets[expected+count]
+                    if o.digest==p.digest && o.size==p.size {payload+=1}
+                    if o.tick==p.tick90k {time+=1}
+                    if matches(o,p,0) {exact+=1}
+                    count+=1
+                }
+                if drain && !eof {eof=try d.readNextBuffer()==nil}
+            } catch {error=String(describing:error).replacingOccurrences(of:" ",with:"_")}
+            let ok=error=="none" && expected==ideal && count==n && exact==n && (!drain || eof)
+            print("G0_B10_COLD ext=\(ext) phase=\(phase) expectedOrdinal=\(expected) idealOrdinal=\(ideal) expectedCount=\(n) count=\(count) payload=\(payload) time=\(time) exact=\(exact) first=\(actual) formatID=\(formatID) eof=\(eof) error=\(error) ok=\(ok)")
+        }
+    }
+
     private func compose(_ extA: String, _ extB: String) throws {
         let a = try source(refs[0], extA)
         let b = try source(refs[2], extB)
