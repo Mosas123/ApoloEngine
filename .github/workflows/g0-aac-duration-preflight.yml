@@ -98,17 +98,16 @@ jobs:
               return {r["name"]:r for r in rows}
           a,b=load("baseline"),load("a1")
           assert set(a)==set(b)==set(boxes)==set(manifest)
+          failures=[]
           for name in sorted(a):
               x,y=a[name],b[name]
               box=boxes[name]
-              assert x["sha256"]==y["sha256"]==manifest[name]["sha256"]
+              if not x["sha256"]==y["sha256"]==manifest[name]["sha256"]: failures.append((name,"identity"))
               for row in (x,y):
                   if row["candidate"]!="none":
-                      assert box.get("represented")==int(row["candidate"])
-                      assert box.get("initialTrim")==int(row["skip"])
-                      assert box.get("tableCount")==int(row["tableCount"])
-                      assert box.get("available") is not None and box["available"]>=int(row["candidate"])
+                      if not (box.get("represented")==int(row["candidate"]) and box.get("initialTrim")==int(row["skip"]) and box.get("tableCount")==int(row["tableCount"]) and box.get("available") is not None and box["available"]>=int(row["candidate"])): failures.append((name,"independent table mismatch",row["candidate"]))
               print("G0_AAC_PAIR name="+name+" sha256="+x["sha256"]+" baseline="+x["candidate"]+" a1="+y["candidate"]+" baselineTail="+x["tailDuration"]+" a1Tail="+y["tailDuration"]+" represented="+str(box.get("represented"))+" tableAvailable="+str(box.get("available")))
+          assert not failures, failures
           PY
           test "$failed" = 0
       - name: Clean temporary test media and builds
