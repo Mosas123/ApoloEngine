@@ -1,11 +1,11 @@
-name: G0 B04 AAC duration metadata preflight
+name: G0 B04 AAC identical inputs and container tables
 on:
   pull_request:
-    branches: [main]
+    branches: [diag/g0-aac-duration-preflight-20261202]
     paths:
       - '.github/workflows/g0-aac-duration-preflight.yml'
       - 'Tests/ApoloEngineTests/G0AACDurationPreflightTests.swift'
-      - 'scripts/g0_aac_duration_preflight.py'
+      - 'scripts/g0_aac_duration_boxes.py'
 permissions:
   contents: read
 concurrency:
@@ -13,15 +13,10 @@ concurrency:
   cancel-in-progress: true
 jobs:
   paired:
-    if: github.head_ref == 'diag/g0-aac-duration-preflight-20261202' && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.head_ref == 'diag/g0-aac-duration-identical-20261202' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: macos-26
-    timeout-minutes: 55
-    strategy:
-      fail-fast: false
-      matrix:
-        pin: [baseline, a1]
+    timeout-minutes: 100
     env:
-      PIN: ${{ matrix.pin }}
       TEST_RUNNER_APOLO_G0_AAC_DURATION_PREFLIGHT: '1'
     steps:
       - uses: actions/checkout@v6.0.2
@@ -38,9 +33,15 @@ jobs:
           ffmpeg -version | tee aac-duration-generator.txt
           command -v ffprobe
           python3 scripts/g0_aac_duration_preflight.py
-      - name: Select immutable dependency in runner only
+          python3 scripts/g0_aac_duration_boxes.py
+      - name: Compare both pins sequentially on identical bytes
         run: |
           set -euo pipefail
+          failed=0
+          for PIN in baseline a1; do
+          export PIN
+          python3 scripts/g0_aac_duration_boxes.py verify
+          git restore -- Package.swift
           python3 - <<'PY'
           import os, pathlib
           p = pathlib.Path("Package.swift")
@@ -56,11 +57,8 @@ jobs:
           p.write_text(s)
           PY
           git diff -- Package.swift
-      - name: Run metadata preflight and full demux reference
-        run: |
-          set -euo pipefail
           ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["name"].startswith("iPhone")))')
-          deps="$RUNNER_TEMP/apolo-aac-packages"
+          deps="$RUNNER_TEMP/apolo-aac-packages-$PIN"
           xcodebuild -resolvePackageDependencies -scheme ApoloEngine -clonedSourcePackagesDirPath "$deps"
           python3 - "$deps" <<'PY'
           import os, pathlib, subprocess, sys
@@ -74,34 +72,59 @@ jobs:
           PY
           rc=0
           xcodebuild test -scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID" \
-            -derivedDataPath "$RUNNER_TEMP/apolo-aac-derived" \
+            -derivedDataPath "$RUNNER_TEMP/apolo-aac-derived-$PIN" \
             -clonedSourcePackagesDirPath "$deps" -disableAutomaticPackageResolution \
             -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO \
             -only-testing:ApoloEngineTests/G0AACDurationPreflightTests \
-            2>&1 | tee "$RUNNER_TEMP/apolo-aac-test.log" || rc=$?
+            2>&1 | tee "$RUNNER_TEMP/apolo-aac-test-$PIN.log" || rc=$?
           python3 - <<'PY'
           import os,pathlib,re
-          p=pathlib.Path(os.environ["RUNNER_TEMP"])/"apolo-aac-test.log"
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])/("apolo-aac-test-"+os.environ["PIN"]+".log")
           ansi=re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-          rows=[s for line in p.read_text(errors="replace").splitlines() if (s:=ansi.sub("",line)).startswith("G0_AAC_PREFLIGHT name=")]
-          pathlib.Path("aac-duration-results.txt").write_text("\n".join(rows)+"\n")
+          rows=[s for line in p.read_text(errors="replace").splitlines() if (s:=ansi.sub("",line)).startswith("G0_AAC_PREFLIGHT sha256=")]
+          pathlib.Path("aac-duration-results-"+os.environ["PIN"]+".txt").write_text("\n".join(rows)+"\n")
           assert len(rows)==12, len(rows)
-          assert len({s.split()[1] for s in rows})==12
+          assert len({next(x for x in s.split() if x.startswith("name=")) for s in rows})==12
+          assert "G0_AAC_ASC vectors=14" in p.read_text()
           PY
-          exit "$rc"
+          if [ "$rc" != 0 ]; then failed=1; fi
+          done
+          python3 - <<'PY'
+          import json,pathlib
+          boxes={x["name"]:x for x in json.loads(pathlib.Path("aac-duration-boxes.json").read_text())}
+          manifest={x["name"]:x for x in json.loads(pathlib.Path("aac-duration-manifest.json").read_text())}
+          def load(pin):
+              rows=[dict(v.split("=",1) for v in s.split()[1:]) for s in pathlib.Path("aac-duration-results-"+pin+".txt").read_text().splitlines()]
+              return {r["name"]:r for r in rows}
+          a,b=load("baseline"),load("a1")
+          assert set(a)==set(b)==set(boxes)==set(manifest)
+          for name in sorted(a):
+              x,y=a[name],b[name]
+              box=boxes[name]
+              assert x["sha256"]==y["sha256"]==manifest[name]["sha256"]
+              for row in (x,y):
+                  if row["candidate"]!="none":
+                      assert box.get("represented")==int(row["candidate"])
+                      assert box.get("initialTrim")==int(row["skip"])
+                      assert box.get("tableCount")==int(row["tableCount"])
+                      assert box.get("available") is not None and box["available"]>=int(row["candidate"])
+              print("G0_AAC_PAIR name="+name+" sha256="+x["sha256"]+" baseline="+x["candidate"]+" a1="+y["candidate"]+" baselineTail="+x["tailDuration"]+" a1Tail="+y["tailDuration"]+" represented="+str(box.get("represented"))+" tableAvailable="+str(box.get("available")))
+          PY
+          test "$failed" = 0
       - name: Clean temporary test media and builds
         if: always()
         run: |
-          rm -rf -- Tests/ApoloEngineTests/Fixtures/G0AACDuration "$RUNNER_TEMP/apolo-aac-derived" "$RUNNER_TEMP/apolo-aac-packages"
-          rm -f -- "$RUNNER_TEMP/apolo-aac-test.log"
+          rm -rf -- Tests/ApoloEngineTests/Fixtures/G0AACDuration "$RUNNER_TEMP"/apolo-aac-derived-* "$RUNNER_TEMP"/apolo-aac-packages-*
+          rm -f -- "$RUNNER_TEMP"/apolo-aac-test-*.log
       - name: Preserve technical results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: aac-duration-${{ matrix.pin }}-${{ github.run_id }}
+          name: aac-identical-${{ github.run_id }}
           path: |
-            aac-duration-results.txt
+            aac-duration-results-*.txt
             aac-duration-manifest.json
+            aac-duration-boxes.json
             aac-duration-generator.txt
           if-no-files-found: warn
           retention-days: 14
