@@ -45,33 +45,67 @@ def one(data,start,end,tag):
 def payload(data):
     a,b=one(data,0,len(data),b"mdat")
     return hashlib.sha256(data[a:b]).hexdigest()
-for base,name in [("exact44","fullTail44"),("rounded44","fullTailRounded44")]:
-    original=next(r for r in manifest if r["name"]==base)
-    data=bytearray((dest/original["file"]).read_bytes())
-    before=bytes(data)
-    a,b=one(data,0,len(data),b"moov")
-    a,b=one(data,a,b,b"trak")
-    a,b=one(data,a,b,b"mdia")
-    md,_=one(data,a,b,b"mdhd")
-    a,b=one(data,a,b,b"minf")
-    a,b=one(data,a,b,b"stbl")
-    st,end=one(data,a,b,b"stts")
+def rewrite_tail(data, desired):
+    # Rewrite only timing boxes; if stts needs a second entry, resize the
+    # containing moov hierarchy. Our generator writes moov after mdat,
+    # so media offsets remain unchanged. Reject any other layout.
+    source=bytes(data)
+    moov=one(data,0,len(data),b"moov")
+    mdat=one(data,0,len(data),b"mdat")
+    assert mdat[1]<=moov[0]-8 and moov[1]==len(data)
+    track=one(data,*moov,b"trak")
+    mdia=one(data,*track,b"mdia")
+    md,_=one(data,*mdia,b"mdhd")
+    minf=one(data,*mdia,b"minf")
+    stbl=one(data,*minf,b"stbl")
+    st,end=one(data,*stbl,b"stts")
     entries=struct.unpack_from(">I",data,st+4)[0]
-    assert entries>=2 and end==st+8+entries*8
-    count,delta=struct.unpack_from(">II",data,end-8)
-    assert count==1 and 0<delta<1024
-    extend=1024-delta
-    struct.pack_into(">I",data,end-4,1024)
+    assert entries in (1,2) and end==st+8+entries*8
+    old=[struct.unpack_from(">II",data,st+8+8*i) for i in range(entries)]
+    count=sum(n for n,d in old)
+    assert count>1 and all(n>0 and 0<d<=1024 for n,d in old)
+    assert all(d==1024 for n,d in old[:-1])
+    assert entries==1 and old[0][1]==1024 or entries==2 and old[-1][0]==1
+    assert 0<desired<=1024
+    new=[(count,1024)] if desired==1024 else [(count-1,1024),(1,desired)]
+    oldduration=sum(n*d for n,d in old)
+    newduration=sum(n*d for n,d in new)
     assert data[md]==0
-    duration=struct.unpack_from(">I",data,md+16)[0]
-    struct.pack_into(">I",data,md+16,duration+extend)
-    assert len(data)==len(before) and payload(data)==payload(before)
-    assert all(a==b or (end-4<=i<end or md+16<=i<md+20) for i,(a,b) in enumerate(zip(before,data)))
-    out=dest/(name+".m4a")
+    oldmdhd=struct.unpack_from(">I",data,md+16)[0]
+    body=data[st:st+4]+struct.pack(">I",len(new))+b"".join(struct.pack(">II",n,d) for n,d in new)
+    replacement=struct.pack(">I4s",len(body)+8,b"stts")+body
+    shift=len(replacement)-(end-(st-8))
+    out=bytearray(data)
+    struct.pack_into(">I",out,md+16,newduration)
+    for start,_ in (moov,track,mdia,minf,stbl):
+        size=struct.unpack_from(">I",out,start-8)[0]
+        struct.pack_into(">I",out,start-8,size+shift)
+    out[st-8:end]=replacement
+    assert payload(out)==payload(source)
+    assert out[:moov[0]-8]==source[:moov[0]-8]
+    return out,dict(oldSTTS=old,newSTTS=new,oldMediaDuration=oldmdhd,newMediaDuration=newduration,tableDelta=newduration-oldduration,moovResize=shift)
+
+def refresh(row,out,data):
     out.write_bytes(data)
     meta=json.loads(subprocess.check_output(["ffprobe","-v","error","-select_streams","a:0","-show_streams","-show_packets","-of","json",str(out)],timeout=60))
-    row=dict(original,name=name,file=out.name,sha256=hashlib.sha256(data).hexdigest(),stream=meta["streams"][0],packetCount=len(meta["packets"]),first=meta["packets"][0],last=meta["packets"][-1],mutation={"parent":base,"parentSHA256":original["sha256"],"payloadSHA256":payload(data),"tailBefore":delta,"tailAfter":1024,"mediaDurationDelta":extend})
-    assert row["packetCount"]==original["packetCount"]
+    assert len(meta["packets"])==row["packetCount"]
+    return dict(row,file=out.name,sha256=hashlib.sha256(data).hexdigest(),stream=meta["streams"][0],first=meta["packets"][0],last=meta["packets"][-1])
+for base,name in [("exact44","fullTail44"),("rounded44","fullTailRounded44")]:
+    index=next(i for i,r in enumerate(manifest) if r["name"]==base)
+    original=manifest[index]
+    out=dest/original["file"]
+    native=out.read_bytes()
+    short=(original["sourceFrames"]+1024)%1024
+    assert short>0
+    normalized,change=rewrite_tail(native,short)
+    if normalized!=native:
+        original=refresh(original,out,normalized)
+        original["normalizedFrom"]={"sha256":manifest[index]["sha256"],"change":change,"nativeStream":manifest[index]["stream"],"nativeLast":manifest[index]["last"]}
+        manifest[index]=original
+    full,change=rewrite_tail(normalized,1024)
+    assert bytes(full)!=bytes(normalized)
+    row=refresh(dict(original,name=name),dest/(name+".m4a"),full)
+    row["mutation"]={"parent":base,"parentSHA256":original["sha256"],"payloadSHA256":payload(full),"change":change}
     manifest.append(row)
 for r in manifest:
     r["payloadSHA256"]=payload((dest/r["file"]).read_bytes())
