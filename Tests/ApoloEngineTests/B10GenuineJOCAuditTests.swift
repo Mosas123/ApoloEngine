@@ -5,6 +5,7 @@ import Foundation
 import XCTest
 import AetherLibavcodec
 import AetherLibavformat
+import AetherLibavutil
 @testable import ApoloEngine
 
 // No media in Git: the opt-in runner uses the official, hash-pinned kit.
