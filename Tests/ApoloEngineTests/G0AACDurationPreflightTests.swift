@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import XCTest
 import AetherLibavcodec
 import AetherLibavformat
@@ -26,6 +27,8 @@ final class G0AACDurationPreflightTests: XCTestCase {
         let name: String
         let rate: Int32
         let profile: Int32
+        let channels: Int32
+        let asc: Data
         let num: Int32
         let den: Int32
         let start: Int64
@@ -68,7 +71,12 @@ final class G0AACDurationPreflightTests: XCTestCase {
         guard par.codec_id == AV_CODEC_ID_AAC else { throw ApoloError.unsupportedFormat }
         var name = "unknown"
         if let p = c.pointee.iformat?.pointee.name { name = String(cString: p) }
+        let asc: Data
+        if let ptr = par.extradata, par.extradata_size > 0, par.extradata_size <= 64 {
+            asc = Data(bytes: ptr, count: Int(par.extradata_size))
+        } else { asc = Data() }
         return Meta(name: name, rate: par.sample_rate, profile: par.profile,
+                    channels: par.ch_layout.nb_channels, asc: asc,
                     num: s.time_base.num, den: s.time_base.den, start: s.start_time,
                     duration: s.duration, frames: s.nb_frames)
     }
@@ -103,11 +111,54 @@ final class G0AACDurationPreflightTests: XCTestCase {
         guard !o1,!o2,y % Int64(m.den) == 0 else {return nil}
         return y/Int64(m.den)
     }
+    // Narrow ASC subset: AAC-LC, explicit table frequency, mono/stereo,
+    // 1024-frame GASpecificConfig, no dependencies/extensions except
+    // the standard sync extension explicitly signalling SBR absent.
+    private func lcASC(_ data: Data, rate: Int32, channels: Int32) -> Bool {
+        let bytes = Array(data)
+        var at = 0
+        func bits(_ n: Int) -> Int? {
+            guard at + n <= bytes.count * 8 else { return nil }
+            var v = 0
+            for _ in 0..<n {
+                v = (v << 1) | Int((bytes[at / 8] >> (7 - at % 8)) & 1)
+                at += 1
+            }
+            return v
+        }
+        guard bits(5) == 2, let freq = bits(4),
+              freq == (rate == 44100 ? 4 : rate == 48000 ? 3 : -1),
+              channels == 1 || channels == 2, bits(4) == Int(channels),
+              bits(1) == 0, bits(1) == 0, bits(1) == 0 else { return false }
+        if at == bytes.count * 8 { return true }
+        guard bits(11) == 0x2b7, bits(5) == 5, bits(1) == 0 else { return false }
+        guard bytes.count * 8 - at < 8 else { return false }
+        while at < bytes.count * 8 { if bits(1) != 0 { return false } }
+        return true
+    }
+
+    func testASCGuard() {
+        XCTAssertTrue(lcASC(Data([0x12,0x10]),rate:44100,channels:2))
+        XCTAssertTrue(lcASC(Data([0x12,0x08]),rate:44100,channels:1))
+        XCTAssertTrue(lcASC(Data([0x11,0x90]),rate:48000,channels:2))
+        XCTAssertTrue(lcASC(Data([0x12,0x10,0x56,0xe5,0x00]),rate:44100,channels:2))
+        let invalid: [[UInt8]] = [[0x12],[0x2a,0x10],[0x12,0x14],[0x12,0x12],[0x12,0x11],[0x12,0x10,0x56,0xe5,0x80],[0x12,0x10,0],[0x12,0x00]]
+        for bytes in invalid {
+            XCTAssertFalse(lcASC(Data(bytes),rate:44100,channels:2))
+        }
+        XCTAssertFalse(lcASC(Data([0x12,0x10]),rate:48000,channels:2))
+        XCTAssertFalse(lcASC(Data([0x12,0x10]),rate:44100,channels:1))
+        print("G0_AAC_ASC vectors=14")
+    }
+
     private func audit(_ name: String, _ ext: String, _ sourceFrames: Int64) throws {
         let url = try XCTUnwrap(Bundle.module.url(forResource:name,withExtension:ext,subdirectory:"Fixtures/G0AACDuration"))
         let (c,idx) = try open(url,probe:false)
         defer { close(c) }
         let m = try meta(c,idx)
+        let ascOK = lcASC(m.asc,rate:m.rate,channels:m.channels)
+        let fileHash = SHA256.hash(data:try Data(contentsOf:url)).map{String(format:"%02x",$0)}.joined()
+        let ascHex = m.asc.map{String(format:"%02x",$0)}.joined()
         var storage = av_packet_alloc()
         defer { av_packet_free(&storage) }
         let p = try XCTUnwrap(storage)
@@ -131,7 +182,7 @@ final class G0AACDurationPreflightTests: XCTestCase {
         // Require AAC LC, sample-aligned timebase, explicit initial skip, positive
         // table count and actual terminal packet verified within bounded reads.
         var candidate: Int64? = nil
-        if m.name.split(separator:",").contains("mov"),m.profile == 1,
+        if m.name.split(separator:",").contains("mov"),ascOK,(m.profile == 1 || m.profile == -99),
            (m.rate == 44100 || m.rate == 48000),m.start == 0,
            m.frames > 1, m.frames <= 1_000_000, eof,
            let f = first,let t = tail,
@@ -175,7 +226,8 @@ final class G0AACDurationPreflightTests: XCTestCase {
         let candidateRefMatch=candidate != nil && candidate == refDuration
         let sourceMatch=candidate == sourceFrames
         func val(_ x:Int64?) -> String { x.map{String($0)} ?? "none" }
-        print("G0_AAC_PREFLIGHT name=\(name) demux=\(m.name) rate=\(m.rate) profile=\(m.profile) tb=\(m.num)/\(m.den) start=\(m.start) duration=\(m.duration) tableCount=\(m.frames) firstPTS=\(val(first?.pts)) skip=\(first?.skip ?? 0) tailPTS=\(val(tail?.pts)) tailDuration=\(val(tail?.duration)) seekCode=\(seekCode) calls=\(calls) eof=\(eof) candidate=\(val(candidate)) refCount=\(count) refCalls=\(rcalls) refEOF=\(referenceEOF) continuous=\(continuous) refDuration=\(val(refDuration)) refLastPTS=\(refLast.pts) refLastDuration=\(refLast.duration) terminalMatch=\(terminalMatch) candidateRefMatch=\(candidateRefMatch) sourceFrames=\(sourceFrames) sourceMatch=\(sourceMatch)")
+        print("G0_AAC_PREFLIGHT sha256=\(fileHash) asc=\(ascHex.isEmpty ? "none" : ascHex) ascOK=\(ascOK) channels=\(m.channels) name=\(name) demux=\(m.name) rate=\(m.rate) profile=\(m.profile) tb=\(m.num)/\(m.den) start=\(m.start) duration=\(m.duration) tableCount=\(m.frames) firstPTS=\(val(first?.pts)) skip=\(first?.skip ?? 0) tailPTS=\(val(tail?.pts)) tailDuration=\(val(tail?.duration)) seekCode=\(seekCode) calls=\(calls) eof=\(eof) candidate=\(val(candidate)) refCount=\(count) refCalls=\(rcalls) refEOF=\(referenceEOF) continuous=\(continuous) refDuration=\(val(refDuration)) refLastPTS=\(refLast.pts) refLastDuration=\(refLast.duration) terminalMatch=\(terminalMatch) candidateRefMatch=\(candidateRefMatch) sourceFrames=\(sourceFrames) sourceMatch=\(sourceMatch)")
+        if ["noEdit","fragmented","adts"].contains(name) { XCTAssertNil(candidate) }
         XCTAssertLessThanOrEqual(calls,16)
         XCTAssertTrue(referenceEOF)
         XCTAssertGreaterThan(count,0)
