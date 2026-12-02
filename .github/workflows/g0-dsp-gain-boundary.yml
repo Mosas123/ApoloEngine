@@ -1,0 +1,54 @@
+name: G0 DSP gain boundary audit
+
+on:
+  pull_request:
+    branches: [diag/g0-dsp-gain-boundary-20261201]
+    paths: ["scripts/g0_dsp_gain_boundary.swift", ".github/workflows/g0-dsp-gain-boundary.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  analytic:
+    if: github.head_ref == 'diag/g0-dsp-gain-boundary-20261201'
+    runs-on: macos-26
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        block: [1, 2]
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: '26.6'
+      - name: Compile actual unchanged DSP
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          { git rev-parse HEAD; swift --version; git hash-object Sources/ApoloEngine/AudioProcessing.swift; } | tee evidence/environment.txt
+          test "$(git hash-object Sources/ApoloEngine/AudioProcessing.swift)" = d5704f5b3014154ead845f7fe9fee76350c6d284
+          swiftc -swift-version 6 -O Sources/ApoloEngine/AudioProcessing.swift scripts/g0_dsp_gain_boundary.swift -o evidence/gain-boundary 2>&1 | tee evidence/build.log
+      - name: Gain conversion boundary characterization
+        shell: bash
+        env:
+          BLOCK: ${{ matrix.block }}
+        run: |
+          set -euo pipefail
+          evidence/gain-boundary | tee evidence/test.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: g0-dsp-gain-boundary-${{ matrix.block }}-${{ github.run_id }}-attempt${{ github.run_attempt }}
+          path: evidence/*.txt
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: g0-dsp-gain-boundary-logs-${{ matrix.block }}-${{ github.run_id }}-attempt${{ github.run_attempt }}
+          path: evidence/*.log
+          if-no-files-found: warn
