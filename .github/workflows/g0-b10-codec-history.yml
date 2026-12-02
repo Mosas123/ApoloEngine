@@ -1,0 +1,146 @@
+name: G0 B10 E-AC3 codec history isolation
+on:
+  pull_request:
+    branches: [diag/g0-b10-ec3-cold-pcm-20261202]
+    paths:
+      - '.github/workflows/g0-b10-codec-history.yml'
+      - 'Tests/ApoloEngineTests/B10EC3CodecHistoryTests.swift'
+permissions:
+  contents: read
+concurrency:
+  group: apolo-b10-codec-history-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  paired:
+    if: github.head_ref == 'diag/g0-b10-ec3-codec-history-20261202' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: macos-26
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        pin: [baseline, a1]
+    env:
+      PIN: ${{ matrix.pin }}
+      TEST_RUNNER_APOLO_G0_B10_CODEC_HISTORY: '1'
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: '26.6'
+      - name: Obtain official kit directly into disposable runner (no media artifacts)
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/apolo-joc-input"
+          dest="Tests/ApoloEngineTests/Fixtures/G0Dolby"
+          mkdir -m 700 "$work" "$dest"
+          base=https://ott.dolby.com/OnDelKits/EC-3_Online_Delivery_Kit_1.6/Test_Signals
+          curl --fail --silent --show-error --proto '=https' --max-time 180 --max-filesize 50000000 "$base/elementary_streams/Audio.zip" -o "$work/ec3.zip"
+          python3 - "$work" "$dest" <<'PY'
+          import hashlib, pathlib, sys, zipfile
+          work, dest = map(pathlib.Path, sys.argv[1:])
+          expected = {
+              "ec3": "3cd7f045386b3417e29b3ed314b0c7e09b75d0555349f7ecc70dda064f6ed9b3",
+          }
+          names = {
+              "Audio_ID_2ch_128kbps_ddp",
+              "Audio_ID_6ch_256kbps_ddp",
+          }
+          for ext, sha in expected.items():
+              archive = work / (ext + ".zip")
+              with archive.open("rb") as stream:
+                  digest = hashlib.file_digest(stream, "sha256").hexdigest()
+              assert digest == sha, f"Official ZIP identity differs: {ext}, {digest}"
+              with zipfile.ZipFile(archive) as z:
+                  assert len(z.infolist()) == 15 and z.testzip() is None
+                  for name in sorted(names):
+                      filename = f"{name}.{ext}"
+                      item = z.getinfo("Audio/" + filename)
+                      assert 0 < item.file_size <= 40_000_000
+                      # Explicit allowed output names; never extract arbitrary paths.
+                      (dest / filename).write_bytes(z.read(item))
+              archive.unlink()
+              print(f"Verified {ext}: {digest}, 2 conventional controls")
+          assert len(list(dest.iterdir())) == 2
+          PY
+      - name: Select immutable dependency in runner only
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib
+          p = pathlib.Path("Package.swift")
+          s = p.read_text()
+          old = 'branch: "apolo-union"'
+          assert s.count(old) == 1
+          if os.environ["PIN"] == "baseline":
+              s = s.replace(old, 'revision: "c12701ebf9b51fab0940948dd630c22f041fcfe9"')
+          else:
+              assert s.count('Mosas123/FFmpegBuild') == 1
+              s = s.replace(old, 'revision: "0760ac161498ced0c63d6057abf52cd3432c5086"')
+              s = s.replace('Mosas123/FFmpegBuild', 'Mosas123/ApoloFFmpeg').replace('package: "FFmpegBuild"', 'package: "ApoloFFmpeg"')
+          p.write_text(s)
+          PY
+          git diff -- Package.swift
+      - name: Isolate codec history without seek or processing
+        run: |
+          set -euo pipefail
+          ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["name"].startswith("iPhone")))')
+          deps="$RUNNER_TEMP/apolo-joc-packages"
+          xcodebuild -resolvePackageDependencies -scheme ApoloEngine -clonedSourcePackagesDirPath "$deps"
+          python3 - "$deps" <<'PY'
+          import os, pathlib, subprocess, sys
+          expected = {"baseline":"c12701ebf9b51fab0940948dd630c22f041fcfe9", "a1":"0760ac161498ced0c63d6057abf52cd3432c5086"}[os.environ["PIN"]]
+          root = pathlib.Path(sys.argv[1]) / "checkouts"
+          matches = [p for p in root.iterdir() if p.name.lower() in ("ffmpegbuild","apoloffmpeg")]
+          assert len(matches) == 1, matches
+          got = subprocess.check_output(["git", "-C", str(matches[0]), "rev-parse", "HEAD"], text=True).strip()
+          assert got == expected, (got, expected)
+          print("Resolved dependency", got)
+          PY
+          common=(-scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID"
+            -derivedDataPath "$RUNNER_TEMP/apolo-joc-derived"
+            -clonedSourcePackagesDirPath "$deps" -disableAutomaticPackageResolution
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO)
+          rc=0
+          xcodebuild test "${common[@]}" \
+            -only-testing:ApoloEngineTests/B10EC3CodecHistoryTests \
+            2>&1 | tee "$RUNNER_TEMP/apolo-joc-history.log" || rc=$?
+          python3 - <<'PY'
+          import math, os, pathlib, re
+          log=pathlib.Path(os.environ["RUNNER_TEMP"])/"apolo-joc-history.log"
+          ansi=re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+          prefixes=("G0_B10_CODEC_HISTORY ","G0_B10_CODEC_CONTROL ")
+          rows=[line for raw in log.read_text(errors="replace").splitlines()
+              if (line:=ansi.sub("",raw)).startswith(prefixes)]
+          pathlib.Path("joc-results.txt").write_text("\n".join(rows)+"\n")
+          data=[dict(x.split("=",1) for x in r.split()[1:]) for r in rows if r.startswith(prefixes[0])]
+          controls=[r for r in rows if r.startswith(prefixes[1])]
+          names={"Audio_ID_2ch_128kbps_ddp":2,"Audio_ID_6ch_256kbps_ddp":6}
+          expected={(n,str(t),m,str(p),str(o)) for n in names for t in (500,994) for m in ("fresh","flush") for p in (0,1,2,4,8,16) for o in range(6)}
+          got={(r["name"],r["target"],r["mode"],r["pre"],r["offset"]) for r in data}
+          assert len(data)==len(got)==len(expected)==288 and got==expected
+          assert len(controls)==len(set(controls))==4
+          for r in data:
+              assert int(r["samples"])==1536*names[r["name"]]
+              assert 0<=int(r["different"])<=int(r["samples"])
+              assert all(math.isfinite(float(r[k])) and float(r[k])>=0 for k in ("max","rms","refRMS"))
+              assert float(r["rms"])<=float(r["max"])+1e-12
+              if int(r["different"])==0: assert float(r["max"])==float(r["rms"])==0
+          print("G0_B10_CODEC_HISTORY complete: 288 numeric comparisons, 4 sequential controls")
+          PY
+          test "$rc" = 0
+      - name: Remove media, test bundles and temporary logs
+        if: always()
+        run: |
+          rm -rf -- Tests/ApoloEngineTests/Fixtures/G0Dolby "$RUNNER_TEMP/apolo-joc-input" "$RUNNER_TEMP/apolo-joc-derived" "$RUNNER_TEMP/apolo-joc-packages"
+          rm -f -- "$RUNNER_TEMP/apolo-joc-history.log"
+      - name: Preserve technical rows only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ec3-codec-history-${{ matrix.pin }}-${{ github.run_id }}
+          path: joc-results.txt
+          if-no-files-found: warn
+          retention-days: 14
