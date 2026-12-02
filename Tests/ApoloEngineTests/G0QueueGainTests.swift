@@ -29,9 +29,9 @@ final class G0QueueGainTests: XCTestCase {
         try FileManager.default.createDirectory(at:root,withIntermediateDirectories:false)
         defer { try? FileManager.default.removeItem(at:root) }
         var urls:[String:URL] = [:]
-        for (i,name) in names.enumerated() {
-            let encoded = try XCTUnwrap(ProcessInfo.processInfo.environment["APOLO_G0_GAIN_FIXTURE_\(i)"])
-            let data = try XCTUnwrap(Data(base64Encoded:encoded))
+        for name in names {
+            let resource = try XCTUnwrap(Bundle.module.url(forResource:name,withExtension:nil,subdirectory:"Fixtures/G0QueueGain"))
+            let data = try Data(contentsOf:resource)
             let url = root.appendingPathComponent(name)
             try data.write(to:url)
             urls[name] = url
