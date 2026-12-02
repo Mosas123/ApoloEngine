@@ -9,12 +9,9 @@ import AetherLibavutil
 // Metadata-only preflight; no avcodec open/send/receive, no production overlay.
 final class G0AACDurationPreflightTests: XCTestCase {
     private let cases: [(String, String, Int64)] = [
-        ("mono8","m4a",352800), ("stereo8","m4a",352800),
-        ("monoTail","m4a",353241), ("stereoTail","m4a",353682),
-        ("oddTail","m4a",88337), ("defaultScale","m4a",88337),
-        ("aac48","m4a",96017), ("short","m4a",11025),
-        ("noEdit","m4a",88337), ("fragmented","m4a",88337),
-        ("adts","aac",88337), ("longer","m4a",1323037)
+        ("exact44","m4a",88337), ("aligned44","m4a",88200),
+        ("rounded44","m4a",88337), ("rounded48","m4a",96017),
+        ("fullTail44","m4a",88337), ("fullTailRounded44","m4a",88337)
     ]
     private struct Packet {
         let pts: Int64

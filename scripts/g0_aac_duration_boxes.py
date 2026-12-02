@@ -77,25 +77,28 @@ def parse(path,rate):
             media=(i64 if wide else i32)(elst,p+(8 if wide else 4))
             speed=i32(elst,p+size-4)
             edits.append([dur,media,speed])
-    represented=None;trim=None;available=None
+    represented=None;trim=None;available=None;representedRational=None
     if not fragmented and len(edits)==1:
         dur,media,speed=edits[0]
         if media>=0 and speed==65536:
+            exact=Fraction(dur*rate,mvscale)
+            representedRational=[exact.numerator,exact.denominator]
             represented=ticks(dur,mvscale,rate)
             trim=ticks(media,mdscale,rate)
             available=ticks(duration-media,mdscale,rate)
-    return dict(fragmented=fragmented,movieScale=mvscale,movieDuration=mvdur,mediaScale=mdscale,mediaDuration=mddur,tableCount=count,tableTicks=duration,stts=entries,editList=edits,represented=represented,initialTrim=trim,available=available,moovBytes=len(moov))
+    return dict(fragmented=fragmented,movieScale=mvscale,movieDuration=mvdur,mediaScale=mdscale,mediaDuration=mddur,tableCount=count,tableTicks=duration,stts=entries,editList=edits,represented=represented,representedRational=representedRational,initialTrim=trim,available=available,moovBytes=len(moov))
 def verify():
     rows=json.loads(MANIFEST.read_text())
     for r in rows:
         p=ROOT/r["file"]
         assert hashlib.sha256(p.read_bytes()).hexdigest()==r["sha256"],p
-    assert len(rows)==12 and len(list(ROOT.iterdir()))==12
+    assert len(rows)==6 and len(list(ROOT.iterdir()))==6
+    assert len({r['sha256'] for r in rows})==6
     return rows
 if __name__=="__main__":
     rows=verify()
     if len(sys.argv)==2 and sys.argv[1]=="verify":
-        print("Verified 12 immutable synthetic fixture hashes")
+        print("Verified 6 immutable synthetic fixture hashes")
     else:
         result=[]
         for r in rows:
@@ -104,3 +107,17 @@ if __name__=="__main__":
             result.append(row)
             print("G0_AAC_BOX "+json.dumps(row,sort_keys=True,separators=(",",":")))
         pathlib.Path("aac-duration-boxes.json").write_text(json.dumps(result,indent=2,sort_keys=True)+"\n")
+        by={r["name"]:r for r in result}
+        assert by["exact44"]["movieScale"]==44100
+        for key in ("aligned44","rounded44","rounded48","fullTailRounded44"):
+            assert by[key]["movieScale"]==1000,key
+        assert by["rounded44"]["representedRational"][1]>1
+        assert by["aligned44"]["represented"]==88200
+        assert by["rounded48"]["represented"]!=96017
+        for parent,child in (("exact44","fullTail44"),("rounded44","fullTailRounded44")):
+            a,b=by[parent],by[child]
+            assert a["editList"]==b["editList"] and a["tableCount"]==b["tableCount"]
+            assert b["stts"]==[(b["tableCount"],1024)] and b["tableTicks"]>a["tableTicks"]
+            raw={r["name"]:r for r in rows}
+            assert raw[parent]["payloadSHA256"]==raw[child]["payloadSHA256"]
+            assert raw[parent]["sha256"]!=raw[child]["sha256"]
