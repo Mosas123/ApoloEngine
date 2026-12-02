@@ -1,0 +1,54 @@
+name: G0 B13 B15.7 true peak reference
+
+on:
+  pull_request:
+    branches: [diag/g0-dsp-concurrency-20261202]
+    paths: ["scripts/g0_dsp_truepeak_reference.swift", ".github/workflows/g0-dsp-truepeak-reference.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  analytic:
+    if: github.head_ref == 'diag/g0-dsp-truepeak-reference-20261202'
+    runs-on: macos-26
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        block: [1, 2]
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: '26.6'
+      - name: Compile actual unchanged DSP
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          { git rev-parse HEAD; swift --version; git hash-object Sources/ApoloEngine/AudioProcessing.swift; } | tee evidence/environment.txt
+          test "$(git hash-object Sources/ApoloEngine/AudioProcessing.swift)" = d5704f5b3014154ead845f7fe9fee76350c6d284
+          swiftc -swift-version 6 -O Sources/ApoloEngine/AudioProcessing.swift scripts/g0_dsp_truepeak_reference.swift -o evidence/truepeak-reference 2>&1 | tee evidence/build.log
+      - name: Calibrate reference and characterize sample limiter
+        shell: bash
+        env:
+          BLOCK: ${{ matrix.block }}
+        run: |
+          set -euo pipefail
+          evidence/truepeak-reference | tee evidence/test.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: g0-dsp-truepeak-reference-${{ matrix.block }}-${{ github.run_id }}-attempt${{ github.run_attempt }}
+          path: evidence/*.txt
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: g0-dsp-truepeak-reference-logs-${{ matrix.block }}-${{ github.run_id }}-attempt${{ github.run_attempt }}
+          path: evidence/*.log
+          if-no-files-found: warn
