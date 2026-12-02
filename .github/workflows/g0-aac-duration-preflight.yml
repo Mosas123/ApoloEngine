@@ -1,11 +1,12 @@
-name: G0 B04 AAC identical inputs and container tables
+name: G0 B04 AAC rounded edit and full-tail contrast
 on:
   pull_request:
-    branches: [diag/g0-aac-duration-preflight-20261202]
+    branches: [diag/g0-aac-duration-identical-20261202]
     paths:
       - '.github/workflows/g0-aac-duration-preflight.yml'
       - 'Tests/ApoloEngineTests/G0AACDurationPreflightTests.swift'
       - 'scripts/g0_aac_duration_boxes.py'
+      - 'scripts/g0_aac_duration_preflight.py'
 permissions:
   contents: read
 concurrency:
@@ -13,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   paired:
-    if: github.head_ref == 'diag/g0-aac-duration-identical-20261202' && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.head_ref == 'diag/g0-aac-duration-rounding-20261202' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: macos-26
     timeout-minutes: 100
     env:
@@ -83,8 +84,8 @@ jobs:
           ansi=re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
           rows=[s for line in p.read_text(errors="replace").splitlines() if (s:=ansi.sub("",line)).startswith("G0_AAC_PREFLIGHT sha256=")]
           pathlib.Path("aac-duration-results-"+os.environ["PIN"]+".txt").write_text("\n".join(rows)+"\n")
-          assert len(rows)==12, len(rows)
-          assert len({next(x for x in s.split() if x.startswith("name=")) for s in rows})==12
+          assert len(rows)==6, len(rows)
+          assert len({next(x for x in s.split() if x.startswith("name=")) for s in rows})==6
           assert "G0_AAC_ASC vectors=14" in p.read_text()
           PY
           if [ "$rc" != 0 ]; then failed=1; fi
@@ -99,14 +100,21 @@ jobs:
           a,b=load("baseline"),load("a1")
           assert set(a)==set(b)==set(boxes)==set(manifest)
           failures=[]
+          decisions=[]
           for name in sorted(a):
               x,y=a[name],b[name]
               box=boxes[name]
               if not x["sha256"]==y["sha256"]==manifest[name]["sha256"]: failures.append((name,"identity"))
-              for row in (x,y):
-                  if row["candidate"]!="none":
-                      if not (box.get("represented")==int(row["candidate"]) and box.get("initialTrim")==int(row["skip"]) and box.get("tableCount")==int(row["tableCount"]) and box.get("available") is not None and box["available"]>=int(row["candidate"])): failures.append((name,"independent table mismatch",row["candidate"]))
+              for pin,row in (("baseline",x),("a1",y)):
+                  accepted=row["candidate"]!="none"
+                  tableOK=accepted and box.get("represented")==int(row["candidate"]) and box.get("initialTrim")==int(row["skip"]) and box.get("tableCount")==int(row["tableCount"]) and box.get("available") is not None and box["available"]>=int(row["candidate"])
+                  decision="abstain" if not accepted else "tableMatch" if tableOK else "unqualifiedAccept"
+                  decisions.append(dict(name=name,pin=pin,decision=decision,candidate=row["candidate"],represented=box["representedRational"],sourceFrames=box["sourceFrames"],tableAvailable=box["available"],tailDuration=row["tailDuration"]))
+                  if accepted and not tableOK: failures.append((name,pin,"independent table mismatch",row["candidate"]))
+                  print("G0_AAC_ROUND name="+name+" pin="+pin+" decision="+decision+" candidate="+row["candidate"]+" rational="+str(box["representedRational"])+" source="+str(box["sourceFrames"])+" available="+str(box["available"]))
               print("G0_AAC_PAIR name="+name+" sha256="+x["sha256"]+" baseline="+x["candidate"]+" a1="+y["candidate"]+" baselineTail="+x["tailDuration"]+" a1Tail="+y["tailDuration"]+" represented="+str(box.get("represented"))+" tableAvailable="+str(box.get("available")))
+          pathlib.Path("aac-duration-decisions.json").write_text(json.dumps(decisions,indent=2)+"\n")
+          assert len(decisions)==12
           assert not failures, failures
           PY
           test "$failed" = 0
@@ -119,11 +127,12 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: aac-identical-${{ github.run_id }}
+          name: aac-rounding-${{ github.run_id }}
           path: |
             aac-duration-results-*.txt
             aac-duration-manifest.json
             aac-duration-boxes.json
+            aac-duration-decisions.json
             aac-duration-generator.txt
           if-no-files-found: warn
           retention-days: 14
