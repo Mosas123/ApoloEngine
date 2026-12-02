@@ -1,0 +1,142 @@
+name: G0 B13 B15.6 DSP concurrency
+
+on:
+  pull_request:
+    branches: [diag/g0-dsp-gain-policy-20261202]
+    paths:
+      - '.github/workflows/g0-dsp-concurrency.yml'
+      - 'Tests/ApoloEngineTests/G0DSPConcurrencyTests.swift'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apolo-dsp-concurrency-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  intent:
+    if: github.head_ref == 'diag/g0-dsp-concurrency-20261202'
+    runs-on: macos-26
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {block: 1, sanitizer: 'NO'}
+          - {block: 2, sanitizer: 'NO'}
+          - {block: 1, sanitizer: 'YES'}
+      max-parallel: 8
+    env:
+      BLOCK: ${{ matrix.block }}
+      PIN: baseline
+      TSAN: ${{ matrix.sanitizer }}
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: '26.6'
+      - name: Build runner-only trace overlay and diagnostic tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          test "$(git hash-object Sources/ApoloEngine/AudioProcessing.swift)" = d5704f5b3014154ead845f7fe9fee76350c6d284
+          test "$(git hash-object Sources/ApoloEngine/AudioTapProcessor.swift)" = 6a687c92d3fcb4315a72f034918653c63a843460
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("Sources/ApoloEngine/AudioTapProcessor.swift")
+          s=p.read_text()
+          old="    private let lock = NSLock()"
+          assert s.count(old)==1
+          s=s.replace(old,old+"\n    var g0AfterSnapshot: (@Sendable () -> Void)?")
+          old="        guard float, let chain else { return }"
+          assert s.count(old)==1
+          s=s.replace(old,"        g0AfterSnapshot?()\n"+old)
+          p.write_text(s)
+          PY
+          python3 scripts/g0_select_dependency.py "$PIN"
+          if [[ "$PIN" == baseline ]]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          p=Path("Package.swift")
+          s=p.read_text()
+          old='branch: "apolo-union"'
+          assert s.count(old)==1
+          p.write_text(s.replace(old,'revision: "c12701ebf9b51fab0940948dd630c22f041fcfe9"'))
+          PY
+          fi
+          git diff -- Sources/ApoloEngine Package.swift > evidence/overlay.patch
+          git rev-parse HEAD > evidence/overlay-head.txt
+          xcodebuild -version | tee evidence/xcode.txt
+          git rev-parse HEAD | tee evidence/head.txt
+          xcrun simctl list devices available -j > evidence/devices.json
+          python3 - <<'PY'
+          import json
+          d=json.load(open("evidence/devices.json"))["devices"]
+          candidates=[(runtime,x) for runtime,devices in d.items() for x in devices if x["name"].startswith("iPhone") and x.get("isAvailable")]
+          assert candidates
+          runtime,device=sorted(candidates,key=lambda pair:(pair[0],pair[1]["name"]),reverse=True)[0]
+          open("evidence/device.txt","w").write(device["udid"])
+          print(runtime,device["name"],device["udid"])
+          PY
+          ID=$(cat evidence/device.txt)
+          xcrun simctl boot "$ID" || true
+          xcrun simctl bootstatus "$ID" -b
+          FLAGS='$(inherited) -D G0_DSP_CONCURRENCY'
+          printf '%s\n' "$FLAGS" > evidence/flags.txt
+          xcodebuild build-for-testing -scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID" -derivedDataPath .build/IntentData ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO "OTHER_SWIFT_FLAGS=$FLAGS" -enableThreadSanitizer "$TSAN" -configuration Release ENABLE_TESTABILITY=YES -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 300 2>&1 | tee evidence/build.log
+      - name: Verify resolved dependency identity
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json,os,pathlib,subprocess
+          expected={"baseline":"c12701ebf9b51fab0940948dd630c22f041fcfe9","a1":"0760ac161498ced0c63d6057abf52cd3432c5086"}[os.environ["PIN"]]
+          root=pathlib.Path(".build/IntentData/SourcePackages/checkouts")
+          actual={}
+          for path in root.iterdir():
+              if path.is_dir():
+                  actual[path.name]=subprocess.check_output(["git","-C",str(path),"rev-parse","HEAD"],text=True).strip()
+          print(actual)
+          pathlib.Path("evidence/dependency.json").write_text(json.dumps({"expected":expected,"actual":actual},indent=2))
+          assert list(actual.values()).count(expected)==1
+          PY
+      - name: Controlled snapshots and concurrent stress
+        shell: bash
+        run: |
+          set -euo pipefail
+          ID=$(cat evidence/device.txt)
+          export TEST_RUNNER_APOLO_G0_DSP_BLOCK="$BLOCK"
+          xcodebuild test-without-building -scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID" -derivedDataPath .build/IntentData -only-testing:"ApoloEngineTests/G0DSPConcurrencyTests/testSnapshotAndStress" -parallel-testing-enabled NO -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 300 -resultBundlePath evidence/dsp-concurrency.xcresult 2>&1 | tee evidence/test.log
+      - name: Validate coverage and sanitizer diagnostics
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee evidence/validation.log
+          import os,pathlib,re
+          log=pathlib.Path("evidence/test.log").read_text(errors="replace")
+          def rows(marker):
+              return [dict(re.findall(r"(\w+)=([^\s]+)",x)) for x in re.findall(marker+r" (.*)",log)]
+          control=rows("G0_DSP_CONCURRENT_CONTROL")
+          stress=rows("G0_DSP_CONCURRENT_STRESS")
+          assert len(control)==4 and {(x["planar"],x["reprepare"]) for x in control}=={(p,r) for p in ("true","false") for r in ("true","false")}
+          assert all(x["oldExact"]=="true" and x["nextFinite"]=="true" and x["scalars"]=="1028" for x in control)
+          assert len(stress)==2 and {x["planar"] for x in stress}=={"true","false"}
+          for x in stress:
+              assert x["renders"]==x["updates"]=="2048" and x["prepares"]=="256"
+              assert int(x["exactA"])+int(x["exactB"])==2048 and x["mixed"]=="0"
+              assert 0<=int(x["p95NS"])<=int(x["p99NS"])<=int(x["maxNS"])
+          assert len(rows("G0_DSP_CONCURRENT_SUMMARY"))==1
+          assert not re.search(r"WARNING: ThreadSanitizer|ThreadSanitizer: data race|SUMMARY: ThreadSanitizer",log)
+          print("G0_DSP_CONCURRENT_VALIDATED controls=4 renders=4096 updates=4096 prepares=512 tsan="+os.environ["TSAN"])
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dsp-concurrency-tsan${{ matrix.sanitizer }}-block${{ matrix.block }}-${{ github.run_id }}-attempt${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
