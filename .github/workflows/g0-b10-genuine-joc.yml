@@ -1,10 +1,11 @@
-name: G0 B10 elementary EC3 demux seek diagnosis
+name: G0 B10 scoped elementary JOC seek candidate
 on:
   pull_request:
-    branches: [diag/g0-b10-joc-seek-20261202]
+    branches: [diag/g0-b10-ec3-demux-20261202]
     paths:
       - '.github/workflows/g0-b10-genuine-joc.yml'
-      - 'Tests/ApoloEngineTests/B10EC3DemuxAuditTests.swift'
+      - 'Tests/ApoloEngineTests/B10PCMSeekRegressionTests.swift'
+      - 'scripts/g0_b10_ec3_seek_overlay.py'
       - 'scripts/g0_b10_rational_overlay.py'
 permissions:
   contents: read
@@ -13,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   paired:
-    if: github.head_ref == 'diag/g0-b10-ec3-demux-20261202' && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.head_ref == 'diag/g0-b10-ec3-seek-candidate-20261202' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: macos-26
     timeout-minutes: 55
     strategy:
@@ -22,7 +23,8 @@ jobs:
         pin: [baseline, a1]
     env:
       PIN: ${{ matrix.pin }}
-      TEST_RUNNER_APOLO_G0_B10_EC3_DEMUX: '1'
+      TEST_RUNNER_APOLO_G0_B10_JOC_SEEK: '1'
+      TEST_RUNNER_APOLO_G0_B10_PCM_SEEK: '1'
     steps:
       - uses: actions/checkout@v6.0.2
         with:
@@ -39,16 +41,22 @@ jobs:
           mkdir -m 700 "$work" "$dest"
           base=https://ott.dolby.com/OnDelKits/EC-3_Online_Delivery_Kit_1.6/Test_Signals
           curl --fail --silent --show-error --proto '=https' --max-time 180 --max-filesize 50000000 "$base/elementary_streams/Audio.zip" -o "$work/ec3.zip"
+          curl --fail --silent --show-error --proto '=https' --max-time 180 --max-filesize 50000000 "$base/muxed_streams/MP4/Content_Creation/Audio.zip" -o "$work/mp4.zip"
+          curl --fail --silent --show-error --proto '=https' --max-time 180 --max-filesize 50000000 "$base/muxed_streams/MPEG2TS/Audio.zip" -o "$work/ts.zip"
           python3 - "$work" "$dest" <<'PY'
           import hashlib, pathlib, sys, zipfile
           work, dest = map(pathlib.Path, sys.argv[1:])
           expected = {
               "ec3": "3cd7f045386b3417e29b3ed314b0c7e09b75d0555349f7ecc70dda064f6ed9b3",
+              "mp4": "823b58ab64777b812f8bee6bc4f876746dbdf80d3c0b1e6c22dfad04f85066ad",
+              "ts": "666e399ba147f070c91831677cc1a0899deedb685ab669b5b935cc2903a03cab",
           }
           names = {
               "Audio_ID_514ch_448kbps_ddp",
               "Audio_ID_6ch_1024kbps_ddp_joc",
               "Audio_ID_special_6ch_640kbps_ddp_joc",
+              "Audio_ID_2ch_128kbps_ddp",
+              "Audio_ID_6ch_256kbps_ddp",
           }
           for ext, sha in expected.items():
               archive = work / (ext + ".zip")
@@ -64,8 +72,8 @@ jobs:
                       # Explicit allowed output names; never extract arbitrary paths.
                       (dest / filename).write_bytes(z.read(item))
               archive.unlink()
-              print(f"Verified {ext}: {digest}, 3 genuine JOC files")
-          assert len(list(dest.iterdir())) == 3
+              print(f"Verified {ext}: {digest}, 3 genuine JOC + 2 conventional controls")
+          assert len(list(dest.iterdir())) == 15
           PY
       - name: Select immutable dependency in runner only
         run: |
@@ -89,7 +97,7 @@ jobs:
         run: |
           python3 scripts/g0_b10_rational_overlay.py
           git diff --stat
-      - name: Diagnose direct elementary demux and decoder seek
+      - name: Compare PCM before/after and validate scoped JOC candidate
         run: |
           set -euo pipefail
           ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["name"].startswith("iPhone")))')
@@ -105,37 +113,56 @@ jobs:
           assert got == expected, (got, expected)
           print("Resolved dependency", got)
           PY
-          rc=0
-          xcodebuild test -scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID" \
-            -derivedDataPath "$RUNNER_TEMP/apolo-joc-derived" \
-            -clonedSourcePackagesDirPath "$deps" -disableAutomaticPackageResolution \
-            -only-testing:ApoloEngineTests/B10EC3DemuxAuditTests \
-            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO \
-            2>&1 | tee "$RUNNER_TEMP/apolo-joc-test.log" || rc=$?
+          common=(-scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID"
+            -derivedDataPath "$RUNNER_TEMP/apolo-joc-derived"
+            -clonedSourcePackagesDirPath "$deps" -disableAutomaticPackageResolution
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO)
+          before=0
+          xcodebuild test "${common[@]}" -only-testing:ApoloEngineTests/B10PCMSeekRegressionTests \
+            2>&1 | tee "$RUNNER_TEMP/apolo-joc-before.log" || before=$?
+          python3 scripts/g0_b10_ec3_seek_overlay.py
+          git diff --stat
+          after=0
+          xcodebuild test "${common[@]}" \
+            -only-testing:ApoloEngineTests/B10PCMSeekRegressionTests \
+            -only-testing:ApoloEngineTests/B10JOCSeekAuditTests \
+            2>&1 | tee "$RUNNER_TEMP/apolo-joc-test.log" || after=$?
           python3 - <<'PY'
           import os, pathlib, re
-          log = pathlib.Path(os.environ["RUNNER_TEMP"]) / "apolo-joc-test.log"
+          root = pathlib.Path(os.environ["RUNNER_TEMP"])
           ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-          rows = [line for raw in log.read_text(errors="replace").splitlines()
-                  if (line := ansi.sub("", raw)).startswith(("G0_B10_EC3_REF ", "G0_B10_EC3_SUM ", "G0_B10_EC3_PACKET ", "G0_B10_EC3_DEC_SUM ", "G0_B10_EC3_DEC_PACKET ", "G0_B10_EC3_DEC_ERROR "))]
-          pathlib.Path("joc-results.txt").write_text("\n".join(rows) + "\n")
-          print(f"Recorded {len(rows)} result rows")
+          prefixes = ("G0_B10_PCM_WARM ", "G0_B10_PCM_SEEK ")
+          def rows(name, p):
+              return [line for raw in (root / name).read_text(errors="replace").splitlines()
+                      if (line := ansi.sub("", raw)).startswith(p)]
+          before = rows("apolo-joc-before.log", prefixes)
+          after = rows("apolo-joc-test.log", prefixes)
+          joc = rows("apolo-joc-test.log", ("G0_B10_SEEK ", "G0_B10_COMPOSE ", "G0_B10_SEEK_ERROR "))
+          policy = rows("apolo-joc-test.log", ("G0_B10_POLICY ",))
+          pathlib.Path("joc-results.txt").write_text("\n".join(
+              ["BEFORE " + r for r in before] + ["AFTER " + r for r in after] + joc + policy) + "\n")
+          assert len(before) == len(after) == 36, (len(before), len(after))
+          assert sum(r.startswith("G0_B10_PCM_WARM ") for r in before) == 6
+          assert sum(r.startswith("G0_B10_PCM_SEEK ") for r in before) == 30
+          assert sorted(before) == sorted(after), "PCM regression: before/after differs"
+          assert sum(r.startswith("G0_B10_SEEK ") and r.endswith("ok=true") for r in joc) == 45
+          assert sum(r.startswith("G0_B10_COMPOSE ") and r.endswith("ok=true") for r in joc) == 3
+          assert sum(r == "G0_B10_POLICY demuxer=eac3 omit=true" for r in policy) == 15
+          assert all(r == "G0_B10_POLICY demuxer=eac3 omit=true" or r.endswith("omit=false") for r in policy)
+          print("G0_B10_CANDIDATE pcmEqual=36/36 seek=45/45 compose=3/3 omitted=15")
           PY
-          test "$(grep -c '^G0_B10_EC3_REF ' joc-results.txt)" = 3
-          test "$(grep -c '^G0_B10_EC3_SUM ' joc-results.txt)" = 75
-          test "$(grep -c '^G0_B10_EC3_DEC_SUM ' joc-results.txt)" = 15
-          test "$(grep -c '^G0_B10_EC3_SUM .*arm=linear .*ok=true$' joc-results.txt)" = 15
-          if [[ "$rc" != 0 ]]; then exit "$rc"; fi
+          test "$before" = 0
+          test "$after" = 0
       - name: Remove media, test bundles and temporary logs
         if: always()
         run: |
           rm -rf -- Tests/ApoloEngineTests/Fixtures/G0Dolby "$RUNNER_TEMP/apolo-joc-input" "$RUNNER_TEMP/apolo-joc-derived" "$RUNNER_TEMP/apolo-joc-packages"
-          rm -f -- "$RUNNER_TEMP/apolo-joc-test.log"
+          rm -f -- "$RUNNER_TEMP/apolo-joc-test.log" "$RUNNER_TEMP/apolo-joc-before.log"
       - name: Preserve technical rows only
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ec3-demux-${{ matrix.pin }}-${{ github.run_id }}
+          name: ec3-seek-candidate-${{ matrix.pin }}-${{ github.run_id }}
           path: joc-results.txt
           if-no-files-found: warn
           retention-days: 14
