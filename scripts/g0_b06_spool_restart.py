@@ -1,5 +1,5 @@
 """Supervise only our own child processes; SIGKILL deliberately tests process death."""
-import hashlib,json,os,pathlib,select,signal,subprocess,tempfile,time
+import hashlib,json,os,pathlib,select,signal,subprocess,tempfile,time,traceback
 p=pathlib.Path("evidence");p.mkdir(exist_ok=True)
 exe=str(pathlib.Path("evidence/spool-restart").resolve())
 block=int(os.environ["BLOCK"])
@@ -73,7 +73,9 @@ def run_case(name):
                     saved=root/"saved-original";f.rename(saved)
                     f.symlink_to(foreign)
                     call("recover","blocked",20,"registered-type-or-size")
-                    assert f.is_symlink() and f.resolve()==foreign
+                    # macOS temporary paths may use /var or /private/var aliases.
+                    assert f.is_symlink(),str(f)
+                    assert f.resolve(strict=True)==foreign.resolve(strict=True),(str(f.resolve()),str(foreign.resolve()),str(foreign))
                     f.unlink();f.write_bytes(b"replacement");f.chmod(0o600)
                     call("recover","blocked",20,"identity-mismatch")
                     assert f.read_bytes()==b"replacement"
@@ -109,7 +111,7 @@ for name in names:
         results.append(result)
         print("B06_SPOOL_RESTART_CASE "+json.dumps(result,sort_keys=True),flush=True)
     except Exception as exc:
-        errors.append({"scenario":name,"error":repr(exc)})
+        errors.append({"scenario":name,"error":repr(exc),"traceback":traceback.format_exc()})
         print("B06_SPOOL_RESTART_ERROR "+json.dumps(errors[-1]),flush=True)
 summary={"block":block,"results":results,"errors":errors}
 (p/"summary.json").write_text(json.dumps(summary,indent=2))
