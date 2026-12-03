@@ -1182,8 +1182,13 @@ final class HTTPStreamTests: XCTestCase {
     }
 
     @MainActor
+    func testG0WorkerHandoffCausalStopDuringPreparation() async throws {
+        try await runG0QueueHandoff(rate: 48_000, mode: "stop", offHost: true, causalStop: true)
+    }
+
+    @MainActor
     private func runG0QueueHandoff(rate: Int, mode: String, offHost: Bool = false,
-                                   lateStop: Bool = false) async throws {
+                                   lateStop: Bool = false, causalStop: Bool = false) async throws {
         let original = makeRecoveryFLAC(rate: rate, blocks: 160)
         let totalFrames = 160 * 4096
         let boundary = 2 << 20
@@ -1225,6 +1230,7 @@ final class HTTPStreamTests: XCTestCase {
         let pcm = G0QueuePCMRecorder(rate: Int32(rate))
         let diagnostics = AudioDiagnostics()
         diagnostics.setHandler { events.append($0) }
+        let causalEvidence = G0CausalStopEvidence()
         func observe(_ event: String) {
             events.append("test.g0Timeline event=\(event) ns=\(DispatchTime.now().uptimeNanoseconds)")
         }
@@ -1237,9 +1243,9 @@ final class HTTPStreamTests: XCTestCase {
                 line.hasPrefix("renderer.g0Worker") ||
                 line.hasPrefix("test.failed ") || line.hasPrefix("test.idle ") ||
                 line.hasPrefix("test.paused ") || line.hasPrefix("test.finished ") {
-                print("G0_ORDER_TRACE mode=\(mode) rate=\(rate) offHost=\(offHost ? 1 : 0) lateStop=\(lateStop ? 1 : 0) \(line)")
+                print("G0_ORDER_TRACE mode=\(mode) rate=\(rate) offHost=\(offHost ? 1 : 0) lateStop=\(lateStop ? 1 : 0) causalStop=\(causalStop ? 1 : 0) \(line)")
             }
-            print("G0_ORDER_COUNTS mode=\(mode) rate=\(rate) offHost=\(offHost ? 1 : 0) lateStop=\(lateStop ? 1 : 0) cancelled=\(log.filter { $0.hasPrefix("renderer.g0HandoffCancelled ") }.count) stale=\(log.filter { $0.hasPrefix("renderer.g0HandoffStale ") }.count) accepted=\(log.filter { $0.hasPrefix("renderer.g0HandoffAccepted ") }.count) rejected=\(log.filter { $0.hasPrefix("renderer.g0HandoffRejected ") }.count) deadline=\(log.filter { $0.hasPrefix("renderer.g0WorkerDeadline ") }.count) failed=\(log.filter { $0.hasPrefix("test.failed ") }.count)")
+            print("G0_ORDER_COUNTS mode=\(mode) rate=\(rate) offHost=\(offHost ? 1 : 0) lateStop=\(lateStop ? 1 : 0) causalStop=\(causalStop ? 1 : 0) cancelled=\(log.filter { $0.hasPrefix("renderer.g0HandoffCancelled ") }.count) stale=\(log.filter { $0.hasPrefix("renderer.g0HandoffStale ") }.count) accepted=\(log.filter { $0.hasPrefix("renderer.g0HandoffAccepted ") }.count) rejected=\(log.filter { $0.hasPrefix("renderer.g0HandoffRejected ") }.count) deadline=\(log.filter { $0.hasPrefix("renderer.g0WorkerDeadline ") }.count) failed=\(log.filter { $0.hasPrefix("test.failed ") }.count)")
         }
         let host = LibavcodecAudioHost(
             onState: { state, epoch in
@@ -1262,6 +1268,25 @@ final class HTTPStreamTests: XCTestCase {
         }
         let epoch: UInt64 = 401
         let replacementEpoch: UInt64 = 402
+        if causalStop {
+            let commandQueue = DispatchQueue(label: "g0.causal.stop", qos: .userInitiated)
+            diagnostics.setHandler { [weak host] event in
+                events.append(event)
+                guard event == "renderer.g0WorkerGate epoch=401 decoded=1" else { return }
+                commandQueue.async { [weak host] in
+                    guard let host else { return }
+                    let snapshotStart = DispatchTime.now().uptimeNanoseconds
+                    let prefix = pcm.snapshot(epoch: epoch)
+                    let offsets = MockURLProtocol.observedOffsets()
+                    let rejected = MockURLProtocol.rejectedOffsets()
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    causalEvidence.store(prefix: prefix, offsets: offsets, rejected: rejected, start: start)
+                    events.append("test.g0Timeline event=causal.command.begin ns=\(start) snapshotStartNs=\(snapshotStart)")
+                    host.stop()
+                    events.append("test.g0Timeline event=causal.command.return ns=\(DispatchTime.now().uptimeNanoseconds)")
+                }
+            }
+        }
         host.volume = 0
         host.configure(equalizer: .flat, limiterEnabled: false, trackGainDB: 0)
         let workerGate = offHost && mode != "recover" ? DispatchSemaphore(value: 0) : nil
@@ -1298,18 +1323,31 @@ final class HTTPStreamTests: XCTestCase {
                 XCTAssertFalse(events.snapshot().contains { $0.hasPrefix("renderer.g0WorkerDeadline ") })
             }
         }
-        let prefix = pcm.snapshot(epoch: epoch)
-        // The polling task may observe pending after a fast accepted
-        // handoff. Positive cases use the recorded frontier, not the
-        // observer's scheduling latency, to identify the old prefix.
-        XCTAssertTrue(pendingLine.contains("endFrame=520192 "))
-        XCTAssertGreaterThanOrEqual(prefix.frames, 520_192)
-        if mode != "recover" { XCTAssertEqual(prefix.frames, 520_192) }
-        XCTAssertEqual(prefix.bad, 0)
-        XCTAssertTrue(reference.bytes.prefix(prefix.bytes.count).elementsEqual(prefix.bytes))
-        let oldOffsets = MockURLProtocol.observedOffsets()
-        XCTAssertEqual(MockURLProtocol.rejectedOffsets(), [boundary])
+        if causalStop {
+            guard try await waitFor("test.g0Timeline event=causal.command.return ", seconds: 2.5) else {
+                XCTFail("Causal Stop was not submitted"); return
+            }
+        }
+        observe("snapshot.begin")
+        let causal = causalEvidence.snapshot()
+        let prefix = causal?.prefix ?? pcm.snapshot(epoch: epoch)
+        observe("snapshot.return")
+        let oldOffsets = causal?.offsets ?? MockURLProtocol.observedOffsets()
+        let rejected = causal?.rejected ?? MockURLProtocol.rejectedOffsets()
+        // Keep all original checks, moving the expensive PCM comparison
+        // out of the deadline-critical command submission path.
+        func verifyPrefix() {
+            observe("prefix.compare.begin")
+            XCTAssertTrue(pendingLine.contains("endFrame=520192 "))
+            XCTAssertGreaterThanOrEqual(prefix.frames, 520_192)
+            if mode != "recover" { XCTAssertEqual(prefix.frames, 520_192) }
+            XCTAssertEqual(prefix.bad, 0)
+            XCTAssertTrue(reference.bytes.prefix(prefix.bytes.count).elementsEqual(prefix.bytes))
+            XCTAssertEqual(rejected, [boundary])
+            observe("prefix.compare.return")
+        }
         if mode == "recover" {
+            verifyPrefix()
             let accepted = try await waitFor("renderer.g0HandoffAccepted epoch=401 ", seconds: 5)
             guard accepted else {
                 print("G0_QUEUE_HANDOFF case=missingAccepted rate=\(rate) \(events.snapshot().suffix(12))")
@@ -1345,9 +1383,11 @@ final class HTTPStreamTests: XCTestCase {
                 XCTAssertEqual(events.snapshot().filter { $0.hasPrefix("renderer.g0WorkerDeadline ") }.count, 1)
                 observe("deadline.observed.beforeStop")
             }
-            let start = DispatchTime.now().uptimeNanoseconds
+            let start = causal?.start ?? DispatchTime.now().uptimeNanoseconds
             observe("command.begin")
-            if mode == "stop" { host.stop() }
+            if mode == "stop" {
+                if !causalStop { host.stop() }
+            }
             else if mode == "pause" { host.pause() }
             else if mode == "replace" {
                 observe("replacement.open.begin")
@@ -1400,6 +1440,7 @@ final class HTTPStreamTests: XCTestCase {
                 XCTAssertTrue(reached)
                 if mode == "stop" { stopped = reached }
             }
+            verifyPrefix()
             let after = pcm.snapshot(epoch: epoch)
             XCTAssertEqual(after.bytes, prefix.bytes)
             XCTAssertEqual(after.frames, prefix.frames)
@@ -1410,7 +1451,23 @@ final class HTTPStreamTests: XCTestCase {
             XCTAssertEqual(log.filter { $0.hasPrefix("test.failed ") }.count, mode == "expire" || lateStop ? 1 : 0)
             XCTAssertFalse(log.contains("test.finished epoch=401"))
             XCTAssertEqual(MockURLProtocol.observedOffsets(), oldOffsets)
-            print("G0_QUEUE_HANDOFF case=\(mode) rate=\(rate) oldFrames=\(after.frames) replacementFrames=\(pcm.snapshot(epoch: replacementEpoch).frames) stale=\(log.filter { $0.hasPrefix("renderer.g0HandoffStale ") }.count) cancelled=\(log.filter { $0.hasPrefix("renderer.g0HandoffCancelled ") }.count) additionalHTTP=\(MockURLProtocol.observedOffsets().count - oldOffsets.count) staleMs=\(staleMs) offHost=\(offHost ? 1 : 0) lateStop=\(lateStop ? 1 : 0)")
+            if causalStop {
+                func field(_ event: String, _ key: String) throws -> UInt64 {
+                    let line = try XCTUnwrap(log.first { $0.hasPrefix("renderer.g0Timeline event=\(event) ") })
+                    return try XCTUnwrap(line.split(separator: " ").first { $0.hasPrefix("\(key)=") }
+                        .flatMap { UInt64($0.dropFirst(key.count + 1)) })
+                }
+                let gate = try field("gate.delivered", "ns")
+                let due = try field("deadline.scheduled", "dueNs")
+                let submitted = try field("stop.entry", "submittedNs")
+                let entry = try field("stop.entry", "ns")
+                XCTAssertLessThanOrEqual(gate, submitted)
+                XCTAssertLessThanOrEqual(submitted, entry)
+                XCTAssertLessThan(entry, due, "Causal Stop must enter before deadline")
+                XCTAssertNotNil(causal)
+                print("G0_CAUSAL_STOP gateNs=\(gate) submitNs=\(submitted) entryNs=\(entry) dueNs=\(due)")
+            }
+            print("G0_QUEUE_HANDOFF case=\(mode) rate=\(rate) oldFrames=\(after.frames) replacementFrames=\(pcm.snapshot(epoch: replacementEpoch).frames) stale=\(log.filter { $0.hasPrefix("renderer.g0HandoffStale ") }.count) cancelled=\(log.filter { $0.hasPrefix("renderer.g0HandoffCancelled ") }.count) additionalHTTP=\(MockURLProtocol.observedOffsets().count - oldOffsets.count) staleMs=\(staleMs) offHost=\(offHost ? 1 : 0) lateStop=\(lateStop ? 1 : 0) causalStop=\(causalStop ? 1 : 0)")
         }
         if !stopped {
             host.stop()
@@ -1539,6 +1596,29 @@ final class HTTPStreamTests: XCTestCase {
 }
 
 #if DEBUG
+private final class G0CausalStopEvidence: @unchecked Sendable {
+    struct Record {
+        let prefix: G0QueuePCMRecorder.Record
+        let offsets: [Int]
+        let rejected: [Int]
+        let start: UInt64
+    }
+    private let lock = NSLock()
+    private var record: Record?
+
+    func store(prefix: G0QueuePCMRecorder.Record, offsets: [Int], rejected: [Int], start: UInt64) {
+        lock.lock()
+        record = Record(prefix: prefix, offsets: offsets, rejected: rejected, start: start)
+        lock.unlock()
+    }
+
+    func snapshot() -> Record? {
+        lock.lock()
+        defer { lock.unlock() }
+        return record
+    }
+}
+
 // Observe actual submitted buffers synchronously on the host queue.
 // Copies are test-only; no buffer or decoder ownership crosses queues.
 private final class G0QueuePCMRecorder: @unchecked Sendable {

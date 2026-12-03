@@ -1955,7 +1955,11 @@ final class LiveHTTPStreamTests: XCTestCase {
         engine.limiterEnabled = false
         defer { engine.setDiagnosticHandler(nil); engine.stop(); station.close() }
         installG0BudgetDiagnostics(engine, trace: trace)
+        trace.mark("listener.wait.begin")
         let listening = await g0Until(seconds: 5) { trace.timestamp("listener.ready") != nil }
+        trace.mark("listener.wait.return")
+        trace.record("listener.wait.result", listening ? 1 : 0)
+        trace.record("listener.readyAtReturn", trace.timestamp("listener.ready") == nil ? 0 : 1)
         guard listening else { XCTFail("Listener not ready"); return }
         let port = try XCTUnwrap(station.port)
         let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/first.wav"))
@@ -2651,17 +2655,23 @@ private final class G0EpochLoopbackStation: @unchecked Sendable {
         parameters.requiredInterfaceType = .loopback
         listener = try NWListener(using: parameters, on: .any)
         listener.stateUpdateHandler = { state in
+            trace.markFirst("listener.callback.first")
             switch state {
+            case .setup: trace.markFirst("listener.setup")
+            case .waiting: trace.markFirst("listener.waiting"); trace.increment("listener.waiting.count")
             case .ready: trace.mark("listener.ready")
-            case .failed: trace.record("serverError", 1)
-            default: break
+            case .failed: trace.markFirst("listener.failed"); trace.record("serverError", 1)
+            case .cancelled: trace.markFirst("listener.cancelled")
+            @unknown default: trace.increment("listener.unknown")
             }
         }
         listener.newConnectionHandler = { [weak self] connection in
             guard let self else { connection.cancel(); return }
             self.accept(connection)
         }
+        trace.mark("listener.start.begin")
         listener.start(queue: queue)
+        trace.mark("listener.start.return")
     }
 
     private func accept(_ connection: NWConnection) {
