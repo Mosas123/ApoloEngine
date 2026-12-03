@@ -1,5 +1,6 @@
 import AetherLibavformat
 import AetherLibavutil
+import CoreMedia
 import Foundation
 import Network
 import XCTest
@@ -887,6 +888,314 @@ final class LiveHTTPStreamTests: XCTestCase {
         return true
     }
 
+    // Real TCP loopback with paced PCM and a fixed, incomplete prefix.
+    // Probe readiness must be observed before cancellation, not assumed.
+    @MainActor
+    func testG0CancelActiveLiveDecoderAfterExactPCM() async throws {
+        let trace = G0LiveAVIOTrace()
+        defer { trace.emit("decoder", marker: "G0_LIVE_ACTIVE") }
+        let station = try G0EpochLoopbackStation(
+            trace: trace, payload: G0ProbeFixture.activeWAV, paced: true
+        )
+        let token = LiveStreamCancellation()
+        defer { token.cancel(); station.close() }
+        let ready = await g0Until(seconds: 5) {
+            trace.timestamp("listener.ready") != nil
+        }
+        guard ready else { XCTFail("Listener not ready"); return }
+        let port = try XCTUnwrap(station.port)
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/first.wav"))
+        let expectedFrames = G0ProbeFixture.activePCMBytes / 4
+        let diagnostics = AudioDiagnostics()
+        diagnostics.setHandler { event in
+            if event.hasPrefix("probe.open ") && event.contains("code=0") {
+                trace.mark("open.success")
+            }
+            if event.hasPrefix("probe.streamInfo ") {
+                trace.mark("streamInfo.success")
+            }
+        }
+        DispatchQueue(label: "g0.active.decoder", qos: .userInitiated).async {
+            defer { trace.mark("owner.return") }
+            let decoder = AudioDecoder()
+            decoder.limiterEnabled = false
+            defer {
+                decoder.close()
+                trace.mark("decoder.close.return")
+                do {
+                    let next = try decoder.readNextBuffer()
+                    trace.record("postCloseNil", next == nil ? 1 : 0)
+                } catch {
+                    trace.record("postCloseNil", 0)
+                }
+            }
+            do {
+                let source = try OpenedSource.open(
+                    url: url, isLive: true,
+                    liveCancellation: token, diagnostics: diagnostics
+                )
+                try decoder.adopt(source)
+                trace.mark("adopt.return")
+                var frames = 0
+                var buffers = 0
+                var exact = true
+                while frames < expectedFrames && buffers < 4096 {
+                    guard let buffer = try decoder.readNextBuffer() else {
+                        trace.record("earlyEOF", 1)
+                        return
+                    }
+                    let n = CMSampleBufferGetNumSamples(buffer)
+                    guard n > 0 else { trace.record("emptyPCM", 1); return }
+                    if buffers == 0 { trace.mark("firstPCM") }
+                    let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
+                    if CMTimeCompare(pts, CMTime(value: Int64(frames), timescale: 48_000)) != 0 {
+                        exact = false
+                    }
+                    guard let block = CMSampleBufferGetDataBuffer(buffer) else {
+                        trace.record("missingPCM", 1)
+                        return
+                    }
+                    let size = CMBlockBufferGetDataLength(block)
+                    guard size == n * 8 else {
+                        trace.record("wrongPCMSize", 1)
+                        return
+                    }
+                    var data = Data(count: size)
+                    let copied = data.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+                        CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: size, destination: raw.baseAddress!)
+                    }
+                    if copied != kCMBlockBufferNoErr || data.contains(where: { $0 != 0 }) {
+                        exact = false
+                    }
+                    frames += n
+                    buffers += 1
+                }
+                trace.record("frames", frames)
+                trace.record("buffers", buffers)
+                trace.record("pcmExact", exact ? 1 : 0)
+                trace.mark("stalledRead.entry")
+                do {
+                    let next = try decoder.readNextBuffer()
+                    trace.record("unexpectedRead", next == nil ? 0 : 1)
+                } catch ApoloError.readFailed(let code) {
+                    trace.record("readCode", Int(code))
+                } catch {
+                    trace.record("unexpectedError", 1)
+                }
+                trace.mark("stalledRead.return")
+            } catch {
+                trace.record("setupError", 1)
+            }
+        }
+
+        let pending = await g0Until(seconds: 8) {
+            trace.timestamp("stalledRead.entry") != nil || trace.timestamp("owner.return") != nil
+        }
+        guard pending, trace.timestamp("open.success") != nil,
+              trace.timestamp("streamInfo.success") != nil,
+              trace.timestamp("firstPCM") != nil,
+              trace.timestamp("stalledRead.entry") != nil,
+              trace.value("frames") == expectedFrames,
+              trace.value("pcmExact") == 1 else {
+            trace.record("readinessFailed", 1)
+            XCTFail("Active PCM/stalled-read readiness missing before cancellation")
+            token.cancel()
+            _ = await g0Until(seconds: 8) { trace.timestamp("owner.return") != nil }
+            return
+        }
+        let sent = await g0Until(seconds: 5) {
+            trace.timestamp("first.sent") != nil
+        }
+        guard sent else {
+            trace.record("readinessFailed", 2)
+            XCTFail("Paced prefix not fully sent")
+            token.cancel()
+            _ = await g0Until(seconds: 8) { trace.timestamp("owner.return") != nil }
+            return
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        guard trace.timestamp("stalledRead.return") == nil,
+              trace.timestamp("owner.return") == nil else {
+            trace.record("readinessFailed", 3)
+            XCTFail("Decoder returned before cancellation")
+            return
+        }
+        let probeSeconds = try XCTUnwrap(trace.seconds(from: "open.success", to: "streamInfo.success"))
+        XCTAssertGreaterThanOrEqual(probeSeconds, 0)
+        XCTAssertLessThan(probeSeconds, 8)
+        trace.record("activeReady", 1)
+        trace.record("cancelOnMain", g0IsOnMainThread() ? 1 : 0)
+        trace.mark("cancel.entry")
+        token.cancel()
+        trace.mark("cancel.return")
+        let returned = await g0Until(seconds: 8) {
+            trace.timestamp("owner.return") != nil
+        }
+        XCTAssertTrue(returned)
+        XCTAssertEqual(trace.value("cancelOnMain"), 1)
+        XCTAssertEqual(trace.value("readCode"), -5)
+        XCTAssertNil(trace.value("unexpectedRead"))
+        XCTAssertNil(trace.value("unexpectedError"))
+        XCTAssertNil(trace.value("setupError"))
+        XCTAssertEqual(trace.value("postCloseNil"), 1)
+        XCTAssertEqual(trace.value("requests"), 1)
+        XCTAssertEqual(trace.value("first.bytes"), G0ProbeFixture.activeWAV.count)
+        XCTAssertEqual(trace.value("first.chunks"), 40)
+        XCTAssertNil(trace.value("serverError"))
+        for endpoint in ["cancel.return", "stalledRead.return", "decoder.close.return", "owner.return"] {
+            let elapsed = try XCTUnwrap(trace.seconds(from: "cancel.entry", to: endpoint))
+            XCTAssertGreaterThanOrEqual(elapsed, 0, endpoint)
+            XCTAssertLessThan(elapsed, 8, endpoint)
+        }
+    }
+
+    @MainActor
+    func testG0CancelActiveLiveHostAndObserveReset() async throws {
+        let trace = G0LiveAVIOTrace()
+        defer { trace.emit("host", marker: "G0_LIVE_ACTIVE") }
+        let station = try G0EpochLoopbackStation(
+            trace: trace, payload: G0ProbeFixture.activeWAV, paced: true
+        )
+        let token = LiveStreamCancellation()
+        let diagnostics = AudioDiagnostics()
+        let epoch: UInt64 = 71
+        diagnostics.setHandler { event in
+            if event.hasPrefix("probe.open ") && event.contains("code=0") {
+                trace.mark("open.success")
+            } else if event.hasPrefix("probe.streamInfo ") {
+                trace.mark("streamInfo.success")
+            } else if event.hasPrefix("renderer.decodeFailure ") {
+                trace.mark("decodeFailure")
+                if let field = event.split(separator: " ").first(where: { $0.hasPrefix("readMs=") }),
+                   let ms = Int(field.dropFirst(7)) {
+                    trace.record("failedReadMs", ms)
+                }
+            }
+        }
+        let host = LibavcodecAudioHost(
+            onState: { state, callbackEpoch in
+                if callbackEpoch != epoch {
+                    trace.increment("wrongEpoch")
+                }
+                switch state {
+                case .loading: trace.mark("host.loading")
+                case .playing:
+                    trace.increment("playing")
+                    trace.mark("host.playing")
+                case .failed(let message):
+                    trace.increment("failed")
+                    trace.record("failedEIO", message.contains("(-5)") ? 1 : 0)
+                    trace.mark("host.failed")
+                case .idle:
+                    trace.increment("idle")
+                    trace.mark("host.idle")
+                case .finished: trace.increment("finished")
+                case .paused: trace.increment("paused")
+                }
+            },
+            onTime: { _, _ in },
+            onTrackChange: { _, _ in trace.increment("trackChanges") },
+            diagnostics: diagnostics
+        )
+        defer { token.cancel(); host.stop(); station.close() }
+        host.volume = 0
+        host.configure(equalizer: .flat, limiterEnabled: false, trackGainDB: 0)
+        let ready = await g0Until(seconds: 5) {
+            trace.timestamp("listener.ready") != nil
+        }
+        guard ready else { XCTFail("Listener not ready"); return }
+        let port = try XCTUnwrap(station.port)
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/first.wav"))
+        let source = try await Task.detached(priority: .userInitiated) {
+            try OpenedSource.open(
+                url: url, isLive: true, liveCancellation: token, diagnostics: diagnostics
+            )
+        }.value
+        XCTAssertEqual(source.info.audioTracks.count, 1)
+        let probeSeconds = try XCTUnwrap(trace.seconds(from: "open.success", to: "streamInfo.success"))
+        guard probeSeconds >= 0, probeSeconds < 8 else {
+            trace.record("readinessFailed", 1)
+            XCTFail("Probe did not complete within 8s without cancellation")
+            source.close()
+            return
+        }
+        host.load(source: source, isLive: true, epoch: epoch)
+        let playing = await g0Until(seconds: 8) {
+            trace.timestamp("host.playing") != nil || trace.timestamp("host.failed") != nil
+        }
+        guard playing, trace.timestamp("host.playing") != nil else {
+            XCTFail("Host did not reach live PCM/playing")
+            return
+        }
+        // Wait for the server to stop sending, then allow the full
+        // 3.413s PCM prefix to drain. No natural timeout is acceptable.
+        let sent = await g0Until(seconds: 5) {
+            trace.timestamp("first.sent") != nil || trace.timestamp("host.failed") != nil
+        }
+        guard sent, trace.timestamp("first.sent") != nil,
+              trace.timestamp("host.failed") == nil else {
+            trace.record("readinessFailed", 2)
+            XCTFail("Paced prefix not fully sent before host failure")
+            return
+        }
+        try await Task.sleep(for: .milliseconds(4400))
+        guard trace.timestamp("host.failed") == nil,
+              trace.timestamp("decodeFailure") == nil,
+              trace.timestamp("host.idle") == nil else {
+            trace.record("readinessFailed", 3)
+            XCTFail("Host failed before cancellation")
+            return
+        }
+        let sinceSent = try XCTUnwrap(trace.seconds(from: "first.sent", to: "host.playing"))
+        trace.record("playingAfterSend", sinceSent >= 0 ? 1 : 0)
+        trace.record("activeReady", 1)
+        trace.record("cancelOnMain", g0IsOnMainThread() ? 1 : 0)
+        trace.mark("cancel.entry")
+        token.cancel()
+        trace.mark("cancel.return")
+        host.stop()
+        trace.mark("stop.enqueueReturn")
+        let stopped = await g0Until(seconds: 8) {
+            trace.timestamp("host.idle") != nil
+        }
+        XCTAssertTrue(stopped)
+        XCTAssertEqual(trace.value("cancelOnMain"), 1)
+        XCTAssertNotNil(trace.timestamp("open.success"))
+        XCTAssertNotNil(trace.timestamp("streamInfo.success"))
+        XCTAssertEqual(trace.value("playing"), 1)
+        XCTAssertEqual(trace.value("failed"), 1)
+        XCTAssertEqual(trace.value("failedEIO"), 1)
+        XCTAssertGreaterThanOrEqual(trace.value("failedReadMs") ?? 0, 100)
+        XCTAssertEqual(trace.value("idle"), 1)
+        XCTAssertEqual(trace.value("wrongEpoch") ?? 0, 0)
+        XCTAssertEqual(trace.value("finished") ?? 0, 0)
+        XCTAssertEqual(trace.value("trackChanges") ?? 0, 0)
+        XCTAssertEqual(trace.value("requests"), 1)
+        XCTAssertEqual(trace.value("first.bytes"), G0ProbeFixture.activeWAV.count)
+        XCTAssertEqual(trace.value("first.chunks"), 40)
+        XCTAssertNil(trace.value("serverError"))
+        for endpoint in ["cancel.return", "decodeFailure", "host.failed", "stop.enqueueReturn", "host.idle"] {
+            let elapsed = try XCTUnwrap(trace.seconds(from: "cancel.entry", to: endpoint))
+            XCTAssertGreaterThanOrEqual(elapsed, 0, endpoint)
+            XCTAssertLessThan(elapsed, 8, endpoint)
+        }
+        let failureToIdle = try XCTUnwrap(trace.seconds(from: "host.failed", to: "host.idle"))
+        XCTAssertGreaterThanOrEqual(failureToIdle, 0)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(trace.value("playing"), 1)
+        XCTAssertEqual(trace.value("failed"), 1)
+        XCTAssertEqual(trace.value("idle"), 1)
+        // idle is emitted after reset/decoder.close on the owner queue,
+        // not an independent count of freed allocations or physical silence.
+        trace.mark("observation.return")
+    }
+
+    // Foundation marks Thread.isMainThread unavailable directly in async contexts.
+    @MainActor
+    private func g0IsOnMainThread() -> Bool {
+        Thread.isMainThread
+    }
+
     private func g0Configuration() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [G0StalledLiveURLProtocol.self]
@@ -1080,6 +1389,17 @@ private struct G0ProbeFixture: Sendable {
         return data
     }()
 
+    // 640 KiB = 163840 stereo PCM16 frames (3.413333 s at 48 kHz).
+    // 40 paced 16 KiB chunks; total exceeds ring capacity, but the
+    // consumer drains concurrently. Never deliver the whole prefix at once.
+    // Upstream ffprobe 7.1.5 needed 512 KiB PCM in three local pipe trials.
+    static let activePCMBytes = 640 * 1024
+    static let activeWAV: Data = {
+        var data = Data(streamInfoWAV.prefix(44))
+        data.append(Data(repeating: 0, count: activePCMBytes))
+        return data
+    }()
+
     // RIFF/WAVE signature and length only, deliberately no fmt/data chunks.
     static let truncatedWAV = Data([
         0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x10, 0x00,
@@ -1160,11 +1480,15 @@ private final class G0EpochLoopbackStation: @unchecked Sendable {
     private let lock = NSLock()
     private var connections: [NWConnection] = []
     private var closed = false
+    private let payload: Data
+    private let paced: Bool
 
     var port: UInt16? { listener.port?.rawValue }
 
-    init(trace: G0LiveAVIOTrace) throws {
+    init(trace: G0LiveAVIOTrace, payload: Data = G0ProbeFixture.streamInfoWAV, paced: Bool = false) throws {
         self.trace = trace
+        self.payload = payload
+        self.paced = paced
         let parameters = NWParameters.tcp
         parameters.requiredInterfaceType = .loopback
         listener = try NWListener(using: parameters, on: .any)
@@ -1227,7 +1551,17 @@ private final class G0EpochLoopbackStation: @unchecked Sendable {
                  + "Content-Length: 2097196\r\nCache-Control: no-store\r\n"
                  + "Connection: close\r\n\r\n").utf8
             )
-            let body = G0ProbeFixture.streamInfoWAV
+            let body = self.payload
+            if self.paced {
+                connection.send(content: header + body.prefix(44), completion: .contentProcessed { error in
+                    if error != nil {
+                        self.trace.record("serverError", 4)
+                    } else {
+                        self.sendPaced(connection, name: name, offset: 44)
+                    }
+                })
+                return
+            }
             connection.send(content: header + body, completion: .contentProcessed { error in
                 if error != nil {
                     self.trace.record("serverError", 4)
@@ -1238,6 +1572,40 @@ private final class G0EpochLoopbackStation: @unchecked Sendable {
             })
             // Keep the socket open, with the remaining body unsent.
         }
+    }
+
+    // One outstanding send at a time. 16 KiB per 25ms is bounded and
+    // permits concurrent probe reads; not a guarantee of ring occupancy.
+    private func sendPaced(_ connection: NWConnection, name: String, offset: Int) {
+        lock.lock()
+        let stopped = closed
+        lock.unlock()
+        guard !stopped else { return }
+        guard offset < payload.count else {
+            trace.record("\(name).bytes", offset)
+            trace.mark("\(name).sent")
+            return
+        }
+        let end = min(offset + 16 * 1024, payload.count)
+        let chunk = Data(payload[offset..<end])
+        connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
+            guard let self else { return }
+            if error != nil {
+                self.trace.record("serverError", 5)
+                return
+            }
+            self.trace.increment("\(name).chunks")
+            self.trace.record("\(name).progressBytes", end)
+            if end == self.payload.count {
+                self.trace.record("\(name).bytes", end)
+                self.trace.mark("\(name).sent")
+                // Leave the socket open. No EOF or explicit error.
+                return
+            }
+            self.queue.asyncAfter(deadline: .now() + .milliseconds(25)) { [weak self] in
+                self?.sendPaced(connection, name: name, offset: end)
+            }
+        })
     }
 
     func close() {
