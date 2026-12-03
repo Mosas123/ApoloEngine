@@ -888,14 +888,14 @@ final class LiveHTTPStreamTests: XCTestCase {
         return true
     }
 
-    // The decoder and host use real TCP loopback, with an incomplete but
-    // long enough silent PCM prefix to pass the two-second stream analysis.
+    // Real TCP loopback with paced PCM and a fixed, incomplete prefix.
+    // Probe readiness must be observed before cancellation, not assumed.
     @MainActor
     func testG0CancelActiveLiveDecoderAfterExactPCM() async throws {
         let trace = G0LiveAVIOTrace()
         defer { trace.emit("decoder", marker: "G0_LIVE_ACTIVE") }
         let station = try G0EpochLoopbackStation(
-            trace: trace, payload: G0ProbeFixture.activeWAV
+            trace: trace, payload: G0ProbeFixture.activeWAV, paced: true
         )
         let token = LiveStreamCancellation()
         defer { token.cancel(); station.close() }
@@ -991,15 +991,39 @@ final class LiveHTTPStreamTests: XCTestCase {
         let pending = await g0Until(seconds: 8) {
             trace.timestamp("stalledRead.entry") != nil || trace.timestamp("owner.return") != nil
         }
-        XCTAssertTrue(pending)
-        XCTAssertNotNil(trace.timestamp("open.success"))
-        XCTAssertNotNil(trace.timestamp("streamInfo.success"))
-        XCTAssertNotNil(trace.timestamp("firstPCM"))
-        XCTAssertEqual(trace.value("frames"), expectedFrames)
-        XCTAssertEqual(trace.value("pcmExact"), 1)
-        XCTAssertNotNil(trace.timestamp("stalledRead.entry"))
+        guard pending, trace.timestamp("open.success") != nil,
+              trace.timestamp("streamInfo.success") != nil,
+              trace.timestamp("firstPCM") != nil,
+              trace.timestamp("stalledRead.entry") != nil,
+              trace.value("frames") == expectedFrames,
+              trace.value("pcmExact") == 1 else {
+            trace.record("readinessFailed", 1)
+            XCTFail("Active PCM/stalled-read readiness missing before cancellation")
+            token.cancel()
+            _ = await g0Until(seconds: 8) { trace.timestamp("owner.return") != nil }
+            return
+        }
+        let sent = await g0Until(seconds: 5) {
+            trace.timestamp("first.sent") != nil
+        }
+        guard sent else {
+            trace.record("readinessFailed", 2)
+            XCTFail("Paced prefix not fully sent")
+            token.cancel()
+            _ = await g0Until(seconds: 8) { trace.timestamp("owner.return") != nil }
+            return
+        }
         try await Task.sleep(for: .milliseconds(100))
-        XCTAssertNil(trace.timestamp("stalledRead.return"))
+        guard trace.timestamp("stalledRead.return") == nil,
+              trace.timestamp("owner.return") == nil else {
+            trace.record("readinessFailed", 3)
+            XCTFail("Decoder returned before cancellation")
+            return
+        }
+        let probeSeconds = try XCTUnwrap(trace.seconds(from: "open.success", to: "streamInfo.success"))
+        XCTAssertGreaterThanOrEqual(probeSeconds, 0)
+        XCTAssertLessThan(probeSeconds, 8)
+        trace.record("activeReady", 1)
         trace.record("cancelOnMain", g0IsOnMainThread() ? 1 : 0)
         trace.mark("cancel.entry")
         token.cancel()
@@ -1016,6 +1040,7 @@ final class LiveHTTPStreamTests: XCTestCase {
         XCTAssertEqual(trace.value("postCloseNil"), 1)
         XCTAssertEqual(trace.value("requests"), 1)
         XCTAssertEqual(trace.value("first.bytes"), G0ProbeFixture.activeWAV.count)
+        XCTAssertEqual(trace.value("first.chunks"), 40)
         XCTAssertNil(trace.value("serverError"))
         for endpoint in ["cancel.return", "stalledRead.return", "decoder.close.return", "owner.return"] {
             let elapsed = try XCTUnwrap(trace.seconds(from: "cancel.entry", to: endpoint))
@@ -1029,7 +1054,7 @@ final class LiveHTTPStreamTests: XCTestCase {
         let trace = G0LiveAVIOTrace()
         defer { trace.emit("host", marker: "G0_LIVE_ACTIVE") }
         let station = try G0EpochLoopbackStation(
-            trace: trace, payload: G0ProbeFixture.activeWAV
+            trace: trace, payload: G0ProbeFixture.activeWAV, paced: true
         )
         let token = LiveStreamCancellation()
         let diagnostics = AudioDiagnostics()
@@ -1087,6 +1112,13 @@ final class LiveHTTPStreamTests: XCTestCase {
             )
         }.value
         XCTAssertEqual(source.info.audioTracks.count, 1)
+        let probeSeconds = try XCTUnwrap(trace.seconds(from: "open.success", to: "streamInfo.success"))
+        guard probeSeconds >= 0, probeSeconds < 8 else {
+            trace.record("readinessFailed", 1)
+            XCTFail("Probe did not complete within 8s without cancellation")
+            source.close()
+            return
+        }
         host.load(source: source, isLive: true, epoch: epoch)
         let playing = await g0Until(seconds: 8) {
             trace.timestamp("host.playing") != nil || trace.timestamp("host.failed") != nil
@@ -1095,11 +1127,28 @@ final class LiveHTTPStreamTests: XCTestCase {
             XCTFail("Host did not reach live PCM/playing")
             return
         }
-        // Live enqueueDecoded emits playing on its first buffer, not
-        // renderer.firstPCM. Wait longer than the 2.56s supplied audio.
-        try await Task.sleep(for: .milliseconds(3500))
-        XCTAssertNil(trace.timestamp("host.failed"))
-        XCTAssertNil(trace.timestamp("host.idle"))
+        // Wait for the server to stop sending, then allow the full
+        // 3.413s PCM prefix to drain. No natural timeout is acceptable.
+        let sent = await g0Until(seconds: 5) {
+            trace.timestamp("first.sent") != nil || trace.timestamp("host.failed") != nil
+        }
+        guard sent, trace.timestamp("first.sent") != nil,
+              trace.timestamp("host.failed") == nil else {
+            trace.record("readinessFailed", 2)
+            XCTFail("Paced prefix not fully sent before host failure")
+            return
+        }
+        try await Task.sleep(for: .milliseconds(4400))
+        guard trace.timestamp("host.failed") == nil,
+              trace.timestamp("decodeFailure") == nil,
+              trace.timestamp("host.idle") == nil else {
+            trace.record("readinessFailed", 3)
+            XCTFail("Host failed before cancellation")
+            return
+        }
+        let sinceSent = try XCTUnwrap(trace.seconds(from: "first.sent", to: "host.playing"))
+        trace.record("playingAfterSend", sinceSent >= 0 ? 1 : 0)
+        trace.record("activeReady", 1)
         trace.record("cancelOnMain", g0IsOnMainThread() ? 1 : 0)
         trace.mark("cancel.entry")
         token.cancel()
@@ -1123,6 +1172,7 @@ final class LiveHTTPStreamTests: XCTestCase {
         XCTAssertEqual(trace.value("trackChanges") ?? 0, 0)
         XCTAssertEqual(trace.value("requests"), 1)
         XCTAssertEqual(trace.value("first.bytes"), G0ProbeFixture.activeWAV.count)
+        XCTAssertEqual(trace.value("first.chunks"), 40)
         XCTAssertNil(trace.value("serverError"))
         for endpoint in ["cancel.return", "decodeFailure", "host.failed", "stop.enqueueReturn", "host.idle"] {
             let elapsed = try XCTUnwrap(trace.seconds(from: "cancel.entry", to: endpoint))
@@ -1339,10 +1389,11 @@ private struct G0ProbeFixture: Sendable {
         return data
     }()
 
-    // 480 KiB = 122880 stereo PCM16 frames = 2.56 s at 48 kHz.
-    // Below the 512 KiB production ring limit, above the 2 s probe budget.
-    // Silence makes exact Float32 PCM checking and muted host testing safe.
-    static let activePCMBytes = 480 * 1024
+    // 640 KiB = 163840 stereo PCM16 frames (3.413333 s at 48 kHz).
+    // 40 paced 16 KiB chunks; total exceeds ring capacity, but the
+    // consumer drains concurrently. Never deliver the whole prefix at once.
+    // Upstream ffprobe 7.1.5 needed 512 KiB PCM in three local pipe trials.
+    static let activePCMBytes = 640 * 1024
     static let activeWAV: Data = {
         var data = Data(streamInfoWAV.prefix(44))
         data.append(Data(repeating: 0, count: activePCMBytes))
@@ -1430,12 +1481,14 @@ private final class G0EpochLoopbackStation: @unchecked Sendable {
     private var connections: [NWConnection] = []
     private var closed = false
     private let payload: Data
+    private let paced: Bool
 
     var port: UInt16? { listener.port?.rawValue }
 
-    init(trace: G0LiveAVIOTrace, payload: Data = G0ProbeFixture.streamInfoWAV) throws {
+    init(trace: G0LiveAVIOTrace, payload: Data = G0ProbeFixture.streamInfoWAV, paced: Bool = false) throws {
         self.trace = trace
         self.payload = payload
+        self.paced = paced
         let parameters = NWParameters.tcp
         parameters.requiredInterfaceType = .loopback
         listener = try NWListener(using: parameters, on: .any)
@@ -1499,6 +1552,16 @@ private final class G0EpochLoopbackStation: @unchecked Sendable {
                  + "Connection: close\r\n\r\n").utf8
             )
             let body = self.payload
+            if self.paced {
+                connection.send(content: header + body.prefix(44), completion: .contentProcessed { error in
+                    if error != nil {
+                        self.trace.record("serverError", 4)
+                    } else {
+                        self.sendPaced(connection, name: name, offset: 44)
+                    }
+                })
+                return
+            }
             connection.send(content: header + body, completion: .contentProcessed { error in
                 if error != nil {
                     self.trace.record("serverError", 4)
@@ -1509,6 +1572,40 @@ private final class G0EpochLoopbackStation: @unchecked Sendable {
             })
             // Keep the socket open, with the remaining body unsent.
         }
+    }
+
+    // One outstanding send at a time. 16 KiB per 25ms is bounded and
+    // permits concurrent probe reads; not a guarantee of ring occupancy.
+    private func sendPaced(_ connection: NWConnection, name: String, offset: Int) {
+        lock.lock()
+        let stopped = closed
+        lock.unlock()
+        guard !stopped else { return }
+        guard offset < payload.count else {
+            trace.record("\(name).bytes", offset)
+            trace.mark("\(name).sent")
+            return
+        }
+        let end = min(offset + 16 * 1024, payload.count)
+        let chunk = Data(payload[offset..<end])
+        connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
+            guard let self else { return }
+            if error != nil {
+                self.trace.record("serverError", 5)
+                return
+            }
+            self.trace.increment("\(name).chunks")
+            self.trace.record("\(name).progressBytes", end)
+            if end == self.payload.count {
+                self.trace.record("\(name).bytes", end)
+                self.trace.mark("\(name).sent")
+                // Leave the socket open. No EOF or explicit error.
+                return
+            }
+            self.queue.asyncAfter(deadline: .now() + .milliseconds(25)) { [weak self] in
+                self?.sendPaced(connection, name: name, offset: end)
+            }
+        })
     }
 
     func close() {
