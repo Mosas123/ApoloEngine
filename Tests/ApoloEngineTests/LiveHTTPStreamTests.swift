@@ -2077,6 +2077,258 @@ final class LiveHTTPStreamTests: XCTestCase {
         XCTAssertEqual(engine.loadEpoch, epoch)
     }
 
+    @MainActor
+    func testG0InitialExplicitRecoveryRecover() async throws {
+        try await runG0InitialExplicitRecovery(status: 503, mode: "recover")
+    }
+
+    @MainActor
+    func testG0InitialExplicitRecoveryExhaust() async throws {
+        try await runG0InitialExplicitRecovery(status: 503, mode: "exhaust")
+    }
+
+    @MainActor
+    func testG0InitialExplicitRecoveryStop() async throws {
+        try await runG0InitialExplicitRecovery(status: 503, mode: "stop")
+    }
+
+    @MainActor
+    func testG0InitialExplicitRecoveryReplace() async throws {
+        try await runG0InitialExplicitRecovery(status: 503, mode: "replace")
+    }
+
+    @MainActor
+    func testG0InitialExplicitRecoveryTerminal401() async throws {
+        try await runG0InitialExplicitRecovery(status: 401, mode: "terminal")
+    }
+
+    @MainActor
+    func testG0InitialExplicitRecoveryTerminal403() async throws {
+        try await runG0InitialExplicitRecovery(status: 403, mode: "terminal")
+    }
+
+    @MainActor
+    func testG0InitialExplicitRecoveryTerminal404() async throws {
+        try await runG0InitialExplicitRecovery(status: 404, mode: "terminal")
+    }
+
+    @MainActor
+    func testG0InitialExplicitRecoveryTerminal410() async throws {
+        try await runG0InitialExplicitRecovery(status: 410, mode: "terminal")
+    }
+
+    // Do not change the throwing loadLive contract: the caller explicitly
+    // elects to retain this engine and requests recovery via play().
+    @MainActor
+    private func runG0InitialExplicitRecovery(status: Int, mode: String) async throws {
+        let trace = G0LiveAVIOTrace()
+        defer { trace.emit("\(mode).\(status)", marker: "G0_LIVE_INITIAL_RECOVERY") }
+        let station = try G0EpochLoopbackStation(
+            trace: trace, payload: G0ProbeFixture.activeWAV,
+            paced: true, icyTitles: true, retryTracking: true,
+            retryStatus: mode == "exhaust" ? 503 : nil, firstRequestStatus: status
+        )
+        let engine = ApoloEngine(managesSystemMediaControls: false, managesAudioSession: false)
+        engine.limiterEnabled = false
+        var didStop = false
+        defer {
+            engine.setDiagnosticHandler(nil)
+            if !didStop { engine.stop() }
+            station.close()
+        }
+        installG0BudgetDiagnostics(engine, trace: trace)
+        let listening = await g0Until(seconds: 5) { trace.timestamp("listener.ready") != nil }
+        guard listening else { XCTFail("Listener not ready"); return }
+        let port = try XCTUnwrap(station.port)
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/first.wav"))
+        let second = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/second.wav"))
+        let firstEpoch = engine.loadEpoch &+ 1
+        trace.mark("load.entry")
+        do {
+            try await engine.loadLive(url: url, sourceMIMEType: "audio/x-icy")
+            XCTFail("Initial rejection unexpectedly opened")
+            return
+        } catch ApoloError.openFailed(let code) {
+            XCTAssertLessThan(code, 0)
+            trace.record("initialOpenCode", Int(code))
+        } catch {
+            XCTFail("Unexpected initial open error: \(error)")
+            return
+        }
+        trace.mark("load.return")
+        guard case .failed = engine.state else { XCTFail("Expected initial failed state"); return }
+        XCTAssertEqual(engine.loadEpoch, firstEpoch)
+        XCTAssertEqual(engine.currentTrack?.url, url)
+        XCTAssertNil(engine.media)
+        XCTAssertNil(engine.liveTitle)
+        XCTAssertEqual(trace.value("first.status"), status)
+        XCTAssertEqual(trace.value("requests"), 1)
+        XCTAssertEqual(trace.value("publishedFailed") ?? 0, 0)
+        XCTAssertEqual(trace.value("publishedPlaying") ?? 0, 0)
+        XCTAssertNil(trace.timestamp("retry.request"))
+
+        // This action is a real public API call, not direct invocation of
+        // the private reconnect scheduler or mutation of its state.
+        trace.mark("play.entry")
+        engine.play()
+        trace.mark("play.return")
+        XCTAssertEqual(trace.value("lifecycle.play.\(firstEpoch)"), 1)
+        XCTAssertEqual(engine.loadEpoch, firstEpoch)
+        XCTAssertEqual(trace.value("requests"), 1)
+        let nextEpoch = firstEpoch &+ 1
+
+        switch mode {
+        case "terminal":
+            // The next server response would be valid audio if the engine
+            // mistakenly retried, so no request is the relevant evidence.
+            try await observeG0BudgetFailure(engine, trace: trace, epoch: firstEpoch,
+                                             url: url, expectedRequests: 1)
+            XCTAssertEqual(trace.value("publishedFailed") ?? 0, 0)
+            XCTAssertEqual(trace.value("publishedPlaying") ?? 0, 0)
+            XCTAssertNil(trace.timestamp("retry.request"))
+        case "exhaust":
+            let finalEpoch = firstEpoch &+ 3
+            let finished = await g0Until(seconds: 25) {
+                if case .failed = engine.state {
+                    return engine.loadEpoch == finalEpoch
+                        && trace.timestamp("lifecycle.state.failed.\(finalEpoch)") != nil
+                }
+                return false
+            }
+            guard finished else { XCTFail("Expected exhausted initial recovery"); return }
+            trace.mark("final.failed")
+            for attempt in 1...3 {
+                let epoch = firstEpoch &+ UInt64(attempt)
+                let from = attempt == 1 ? "play.entry" : "lifecycle.state.failed.\(epoch - 1)"
+                let request = attempt == 1 ? "retry" : "retry.\(attempt + 1)"
+                let delay = try XCTUnwrap(trace.seconds(from: from, to: "\(request).request"))
+                let nominal = Double(1 << (attempt - 1))
+                XCTAssertGreaterThanOrEqual(delay, nominal - 0.05)
+                XCTAssertLessThan(delay, nominal + 7)
+                XCTAssertEqual(trace.value("\(request).status"), 503)
+                XCTAssertEqual(trace.value("lifecycle.state.failed.\(epoch)"), 1)
+                XCTAssertNil(trace.value("lifecycle.load.\(epoch)"))
+            }
+            try await observeG0BudgetFailure(engine, trace: trace, epoch: finalEpoch,
+                                             url: url, expectedRequests: 4)
+            XCTAssertEqual(trace.value("publishedFailed"), 3)
+            XCTAssertEqual(trace.value("publishedPlaying") ?? 0, 0)
+            XCTAssertEqual(trace.value("first.requests"), 4)
+        case "recover":
+            let ready = await g0Until(seconds: 10) {
+                engine.loadEpoch == nextEpoch && engine.state == .playing
+                    && engine.liveTitle == "R" && trace.timestamp("retry.sent") != nil
+            }
+            guard ready else { XCTFail("Explicit recovery never reached Playing"); return }
+            trace.mark("recovered")
+            let delay = try XCTUnwrap(trace.seconds(from: "play.entry", to: "retry.request"))
+            XCTAssertGreaterThanOrEqual(delay, 0.95)
+            XCTAssertLessThan(delay, 8)
+            XCTAssertEqual(engine.currentTrack?.url, url)
+            XCTAssertEqual(engine.diagnostics.route, .libavcodec)
+            XCTAssertEqual(engine.media?.audioTracks.count, 1)
+            XCTAssertEqual(trace.value("retry.chunks"), 40)
+            XCTAssertEqual(trace.value("retry.bytes"), G0ProbeFixture.activeWAV.count)
+            XCTAssertEqual(trace.value("requests"), 2)
+            XCTAssertEqual(trace.value("first.requests"), 2)
+            XCTAssertEqual(trace.value("publishedPlaying"), 1)
+            XCTAssertEqual(trace.value("publishedFailed") ?? 0, 0)
+            XCTAssertNil(trace.value("lifecycle.load.\(nextEpoch)"))
+            trace.record("recoveredPlaying", 1)
+            trace.mark("stop.entry")
+            engine.stop()
+            trace.mark("stop.return")
+            didStop = true
+            try await observeG0InitialRecoveryIdle(engine, trace: trace,
+                                                   epoch: nextEpoch &+ 1, requests: 2)
+        case "stop":
+            trace.mark("stop.entry")
+            engine.stop()
+            trace.mark("stop.return")
+            didStop = true
+            XCTAssertLessThan(try XCTUnwrap(trace.seconds(from: "play.entry", to: "stop.entry")), 1)
+            try await observeG0InitialRecoveryIdle(engine, trace: trace, epoch: nextEpoch, requests: 1)
+            XCTAssertNil(trace.timestamp("retry.request"))
+            XCTAssertEqual(trace.value("publishedPlaying") ?? 0, 0)
+            XCTAssertEqual(trace.value("publishedFailed") ?? 0, 0)
+        case "replace":
+            trace.mark("replace.entry")
+            XCTAssertLessThan(try XCTUnwrap(trace.seconds(from: "play.entry", to: "replace.entry")), 1)
+            try await engine.loadLive(url: second, sourceMIMEType: "audio/x-icy")
+            trace.mark("replace.return")
+            let ready = await g0Until(seconds: 8) {
+                engine.loadEpoch == nextEpoch && engine.state == .playing
+                    && engine.liveTitle == "B" && trace.timestamp("second.sent") != nil
+            }
+            guard ready else { XCTFail("Replacement did not reach Playing"); return }
+            trace.mark("replacement.ready")
+            let start = DispatchTime.now().uptimeNanoseconds
+            var samples = 0
+            var bad = 0
+            while DispatchTime.now().uptimeNanoseconds - start < 2_000_000_000 {
+                samples += 1
+                if engine.loadEpoch != nextEpoch || engine.state != .playing
+                    || engine.liveTitle != "B" || engine.currentTrack?.url != second
+                    || trace.value("requests") != 2 { bad += 1 }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            trace.record("replacementSamples", samples)
+            trace.record("badReplacementSamples", bad)
+            XCTAssertGreaterThan(samples, 0)
+            XCTAssertEqual(bad, 0)
+            XCTAssertEqual(trace.value("first.requests"), 1)
+            XCTAssertEqual(trace.value("second.requests"), 1)
+            XCTAssertEqual(trace.value("second.bytes"), G0ProbeFixture.activeWAV.count)
+            XCTAssertEqual(trace.value("second.chunks"), 40)
+            XCTAssertEqual(trace.value("publishedPlaying"), 1)
+            XCTAssertEqual(trace.value("publishedFailed") ?? 0, 0)
+            XCTAssertNil(trace.timestamp("retry.request"))
+            trace.mark("stop.entry")
+            engine.stop()
+            trace.mark("stop.return")
+            didStop = true
+            try await observeG0InitialRecoveryIdle(engine, trace: trace,
+                                                   epoch: nextEpoch &+ 1, requests: 2)
+            XCTAssertEqual(trace.value("first.requests"), 1)
+            XCTAssertNil(trace.timestamp("retry.request"))
+        default:
+            XCTFail("Unknown recovery mode")
+        }
+        XCTAssertEqual(trace.value("publishedFinished") ?? 0, 0)
+        XCTAssertNil(trace.value("serverError"))
+        XCTAssertEqual(trace.value("lifecycle.play.\(firstEpoch)"), 1)
+    }
+
+    @MainActor
+    private func observeG0InitialRecoveryIdle(
+        _ engine: ApoloEngine, trace: G0LiveAVIOTrace, epoch: UInt64, requests: Int
+    ) async throws {
+        trace.mark("idle.entry")
+        let start = DispatchTime.now().uptimeNanoseconds
+        var samples = 0
+        var bad = 0
+        let playing = trace.value("publishedPlaying") ?? 0
+        let failed = trace.value("publishedFailed") ?? 0
+        while DispatchTime.now().uptimeNanoseconds - start < 8_000_000_000 {
+            samples += 1
+            if engine.state != .idle || engine.loadEpoch != epoch || engine.currentTrack != nil
+                || engine.media != nil || engine.liveTitle != nil || engine.elapsed != 0
+                || trace.value("requests") != requests
+                || (trace.value("publishedPlaying") ?? 0) != playing
+                || (trace.value("publishedFailed") ?? 0) != failed { bad += 1 }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        trace.mark("idle.return")
+        trace.record("idleSamples", samples)
+        trace.record("badIdleSamples", bad)
+        trace.record("finalEpoch", Int(epoch))
+        XCTAssertGreaterThan(samples, 0)
+        XCTAssertEqual(bad, 0)
+        XCTAssertEqual(trace.value("requests"), requests)
+        XCTAssertEqual(engine.state, .idle)
+        XCTAssertEqual(engine.loadEpoch, epoch)
+    }
+
     // Foundation marks Thread.isMainThread unavailable directly in async contexts.
     @MainActor
     private func g0IsOnMainThread() -> Bool {
@@ -2381,10 +2633,11 @@ private final class G0EpochLoopbackStation: @unchecked Sendable {
     private let lateFirstTitle: Bool
     private let initialStatus: Int?
     private let retryStatus: Int?
+    private let firstRequestStatus: Int?
 
     var port: UInt16? { listener.port?.rawValue }
 
-    init(trace: G0LiveAVIOTrace, payload: Data = G0ProbeFixture.streamInfoWAV, paced: Bool = false, icyTitles: Bool = false, retryTracking: Bool = false, lateFirstTitle: Bool = false, initialStatus: Int? = nil, retryStatus: Int? = nil) throws {
+    init(trace: G0LiveAVIOTrace, payload: Data = G0ProbeFixture.streamInfoWAV, paced: Bool = false, icyTitles: Bool = false, retryTracking: Bool = false, lateFirstTitle: Bool = false, initialStatus: Int? = nil, retryStatus: Int? = nil, firstRequestStatus: Int? = nil) throws {
         self.trace = trace
         self.payload = payload
         self.paced = paced
@@ -2393,6 +2646,7 @@ private final class G0EpochLoopbackStation: @unchecked Sendable {
         self.lateFirstTitle = lateFirstTitle
         self.initialStatus = initialStatus
         self.retryStatus = retryStatus
+        self.firstRequestStatus = firstRequestStatus
         let parameters = NWParameters.tcp
         parameters.requiredInterfaceType = .loopback
         listener = try NWListener(using: parameters, on: .any)
@@ -2454,7 +2708,8 @@ private final class G0EpochLoopbackStation: @unchecked Sendable {
             let name = self.retryTracking && pathName == "first" && ordinal > 1
                 ? (ordinal == 2 ? "retry" : "retry.\(ordinal)") : pathName
             self.trace.markFirst("\(name).request")
-            if let status = self.initialStatus ?? (ordinal > 1 ? self.retryStatus : nil) {
+            let firstRejection = pathName == "first" && ordinal == 1 ? self.firstRequestStatus : nil
+            if let status = self.initialStatus ?? firstRejection ?? (ordinal > 1 ? self.retryStatus : nil) {
                 self.trace.record("\(name).status", status)
                 let reason: String
                 switch status {
