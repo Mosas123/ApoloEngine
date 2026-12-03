@@ -304,6 +304,114 @@ final class HTTPStreamTests: XCTestCase {
         print("G0_HTTP400_REPLAY prefixBytes=6291456 rejectionBodyBytes=2250 error=\(error) freshTailBytes=65536 eof=\(eof)")
     }
 
+    // Decoder-level oracle: reopen from zero and discard the decoded prefix.
+    // No seek (which applies a de-click ramp), no host recovery policy.
+    func testFieldHTTP400DecoderReopenMatchesSequentialPCM() throws {
+        let rate = 48_000
+        let frames = 40 * rate
+        let boundary = 6 << 20
+        let wav = makeWAV(sampleRate: rate, seconds: 40, variableSignal: true)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/field-pcm.wav"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = wav
+        defer { MockURLProtocol.resetFailures() }
+
+        let reference = try decodeFieldPCM(url: url)
+        XCTAssertTrue(reference.eof)
+        XCTAssertNil(reference.error)
+        XCTAssertEqual(reference.pcm.count, frames * 2 * 4)
+
+        MockURLProtocol.resetFailures()
+        let failed = try decodeFieldPCM(url: url, failAtOrAfter: boundary)
+        let rejected = MockURLProtocol.rejectedOffsets()
+        print("G0_HTTP400_PCM failureOffset=\(rejected.first ?? -1) rejectionCount=\(rejected.count) prefixFrames=\(failed.pcm.count / 8) error=\(failed.error.map { String($0) } ?? "nil") eof=\(failed.eof)")
+        XCTAssertEqual(rejected.count, 1)
+        XCTAssertGreaterThanOrEqual(rejected.first ?? -1, boundary)
+        XCTAssertEqual(failed.error, -5, "A rejected range must not become clean EOF")
+        XCTAssertFalse(failed.eof)
+        XCTAssertGreaterThan(failed.pcm.count, 0)
+        XCTAssertLessThan(failed.pcm.count, reference.pcm.count)
+        XCTAssertTrue(reference.pcm.prefix(failed.pcm.count).elementsEqual(failed.pcm))
+
+        MockURLProtocol.resetFailures()
+        let fresh = try decodeFieldPCM(url: url)
+        XCTAssertTrue(fresh.eof)
+        XCTAssertNil(fresh.error)
+        XCTAssertEqual(fresh.pcm.count, reference.pcm.count)
+        XCTAssertTrue(fresh.pcm.elementsEqual(reference.pcm))
+        guard failed.pcm.count > 0, failed.pcm.count < reference.pcm.count,
+              failed.pcm.count < fresh.pcm.count else {
+            XCTFail("Cannot establish a nonempty recovery boundary")
+            return
+        }
+        let recoveredTail = fresh.pcm.dropFirst(failed.pcm.count)
+        XCTAssertTrue(recoveredTail.elementsEqual(reference.pcm.dropFirst(failed.pcm.count)))
+        var stitched = failed.pcm
+        stitched.append(contentsOf: recoveredTail)
+        XCTAssertTrue(stitched.elementsEqual(reference.pcm), "No omitted or duplicated PCM")
+
+        // Same URL and size, identical prefix, one changed late sample.
+        // Known fixture bytes are a negative control, not a deployable validator.
+        var changed = wav
+        changed[changed.count - 4] ^= 1
+        XCTAssertEqual(changed.count, wav.count)
+        MockURLProtocol.resetFailures()
+        MockURLProtocol.payload = changed
+        let different = try decodeFieldPCM(url: url)
+        XCTAssertTrue(different.eof)
+        XCTAssertNil(different.error)
+        XCTAssertEqual(different.pcm.count, reference.pcm.count)
+        XCTAssertTrue(different.pcm.prefix(failed.pcm.count).elementsEqual(failed.pcm))
+        XCTAssertFalse(different.pcm.elementsEqual(reference.pcm))
+        XCTAssertFalse(different.pcm.dropFirst(failed.pcm.count).elementsEqual(recoveredTail))
+        print("G0_HTTP400_PCM referenceFrames=\(reference.pcm.count / 8) recoveredFrames=\(recoveredTail.count / 8) changedSourceControl=1")
+    }
+
+    private func decodeFieldPCM(
+        url: URL, failAtOrAfter: Int? = nil
+    ) throws -> (pcm: Data, error: Int32?, eof: Bool) {
+        let source = try OpenedSource.open(url: url, sessionConfiguration: makeConfiguration())
+        let decoder = AudioDecoder()
+        decoder.limiterEnabled = false
+        defer { decoder.close() }
+        try decoder.adopt(source)
+        if let boundary = failAtOrAfter {
+            MockURLProtocol.configureFailure(
+                offset: boundary, remaining: 5, status: 400,
+                body: Data(repeating: 0xee, count: 2250), atOrAfter: true
+            )
+        }
+        var pcm = Data()
+        for _ in 0..<10_000 {
+            let next: CMSampleBuffer?
+            do {
+                next = try decoder.readNextBuffer()
+            } catch ApoloError.readFailed(let code) {
+                return (pcm, code, false)
+            }
+            guard let buffer = next else { return (pcm, nil, true) }
+            let frames = CMSampleBufferGetNumSamples(buffer)
+            XCTAssertGreaterThan(frames, 0)
+            XCTAssertEqual(CMTimeCompare(
+                CMSampleBufferGetPresentationTimeStamp(buffer),
+                CMTime(value: Int64(pcm.count / 8), timescale: 48_000)
+            ), 0, "PCM timeline must be contiguous")
+            let block = try XCTUnwrap(CMSampleBufferGetDataBuffer(buffer))
+            let count = CMBlockBufferGetDataLength(block)
+            XCTAssertEqual(count, frames * 2 * 4)
+            guard count > 0 else { XCTFail("Empty PCM"); return (pcm, nil, false) }
+            var bytes = Data(count: count)
+            let status = bytes.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: count, destination: raw.baseAddress!)
+            }
+            XCTAssertEqual(status, kCMBlockBufferNoErr)
+            guard status == kCMBlockBufferNoErr else { return (pcm, nil, false) }
+            pcm.append(bytes)
+        }
+        XCTFail("Decoder did not terminate within the buffer budget")
+        return (pcm, nil, false)
+    }
+
     private func makeConfiguration() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [MockURLProtocol.self]
@@ -313,7 +421,8 @@ final class HTTPStreamTests: XCTestCase {
     private func makeWAV(
         sampleRate: Int = 44_100,
         seconds: Double = 0.25,
-        channels: Int = 2
+        channels: Int = 2,
+        variableSignal: Bool = false
     ) -> Data {
         let frames = Int(Double(sampleRate) * seconds)
         let blockAlign = channels * 2
@@ -343,9 +452,21 @@ final class HTTPStreamTests: XCTestCase {
         u16(16)
         data.append(contentsOf: Array("data".utf8))
         u32(UInt32(dataSize))
-        for _ in 0..<(frames * channels) {
-            var sample = Int16(1_000).littleEndian
-            data.append(Data(bytes: &sample, count: 2))
+        if variableSignal {
+            var state: UInt32 = 0x13579bdf
+            var samples = [Int16](repeating: 0, count: frames * channels)
+            for i in samples.indices {
+                state ^= state << 13
+                state ^= state >> 17
+                state ^= state << 5
+                samples[i] = Int16(Int(state & 0x1fff) - 4096).littleEndian
+            }
+            samples.withUnsafeBytes { data.append(contentsOf: $0) }
+        } else {
+            for _ in 0..<(frames * channels) {
+                var sample = Int16(1_000).littleEndian
+                data.append(Data(bytes: &sample, count: 2))
+            }
         }
         return data
     }
@@ -376,6 +497,8 @@ private final class MockURLProtocol: URLProtocol {
     nonisolated(unsafe) private static var failuresRemaining = 0
     nonisolated(unsafe) private static var failureStatus: Int?
     nonisolated(unsafe) private static var failureBody = Data()
+    nonisolated(unsafe) private static var failureAtOrAfter = false
+    nonisolated(unsafe) private static var rejectedRequestOffsets: [Int] = []
     nonisolated(unsafe) private static var requestOffsets: [Int] = []
 
     static func resetFailures() {
@@ -384,17 +507,26 @@ private final class MockURLProtocol: URLProtocol {
         failuresRemaining = 0
         failureStatus = nil
         failureBody = Data()
+        failureAtOrAfter = false
+        rejectedRequestOffsets = []
         requestOffsets = []
         failureLock.unlock()
     }
 
-    static func configureFailure(offset: Int, remaining: Int, status: Int?, body: Data = Data()) {
+    static func configureFailure(offset: Int, remaining: Int, status: Int?, body: Data = Data(), atOrAfter: Bool = false) {
         failureLock.lock()
         failureOffset = offset
         failuresRemaining = remaining
         failureStatus = status
         failureBody = body
+        failureAtOrAfter = atOrAfter
         failureLock.unlock()
+    }
+
+    static func rejectedOffsets() -> [Int] {
+        failureLock.lock()
+        defer { failureLock.unlock() }
+        return rejectedRequestOffsets
     }
 
     static func requests(at offset: Int) -> Int {
@@ -423,9 +555,14 @@ private final class MockURLProtocol: URLProtocol {
             .lowerBound ?? 0
         Self.failureLock.lock()
         Self.requestOffsets.append(requestedOffset)
-        let shouldFail = Self.failureOffset == requestedOffset
-            && Self.failuresRemaining > 0
-        if shouldFail { Self.failuresRemaining -= 1 }
+        let matches = Self.failureOffset.map {
+            Self.failureAtOrAfter ? requestedOffset >= $0 : requestedOffset == $0
+        } ?? false
+        let shouldFail = matches && Self.failuresRemaining > 0
+        if shouldFail {
+            Self.failuresRemaining -= 1
+            Self.rejectedRequestOffsets.append(requestedOffset)
+        }
         let injectedStatus = Self.failureStatus
         let injectedBody = Self.failureBody
         Self.failureLock.unlock()
