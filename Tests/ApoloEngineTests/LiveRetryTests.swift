@@ -43,26 +43,134 @@ final class LiveRetryTests: XCTestCase {
         let started = expectation(description: "reader started")
         let finished = expectation(description: "reader woke")
         let results = ReadResult()
+        let trace = CancellationTrace()
+        defer { trace.emit("original") }
         DispatchQueue.global(qos: .userInitiated).async {
+            trace.mark("reader.started")
             started.fulfill()
             var bytes = [UInt8](repeating: 0, count: 4)
+            trace.mark("read.entry")
             let count = bytes.withUnsafeMutableBufferPointer {
                 stream.read(into: $0.baseAddress!, count: 4)
             }
+            trace.mark("read.return")
             results.store(count)
+            trace.mark("finished.beforeFulfill")
             finished.fulfill()
+            trace.mark("finished.afterFulfill")
         }
 
         wait(for: [started], timeout: 1)
+        trace.mark("started.waitReturn")
         Thread.sleep(forTimeInterval: 0.05)
         let start = Date()
+        trace.mark("cancel.entry")
         token.cancel()
+        trace.mark("cancel.return")
         // CI simulators can briefly deschedule the blocked reader due to
         // QoS contention. The important invariant is waking well before the
         // 20-second network read timeout, not a strict 1-second wall clock.
+        trace.mark("finished.waitEntry")
         wait(for: [finished], timeout: 8)
+        trace.mark("finished.waitReturn")
+        let elapsed = Date().timeIntervalSince(start)
+        print("G0_LIVE_CANCEL_ORIGINAL wallSeconds=\(elapsed)")
         XCTAssertEqual(results.count, 0)
-        XCTAssertLessThan(Date().timeIntervalSince(start), 8)
+        XCTAssertLessThan(elapsed, 8)
+    }
+
+    // Controls use the same default QoS for reader and closer. No network
+    // task is started. A pre-read marker is not proof of condition wait entry.
+    func testG0DirectRingCloseTimeline() {
+        let ring = LiveAudioBuffer(capacity: 16)
+        runCancellationControl(
+            name: "ring",
+            read: { destination in ring.read(into: destination, count: 4) },
+            cancel: { ring.close() },
+            failed: { ring.hasFailed }
+        )
+    }
+
+    func testG0DirectStreamCloseTimeline() {
+        let stream = LiveHTTPStream(
+            url: URL(string: "https://station.example/stream")!, headers: [:]
+        )
+        runCancellationControl(
+            name: "stream",
+            read: { destination in stream.read(into: destination, count: 4) },
+            cancel: { stream.close() },
+            failed: { stream.hasError }
+        )
+    }
+
+    func testG0TokenCancelTimeline() {
+        let stream = LiveHTTPStream(
+            url: URL(string: "https://station.example/stream")!, headers: [:]
+        )
+        let token = LiveStreamCancellation()
+        token.register(stream)
+        runCancellationControl(
+            name: "token",
+            read: { destination in stream.read(into: destination, count: 4) },
+            cancel: { token.cancel() },
+            failed: { stream.hasError }
+        )
+    }
+
+    private func runCancellationControl(
+        name: String,
+        read: @escaping @Sendable (UnsafeMutablePointer<UInt8>) -> Int,
+        cancel: @escaping @Sendable () -> Void,
+        failed: @escaping @Sendable () -> Bool
+    ) {
+        let trace = CancellationTrace()
+        defer { trace.emit(name) }
+        let started = expectation(description: "\(name) reader about to read")
+        let finished = expectation(description: "\(name) reader returned")
+        let cancelled = expectation(description: "\(name) cancel returned")
+        let results = ReadResult()
+        let reader = DispatchQueue(label: "g0.reader.\(name)", qos: .default)
+        let closer = DispatchQueue(label: "g0.closer.\(name)", qos: .default)
+        reader.async {
+            var bytes = [UInt8](repeating: 0, count: 4)
+            trace.mark("reader.started")
+            started.fulfill()
+            trace.mark("read.entry")
+            let count = bytes.withUnsafeMutableBufferPointer {
+                read($0.baseAddress!)
+            }
+            trace.mark("read.return")
+            results.store(count)
+            trace.mark("finished.beforeFulfill")
+            finished.fulfill()
+            trace.mark("finished.afterFulfill")
+        }
+        wait(for: [started], timeout: 1)
+        trace.mark("started.waitReturn")
+        Thread.sleep(forTimeInterval: 0.05)
+        trace.mark("cancel.enqueue")
+        closer.async {
+            trace.mark("cancel.entry")
+            cancel()
+            trace.mark("cancel.return")
+            cancelled.fulfill()
+        }
+        trace.mark("finished.waitEntry")
+        wait(for: [cancelled, finished], timeout: 8)
+        trace.mark("finished.waitReturn")
+        XCTAssertEqual(results.count, 0)
+        XCTAssertFalse(failed(), "Cancellation must not be a network timeout")
+        guard let elapsed = trace.seconds(from: "cancel.enqueue", to: "finished.waitReturn"),
+              let wake = trace.seconds(from: "cancel.entry", to: "read.return"),
+              let close = trace.seconds(from: "cancel.entry", to: "cancel.return") else {
+            XCTFail("Missing timeline events")
+            return
+        }
+        XCTAssertGreaterThanOrEqual(wake, 0, "Reader returned before cancellation")
+        XCTAssertGreaterThanOrEqual(close, 0)
+        XCTAssertLessThan(elapsed, 8)
+        XCTAssertLessThan(wake, 8)
+        XCTAssertLessThan(close, 8)
     }
 
     func testTerminalHTTPStatusIsRecordedWithoutSourceURL() {
@@ -92,5 +200,39 @@ private final class ReadResult: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return value
+    }
+}
+
+
+/// Monotonic markers only; no logging from the read or close hot path.
+/// The timestamp precedes taking the trace lock; print once from the test.
+private final class CancellationTrace: @unchecked Sendable {
+    private let origin = DispatchTime.now().uptimeNanoseconds
+    private let lock = NSLock()
+    private var events: [String: UInt64] = [:]
+
+    func mark(_ name: String) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        events[name] = now
+        lock.unlock()
+    }
+
+    func seconds(from start: String, to end: String) -> Double? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let a = events[start], let b = events[end] else { return nil }
+        return (Double(b) - Double(a)) / 1_000_000_000
+    }
+
+    func emit(_ name: String) {
+        lock.lock()
+        let snapshot = events
+        lock.unlock()
+        let fields = snapshot.keys.sorted().map { key in
+            let ms = (Double(snapshot[key]!) - Double(origin)) / 1_000_000
+            return "\(key)Ms=\(ms)"
+        }.joined(separator: " ")
+        print("G0_LIVE_CANCEL case=\(name) \(fields)")
     }
 }
