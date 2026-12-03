@@ -1,4 +1,5 @@
 import AetherLibavformat
+import AetherLibavutil
 import Foundation
 import XCTest
 @testable import ApoloEngine
@@ -381,6 +382,181 @@ final class LiveHTTPStreamTests: XCTestCase {
         // close. This is not an independent count of allocations/deallocations.
     }
 
+    // The two paths separate the raw libavformat result from OpenedSource's
+    // mapping. A successful identification after cancellation is observable,
+    // not automatically a bug: FFmpeg may have enough cached parameters.
+    @MainActor
+    func testG0CancelLiveStreamInfoDirect() throws {
+        try runG0StalledStreamInfo(direct: true)
+    }
+
+    @MainActor
+    func testG0CancelLiveStreamInfoThroughOpenedSource() throws {
+        try runG0StalledStreamInfo(direct: false)
+    }
+
+    @MainActor
+    private func runG0StalledStreamInfo(direct: Bool) throws {
+        let name = direct ? "direct" : "openedSource"
+        let trace = G0LiveAVIOTrace()
+        defer { trace.emit(name, marker: "G0_LIVE_STREAMINFO") }
+        let fixtureReady = expectation(description: "\(name) HTTP payload sent")
+        let openReady = expectation(description: "\(name) open returned")
+        let finished = expectation(description: "\(name) owner returned")
+        let path = "/streamInfo/\(UUID().uuidString)"
+        let url = try XCTUnwrap(URL(string: "https://g0-probe.mock\(path)"))
+        let fixture = G0ProbeFixture(
+            trace: trace,
+            ready: { fixtureReady.fulfill() },
+            payload: G0ProbeFixture.streamInfoWAV
+        )
+        G0StalledProbeURLProtocol.registry.insert(fixture, path: path)
+        defer { G0StalledProbeURLProtocol.registry.remove(path: path) }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [G0StalledProbeURLProtocol.self]
+        let token = LiveStreamCancellation()
+        defer { token.cancel() }
+        let diagnostics = AudioDiagnostics()
+        diagnostics.setHandler { event in
+            if event.hasPrefix("probe.open ") {
+                if let field = event.split(separator: " ").first(where: { $0.hasPrefix("code=") }),
+                   let code = Int(field.dropFirst(5)) {
+                    trace.record("openCode", code)
+                }
+                trace.mark("open.return")
+                openReady.fulfill()
+            } else if event.hasPrefix("probe.streamInfo ") {
+                trace.mark("streamInfo.successDiagnostic")
+            }
+        }
+        let queue = DispatchQueue(label: "g0.live.streaminfo.\(name)", qos: .userInitiated)
+        queue.async {
+            trace.record("probeQoS", Thread.current.qualityOfService.rawValue)
+            trace.mark("owner.entry")
+            defer {
+                trace.mark("owner.return")
+                finished.fulfill()
+            }
+            if direct {
+                let stream = LiveHTTPStream(
+                    url: url, headers: [:], configuration: config,
+                    onHTTPStatus: { status in trace.record("status", status) }
+                )
+                token.register(stream)
+                guard let transport = LiveHTTPTransport(stream: stream),
+                      let allocated = avformat_alloc_context() else {
+                    trace.record("setupFailed", 1)
+                    openReady.fulfill()
+                    return
+                }
+                allocated.pointee.pb = transport.context
+                var context: UnsafeMutablePointer<AVFormatContext>? = allocated
+                defer {
+                    if context != nil { avformat_close_input(&context) }
+                    transport.close()
+                    trace.record("formatNil", context == nil ? 1 : 0)
+                    trace.record("avioNil", transport.context == nil ? 1 : 0)
+                }
+                var options: OpaquePointer?
+                _ = av_dict_set(&options, "probesize", "2000000", 0)
+                _ = av_dict_set(&options, "analyzeduration", "2000000", 0)
+                let openCode = avformat_open_input(&context, nil, nil, &options)
+                av_dict_free(&options)
+                trace.record("openCode", Int(openCode))
+                trace.mark("open.return")
+                guard openCode == 0, let opened = context else {
+                    openReady.fulfill()
+                    return
+                }
+                trace.mark("streamInfo.entry")
+                openReady.fulfill()
+                let code = avformat_find_stream_info(opened, nil)
+                trace.mark("streamInfo.return")
+                trace.record("streamInfoCode", Int(code))
+                trace.record("streamCount", Int(opened.pointee.nb_streams))
+                trace.record("streamFailed", stream.hasError ? 1 : 0)
+            } else {
+                do {
+                    let source = try OpenedSource.open(
+                        url: url, sessionConfiguration: config, isLive: true,
+                        liveCancellation: token, diagnostics: diagnostics
+                    )
+                    trace.mark("source.return")
+                    trace.record("outcome", 1)
+                    trace.record("audioTracks", source.info.audioTracks.count)
+                    source.close()
+                    trace.mark("source.close.return")
+                } catch ApoloError.unsupportedFormat {
+                    trace.mark("source.return")
+                    trace.record("outcome", 2)
+                } catch ApoloError.noAudioTrack {
+                    trace.mark("source.return")
+                    trace.record("outcome", 3)
+                } catch {
+                    trace.mark("source.return")
+                    trace.record("outcome", -1)
+                }
+            }
+        }
+        wait(for: [fixtureReady, openReady], timeout: 5)
+        Thread.sleep(forTimeInterval: 0.05)
+        // Both cases must actually have reached a successful open, and remain
+        // pending. Early completion is a coverage failure, not a passing stall.
+        XCTAssertEqual(trace.value("openCode"), 0)
+        XCTAssertNotNil(trace.timestamp("open.return"))
+        XCTAssertNil(trace.timestamp("owner.return"))
+        if direct {
+            XCTAssertNotNil(trace.timestamp("streamInfo.entry"))
+            XCTAssertNil(trace.timestamp("streamInfo.return"))
+        } else {
+            XCTAssertNil(trace.timestamp("source.return"))
+            XCTAssertNil(trace.timestamp("streamInfo.successDiagnostic"))
+        }
+        trace.record("cancelOnMain", Thread.isMainThread ? 1 : 0)
+        trace.record("cancelQoS", Thread.current.qualityOfService.rawValue)
+        trace.mark("cancel.entry")
+        token.cancel()
+        trace.mark("cancel.return")
+        wait(for: [finished], timeout: 8)
+        trace.mark("wait.return")
+
+        XCTAssertEqual(trace.value("cancelOnMain"), 1)
+        XCTAssertEqual(trace.value("fixtureStatus"), 200)
+        XCTAssertEqual(trace.value("fixtureBytes"), fixture.payload.count)
+        XCTAssertEqual(trace.value("requestCount"), 1)
+        XCTAssertNil(token.terminalHTTPStatus)
+        let beforeCancel = try XCTUnwrap(trace.seconds(from: "open.return", to: "cancel.entry"))
+        XCTAssertGreaterThanOrEqual(beforeCancel, 0)
+        var endpoints = ["cancel.return", "owner.return", "wait.return"]
+        if direct {
+            XCTAssertNil(trace.value("setupFailed"))
+            XCTAssertEqual(trace.value("status"), 200)
+            XCTAssertEqual(trace.value("formatNil"), 1)
+            XCTAssertEqual(trace.value("avioNil"), 1)
+            XCTAssertEqual(trace.value("streamFailed"), 0)
+            let code = try XCTUnwrap(trace.value("streamInfoCode"))
+            if code >= 0 {
+                XCTAssertGreaterThan(try XCTUnwrap(trace.value("streamCount")), 0)
+            }
+            endpoints.append("streamInfo.return")
+        } else {
+            let outcome = try XCTUnwrap(trace.value("outcome"))
+            XCTAssertTrue([1, 2, 3].contains(outcome))
+            if outcome == 1 {
+                XCTAssertGreaterThan(try XCTUnwrap(trace.value("audioTracks")), 0)
+                endpoints.append("source.close.return")
+            }
+            endpoints.append("source.return")
+        }
+        for endpoint in endpoints {
+            let seconds = try XCTUnwrap(trace.seconds(from: "cancel.entry", to: endpoint), endpoint)
+            XCTAssertGreaterThanOrEqual(seconds, 0, endpoint)
+            XCTAssertLessThan(seconds, 8, endpoint)
+        }
+        // The direct pre-call marker and the integrated successful-open
+        // diagnostic delimit stages, not the exact NSCondition wait entry.
+    }
+
     private func g0Configuration() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [G0StalledLiveURLProtocol.self]
@@ -542,6 +718,37 @@ private struct G0ProbeFixture: Sendable {
     let trace: G0LiveAVIOTrace
     let ready: @Sendable () -> Void
     let payload: Data
+
+    // Valid PCM WAV header advertising 2 MiB of data, but send only a
+    // deterministic 128 KiB PCM prefix. The probe can identify the format
+    // while further reads remain pending on the never-finishing transport.
+    static let streamInfoWAV: Data = {
+        let advertised: UInt32 = 2_097_152
+        var data = Data("RIFF".utf8)
+        func le16(_ value: UInt16) {
+            var value = value.littleEndian
+            withUnsafeBytes(of: &value) { data.append(contentsOf: $0) }
+        }
+        func le32(_ value: UInt32) {
+            var value = value.littleEndian
+            withUnsafeBytes(of: &value) { data.append(contentsOf: $0) }
+        }
+        le32(36 + advertised)
+        data.append(contentsOf: "WAVEfmt ".utf8)
+        le32(16)
+        le16(1)
+        le16(2)
+        le32(48_000)
+        le32(192_000)
+        le16(4)
+        le16(16)
+        data.append(contentsOf: "data".utf8)
+        le32(advertised)
+        data.append(contentsOf: (0..<131_072).map {
+            UInt8(truncatingIfNeeded: $0 &* 37 &+ 11)
+        })
+        return data
+    }()
 
     // RIFF/WAVE signature and length only, deliberately no fmt/data chunks.
     static let truncatedWAV = Data([
