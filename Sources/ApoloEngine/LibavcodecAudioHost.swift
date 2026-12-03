@@ -54,7 +54,44 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         let url: URL
         let epoch: UInt64
         let delay: TimeInterval
+        let offHost: Bool
+        let workerGate: DispatchSemaphore?
     }
+    // The worker owns its decoder until it publishes a single-use parcel.
+    // Neither the old decoder nor renderer is ever accessed by the worker.
+    private final class G0WorkerCancellation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            lock.unlock()
+        }
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+    }
+
+    private final class G0PreparedHandoff: @unchecked Sendable {
+        private let lock = NSLock()
+        private var payload: (AudioDecoder, CMSampleBuffer)?
+        init(decoder: AudioDecoder, first: CMSampleBuffer) {
+            payload = (decoder, first)
+        }
+        func take() -> (AudioDecoder, CMSampleBuffer)? {
+            lock.lock()
+            defer { lock.unlock() }
+            let result = payload
+            payload = nil
+            return result
+        }
+    }
+
+    private let g0WorkerQueue = DispatchQueue(label: "com.apolo.engine.g0.prepare", qos: .userInitiated)
+    private var g0WorkerBusy = false
+    private var g0WorkerCancellation: G0WorkerCancellation?
     private var g0QueuePlan: G0QueuePlan?
     private var g0RecoverySerial: UInt64 = 0
     private var g0RecoveryPending = false
@@ -219,17 +256,21 @@ final class LibavcodecAudioHost: @unchecked Sendable {
 #if DEBUG
     func g0ArmQueueHandoff(
         url: URL, epoch: UInt64, delay: TimeInterval,
+        offHost: Bool = false, workerGate: DispatchSemaphore? = nil,
         observeEnqueue: @escaping @Sendable (CMSampleBuffer, UInt64) -> Void
     ) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.g0QueuePlan = G0QueuePlan(url: url, epoch: epoch, delay: delay)
+            self.g0QueuePlan = G0QueuePlan(url: url, epoch: epoch, delay: delay,
+                                          offHost: offHost, workerGate: workerGate)
             self.g0EnqueueObserver = observeEnqueue
         }
     }
 
     private func g0InvalidateQueueHandoff(reason: String) {
         g0RecoverySerial &+= 1
+        g0WorkerCancellation?.cancel()
+        g0WorkerCancellation = nil
         if g0RecoveryPending {
             g0RecoveryPending = false
             synchronizer.setRate(0, time: synchronizer.currentTime())
@@ -259,11 +300,18 @@ final class LibavcodecAudioHost: @unchecked Sendable {
               boundary.value > 0, boundary.value <= 1_048_576,
               clock.isNumeric, CMTimeCompare(clock, .zero) >= 0,
               CMTimeCompare(clock, end) < 0, synchronizer.rate > 0 else { return false }
+        guard !plan.offHost || !g0WorkerBusy else { return false }
         g0RecoverySerial &+= 1
         let serial = g0RecoverySerial
         g0RecoveryPending = true
         let entry = DispatchTime.now().uptimeNanoseconds
         diagnostics.emit("renderer.g0HandoffPending epoch=\(plan.epoch) endFrame=\(boundary.value) rate=\(rate) clock=\(clock.seconds) ahead=\(end.seconds - clock.seconds)")
+        if plan.offHost {
+            g0StartWorkerHandoff(plan: plan, serial: serial, end: end, rate: rate,
+                                 boundary: boundary.value, entry: entry,
+                                 budget: min(2, end.seconds - clock.seconds))
+            return true
+        }
         queue.asyncAfter(deadline: .now() + plan.delay) { [weak self] in
             guard let self else { return }
             guard self.g0RecoveryPending, self.g0RecoverySerial == serial,
@@ -339,6 +387,139 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             }
         }
         return true
+    }
+
+    // DEBUG, local pre-verified FLAC only. The wall budget is conservative:
+    // the old media clock still determines whether an enqueue is admissible.
+    private func g0StartWorkerHandoff(
+        plan: G0QueuePlan, serial: UInt64, end: CMTime, rate: Int32,
+        boundary: Int64, entry: UInt64, budget: TimeInterval
+    ) {
+        let cancellation = G0WorkerCancellation()
+        g0WorkerCancellation = cancellation
+        g0WorkerBusy = true
+        let deadline = DispatchTime.now() + budget
+        let hostQueue = queue
+        let workerQueue = g0WorkerQueue
+        // Deadline handling never waits for the worker to return.
+        queue.asyncAfter(deadline: deadline) { [weak self] in
+            guard let self, self.g0RecoveryPending, self.g0RecoverySerial == serial,
+                  self.currentPlaybackEpoch == plan.epoch else { return }
+            cancellation.cancel()
+            self.g0WorkerCancellation = nil
+            self.g0RecoveryPending = false
+            self.synchronizer.setRate(0, time: self.synchronizer.currentTime())
+            self.diagnostics.emit("renderer.g0WorkerDeadline epoch=\(plan.epoch)")
+            self.publish(.failed("Recovery preparation deadline"))
+        }
+        let atGate: @Sendable () -> Void = { [weak self] in
+            hostQueue.async { [weak self] in
+                self?.diagnostics.emit("renderer.g0WorkerGate epoch=\(plan.epoch) decoded=1")
+            }
+        }
+        workerQueue.asyncAfter(deadline: .now() + plan.delay) { [weak self] in
+            let prepared = Self.g0PrepareWorker(
+                plan: plan, rate: rate, boundary: boundary,
+                deadline: deadline, cancellation: cancellation, atGate: atGate
+            )
+            // Publication is the only ownership crossing. No subsequent
+            // worker access to this decoder/PCM, even on a stale completion.
+            hostQueue.async { [weak self] in
+                guard let self else { return }
+                self.g0WorkerBusy = false
+                guard self.g0RecoveryPending, self.g0RecoverySerial == serial,
+                      self.currentPlaybackEpoch == plan.epoch else {
+                    // Dispose of an unadopted decoder without touching the renderer.
+                    // If the host has gone away, ARC disposes the parcel instead.
+                    if let (unused, _) = prepared?.take() { unused.close() }
+                    self.diagnostics.emit("renderer.g0HandoffStale epoch=\(plan.epoch) currentEpoch=\(self.currentPlaybackEpoch)")
+                    return
+                }
+                self.g0RecoveryPending = false
+                self.g0WorkerCancellation = nil
+                let before = self.synchronizer.currentTime()
+                guard !cancellation.isCancelled, DispatchTime.now() < deadline,
+                      self.wantsToPlay, self.started, !self.awaitingManualRouteRecovery,
+                      self.nextTrack == nil, self.currentTrackStart == 0,
+                      self.equalizer == .flat, !self.limiterEnabled, self.trackGainDB == 0,
+                      CMTimeCompare(self.g0LastPCMEnd, end) == 0,
+                      self.synchronizer.rate > 0, before.isNumeric,
+                      CMTimeCompare(before, end) < 0, self.renderer.isReadyForMoreMediaData,
+                      let (fresh, first) = prepared?.take() else {
+                    if let (unused, _) = prepared?.take() { unused.close() }
+                    self.synchronizer.setRate(0, time: self.synchronizer.currentTime())
+                    self.diagnostics.emit("renderer.g0HandoffRejected epoch=\(plan.epoch) worker=1")
+                    self.publish(.failed("Recovery preparation unavailable"))
+                    return
+                }
+                // The original decoder was never used on the worker.
+                self.decoder?.close()
+                // Closing can consume margin. Recheck immediately before enqueue.
+                let beforeEnqueue = self.synchronizer.currentTime()
+                guard DispatchTime.now() < deadline, beforeEnqueue.isNumeric,
+                      CMTimeCompare(beforeEnqueue, end) < 0,
+                      self.renderer.isReadyForMoreMediaData else {
+                    fresh.close()
+                    self.decoder = nil
+                    self.synchronizer.setRate(0, time: beforeEnqueue.isNumeric ? beforeEnqueue : .zero)
+                    self.diagnostics.emit("renderer.g0HandoffRejected epoch=\(plan.epoch) worker=1 afterClose=1")
+                    self.publish(.failed("Recovery margin exhausted"))
+                    return
+                }
+                self.decoder = fresh
+                self.finishToken &+= 1
+                self.enqueueDecoded(first)
+                let after = self.synchronizer.currentTime()
+                self.diagnostics.emit("renderer.g0HandoffAccepted epoch=\(plan.epoch) boundary=\(boundary) replayed=\(boundary) clock=\(beforeEnqueue.seconds) ahead=\(end.seconds - beforeEnqueue.seconds) afterEnqueue=\(after.seconds) remainingAtEnqueue=\(end.seconds - after.seconds) elapsedMs=\(AudioDiagnostics.elapsedMs(since: entry)) worker=1")
+                self.startRequesting()
+            }
+        }
+    }
+
+    private static func g0PrepareWorker(
+        plan: G0QueuePlan, rate: Int32, boundary: Int64,
+        deadline: DispatchTime, cancellation: G0WorkerCancellation,
+        atGate: @Sendable () -> Void
+    ) -> G0PreparedHandoff? {
+        func allowed() -> Bool {
+            !cancellation.isCancelled && DispatchTime.now() < deadline
+        }
+        guard allowed(), plan.url.isFileURL else { return nil }
+        let fresh = AudioDecoder()
+        fresh.processingSettings = .flat
+        fresh.limiterEnabled = false
+        fresh.trackGainDB = 0
+        var transferred = false
+        defer { if !transferred { fresh.close() } }
+        do {
+            let source = try OpenedSource.open(url: plan.url)
+            defer { source.close() }
+            guard allowed(), source.info.audioTracks.first?.sampleRate == Int(rate),
+                  source.info.audioTracks.first?.channels == 2,
+                  source.info.audioTracks.first?.codec == "flac" else { return nil }
+            try fresh.adopt(source)
+            var replayed: Int64 = 0
+            for index in 0..<1024 {
+                guard allowed(), let buffer = try fresh.readNextBuffer(), allowed() else { return nil }
+                let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
+                let frames = Int64(CMSampleBufferGetNumSamples(buffer))
+                guard frames > 0,
+                      CMTimeCompare(pts, CMTime(value: replayed, timescale: rate)) == 0 else { return nil }
+                // Test gate only, after actual decoding and before publication.
+                if index == 0, let gate = plan.workerGate {
+                    atGate()
+                    guard gate.wait(timeout: .now() + 3) == .success, allowed() else { return nil }
+                }
+                if replayed == boundary {
+                    let parcel = G0PreparedHandoff(decoder: fresh, first: buffer)
+                    transferred = true
+                    return parcel
+                }
+                replayed += frames
+                guard replayed <= boundary else { return nil }
+            }
+        } catch { return nil }
+        return nil
     }
 #endif
 

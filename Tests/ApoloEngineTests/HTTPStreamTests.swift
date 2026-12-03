@@ -1145,7 +1145,37 @@ final class HTTPStreamTests: XCTestCase {
     }
 
     @MainActor
-    private func runG0QueueHandoff(rate: Int, mode: String) async throws {
+    func testG0WorkerHandoffPreservesFLAC44100() async throws {
+        try await runG0QueueHandoff(rate: 44_100, mode: "recover", offHost: true)
+    }
+
+    @MainActor
+    func testG0WorkerHandoffPreservesFLAC48000() async throws {
+        try await runG0QueueHandoff(rate: 48_000, mode: "recover", offHost: true)
+    }
+
+    @MainActor
+    func testG0WorkerHandoffStopDuringPreparation() async throws {
+        try await runG0QueueHandoff(rate: 48_000, mode: "stop", offHost: true)
+    }
+
+    @MainActor
+    func testG0WorkerHandoffPauseDuringPreparation() async throws {
+        try await runG0QueueHandoff(rate: 48_000, mode: "pause", offHost: true)
+    }
+
+    @MainActor
+    func testG0WorkerHandoffReplaceDuringPreparation() async throws {
+        try await runG0QueueHandoff(rate: 48_000, mode: "replace", offHost: true)
+    }
+
+    @MainActor
+    func testG0WorkerHandoffDeadlineRejectsLatePreparation() async throws {
+        try await runG0QueueHandoff(rate: 48_000, mode: "expire", offHost: true)
+    }
+
+    @MainActor
+    private func runG0QueueHandoff(rate: Int, mode: String, offHost: Bool = false) async throws {
         let original = makeRecoveryFLAC(rate: rate, blocks: 160)
         let totalFrames = 160 * 4096
         let boundary = 2 << 20
@@ -1210,8 +1240,11 @@ final class HTTPStreamTests: XCTestCase {
         let replacementEpoch: UInt64 = 402
         host.volume = 0
         host.configure(equalizer: .flat, limiterEnabled: false, trackGainDB: 0)
+        let workerGate = offHost && mode != "recover" ? DispatchSemaphore(value: 0) : nil
+        defer { workerGate?.signal() }
         host.g0ArmQueueHandoff(url: local, epoch: epoch,
-                               delay: mode == "recover" ? 0.12 : 1.5) { buffer, e in
+                               delay: offHost ? 0 : (mode == "recover" ? 0.12 : 1.5),
+                               offHost: offHost, workerGate: workerGate) { buffer, e in
             pcm.append(buffer, epoch: e)
         }
         host.load(source: source, epoch: epoch)
@@ -1230,6 +1263,13 @@ final class HTTPStreamTests: XCTestCase {
         }
         let pendingLine = try XCTUnwrap(events.snapshot().first { $0.hasPrefix("renderer.g0HandoffPending ") })
         print("G0_QUEUE_HANDOFF raw rate=\(rate) mode=\(mode) \(pendingLine)")
+        if workerGate != nil {
+            guard try await waitFor("renderer.g0WorkerGate epoch=401 decoded=1", seconds: 3) else {
+                XCTFail("Worker did not decode before control"); return
+            }
+            XCTAssertFalse(events.snapshot().contains { $0.hasPrefix("renderer.g0HandoffAccepted ") })
+            XCTAssertFalse(events.snapshot().contains { $0.hasPrefix("renderer.g0WorkerDeadline ") })
+        }
         let prefix = pcm.snapshot(epoch: epoch)
         // The polling task may observe pending after a fast accepted
         // handoff. Positive cases use the recorded frontier, not the
@@ -1250,6 +1290,7 @@ final class HTTPStreamTests: XCTestCase {
             let acceptedLine = try XCTUnwrap(events.snapshot().first { $0.hasPrefix("renderer.g0HandoffAccepted ") })
             print("G0_QUEUE_HANDOFF raw rate=\(rate) mode=\(mode) \(acceptedLine)")
             XCTAssertTrue(acceptedLine.contains("boundary=520192 replayed=520192"))
+            if offHost { XCTAssertTrue(acceptedLine.contains("worker=1")) }
             let margin = try XCTUnwrap(acceptedLine.split(separator: " ")
                 .first { $0.hasPrefix("remainingAtEnqueue=") }
                 .flatMap { Double($0.dropFirst("remainingAtEnqueue=".count)) })
@@ -1267,7 +1308,7 @@ final class HTTPStreamTests: XCTestCase {
             XCTAssertEqual(log.filter { $0.hasPrefix("test.failed ") }.count, 0)
             XCTAssertEqual(log.filter { $0.hasPrefix("test.finished ") }.count, 1)
             XCTAssertEqual(MockURLProtocol.observedOffsets(), oldOffsets)
-            print("G0_QUEUE_HANDOFF case=recover rate=\(rate) prefixFrames=520192 tailFrames=\(all.frames - 520192) frames=\(all.frames) buffers=\(all.buffers) badPTS=\(all.bad) pcmExact=1 additionalHTTP=0 firstPCM=1 finished=1")
+            print("G0_QUEUE_HANDOFF case=recover rate=\(rate) prefixFrames=520192 tailFrames=\(all.frames - 520192) frames=\(all.frames) buffers=\(all.buffers) badPTS=\(all.bad) pcmExact=1 additionalHTTP=0 firstPCM=1 finished=1 offHost=\(offHost ? 1 : 0)")
         } else {
             let start = DispatchTime.now().uptimeNanoseconds
             if mode == "stop" { host.stop() }
@@ -1275,7 +1316,32 @@ final class HTTPStreamTests: XCTestCase {
             else if mode == "replace" {
                 let replacementSource = try OpenedSource.open(url: replacement)
                 host.load(source: replacementSource, epoch: replacementEpoch)
-            } else { XCTFail("Unknown mode"); return }
+            } else if mode != "expire" { XCTFail("Unknown mode"); return }
+            if offHost {
+                // The worker owns a real decoder and has decoded at least one
+                // buffer, but cannot continue until the test releases the gate.
+                // Require a host-side effect BEFORE releasing it.
+                let marker: String
+                switch mode {
+                case "stop": marker = "test.idle epoch=401"
+                case "pause": marker = "test.paused epoch=401"
+                case "replace": marker = "renderer.firstPCM epoch=402 "
+                case "expire": marker = "test.failed epoch=401 "
+                default: XCTFail("Unknown worker mode"); return
+                }
+                let completedWhileHeld = try await waitFor(marker, seconds: 2.5)
+                let heldMs = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+                XCTAssertTrue(completedWhileHeld, "Host must respond while worker gate is held")
+                let heldLog = events.snapshot()
+                XCTAssertFalse(heldLog.contains { $0.hasPrefix("renderer.g0HandoffStale ") })
+                if mode == "expire" {
+                    XCTAssertEqual(heldLog.filter { $0.hasPrefix("renderer.g0WorkerDeadline ") }.count, 1)
+                } else {
+                    XCTAssertFalse(heldLog.contains { $0.hasPrefix("renderer.g0WorkerDeadline ") })
+                }
+                print("G0_WORKER_CONTROL mode=\(mode) held=1 completed=\(completedWhileHeld ? 1 : 0) observedMs=\(heldMs)")
+                workerGate?.signal()
+            }
             let stale = try await waitFor("renderer.g0HandoffStale epoch=401 ", seconds: 5)
             XCTAssertTrue(stale)
             let staleMs = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
@@ -1286,7 +1352,7 @@ final class HTTPStreamTests: XCTestCase {
                 XCTAssertEqual(newPCM.bad, 0)
                 XCTAssertEqual(newPCM.frames, replacementReference.frames)
                 XCTAssertEqual(newPCM.bytes, replacementReference.bytes)
-            } else {
+            } else if mode != "expire" {
                 let expected = mode == "stop" ? "test.idle epoch=401" : "test.paused epoch=401"
                 let reached = try await waitFor(expected, seconds: 2)
                 XCTAssertTrue(reached)
@@ -1296,13 +1362,13 @@ final class HTTPStreamTests: XCTestCase {
             XCTAssertEqual(after.bytes, prefix.bytes)
             XCTAssertEqual(after.frames, prefix.frames)
             let log = events.snapshot()
-            XCTAssertEqual(log.filter { $0.hasPrefix("renderer.g0HandoffCancelled ") }.count, 1)
+            XCTAssertEqual(log.filter { $0.hasPrefix("renderer.g0HandoffCancelled ") }.count, mode == "expire" ? 0 : 1)
             XCTAssertEqual(log.filter { $0.hasPrefix("renderer.g0HandoffStale ") }.count, 1)
             XCTAssertFalse(log.contains { $0.hasPrefix("renderer.g0HandoffAccepted ") })
-            XCTAssertFalse(log.contains { $0.hasPrefix("test.failed ") })
+            XCTAssertEqual(log.filter { $0.hasPrefix("test.failed ") }.count, mode == "expire" ? 1 : 0)
             XCTAssertFalse(log.contains("test.finished epoch=401"))
             XCTAssertEqual(MockURLProtocol.observedOffsets(), oldOffsets)
-            print("G0_QUEUE_HANDOFF case=\(mode) rate=\(rate) oldFrames=\(after.frames) replacementFrames=\(pcm.snapshot(epoch: replacementEpoch).frames) stale=1 cancelled=1 additionalHTTP=0 staleMs=\(staleMs)")
+            print("G0_QUEUE_HANDOFF case=\(mode) rate=\(rate) oldFrames=\(after.frames) replacementFrames=\(pcm.snapshot(epoch: replacementEpoch).frames) stale=1 cancelled=\(mode == "expire" ? 0 : 1) additionalHTTP=0 staleMs=\(staleMs) offHost=\(offHost ? 1 : 0)")
         }
         if !stopped {
             host.stop()
