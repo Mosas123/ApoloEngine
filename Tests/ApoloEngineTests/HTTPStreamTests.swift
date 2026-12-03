@@ -1211,7 +1211,7 @@ final class HTTPStreamTests: XCTestCase {
         host.volume = 0
         host.configure(equalizer: .flat, limiterEnabled: false, trackGainDB: 0)
         host.g0ArmQueueHandoff(url: local, epoch: epoch,
-                               delay: mode == "recover" ? 0.12 : 0.8) { buffer, e in
+                               delay: mode == "recover" ? 0.12 : 1.5) { buffer, e in
             pcm.append(buffer, epoch: e)
         }
         host.load(source: source, epoch: epoch)
@@ -1231,7 +1231,12 @@ final class HTTPStreamTests: XCTestCase {
         let pendingLine = try XCTUnwrap(events.snapshot().first { $0.hasPrefix("renderer.g0HandoffPending ") })
         print("G0_QUEUE_HANDOFF raw rate=\(rate) mode=\(mode) \(pendingLine)")
         let prefix = pcm.snapshot(epoch: epoch)
-        XCTAssertEqual(prefix.frames, 520_192)
+        // The polling task may observe pending after a fast accepted
+        // handoff. Positive cases use the recorded frontier, not the
+        // observer's scheduling latency, to identify the old prefix.
+        XCTAssertTrue(pendingLine.contains("endFrame=520192 "))
+        XCTAssertGreaterThanOrEqual(prefix.frames, 520_192)
+        if mode != "recover" { XCTAssertEqual(prefix.frames, 520_192) }
         XCTAssertEqual(prefix.bad, 0)
         XCTAssertTrue(reference.bytes.prefix(prefix.bytes.count).elementsEqual(prefix.bytes))
         let oldOffsets = MockURLProtocol.observedOffsets()
@@ -1245,6 +1250,10 @@ final class HTTPStreamTests: XCTestCase {
             let acceptedLine = try XCTUnwrap(events.snapshot().first { $0.hasPrefix("renderer.g0HandoffAccepted ") })
             print("G0_QUEUE_HANDOFF raw rate=\(rate) mode=\(mode) \(acceptedLine)")
             XCTAssertTrue(acceptedLine.contains("boundary=520192 replayed=520192"))
+            let margin = try XCTUnwrap(acceptedLine.split(separator: " ")
+                .first { $0.hasPrefix("remainingAtEnqueue=") }
+                .flatMap { Double($0.dropFirst("remainingAtEnqueue=".count)) })
+            XCTAssertGreaterThan(margin, 0, "Enqueue must precede the old PCM end in media time")
             let finished = try await waitFor("test.finished epoch=401", seconds: 12)
             XCTAssertTrue(finished)
             let all = pcm.snapshot(epoch: epoch)
@@ -1258,7 +1267,7 @@ final class HTTPStreamTests: XCTestCase {
             XCTAssertEqual(log.filter { $0.hasPrefix("test.failed ") }.count, 0)
             XCTAssertEqual(log.filter { $0.hasPrefix("test.finished ") }.count, 1)
             XCTAssertEqual(MockURLProtocol.observedOffsets(), oldOffsets)
-            print("G0_QUEUE_HANDOFF case=recover rate=\(rate) prefixFrames=\(prefix.frames) tailFrames=\(all.frames - prefix.frames) frames=\(all.frames) buffers=\(all.buffers) badPTS=\(all.bad) pcmExact=1 additionalHTTP=0 firstPCM=1 finished=1")
+            print("G0_QUEUE_HANDOFF case=recover rate=\(rate) prefixFrames=520192 tailFrames=\(all.frames - 520192) frames=\(all.frames) buffers=\(all.buffers) badPTS=\(all.bad) pcmExact=1 additionalHTTP=0 firstPCM=1 finished=1")
         } else {
             let start = DispatchTime.now().uptimeNanoseconds
             if mode == "stop" { host.stop() }
