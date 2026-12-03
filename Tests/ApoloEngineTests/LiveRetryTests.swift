@@ -303,6 +303,12 @@ final class LiveRetryTests: XCTestCase {
                     XCTFail("\(name) missing condition trace")
                     return
                 }
+                guard let outerReadReturn = trace.instant("read.return"),
+                      let outerCancelEntry = trace.instant("cancel.entry"),
+                      let outerCancelReturn = trace.instant("cancel.return") else {
+                    XCTFail("\(name) missing absolute outer timestamps")
+                    return
+                }
                 let ordered = [
                     t.readLockEntry, t.readLockAcquired, t.firstWaitEntry,
                     t.closeLockAcquired, t.broadcastEntry, t.broadcastReturn,
@@ -314,7 +320,10 @@ final class LiveRetryTests: XCTestCase {
                 let orderingOK = ordered.allSatisfy { $0 > 0 }
                     && zip(ordered, ordered.dropFirst()).allSatisfy { $0.0 <= $0.1 }
                     && t.closeLockEntry > 0 && t.closeLockEntry <= t.closeLockAcquired
-                print("G0_LIVE_CONDITION case=\(name) waits=\(t.waits) returns=\(t.returns) timedOut=\(t.timedOut ? 1 : 0) closed=\(t.closedAtReadExit ? 1 : 0) failed=\(t.failedAtReadExit ? 1 : 0) ordered=\(orderingOK ? 1 : 0) readLockMs=\(ms(t.readLockEntry,t.readLockAcquired)) closeLockMs=\(ms(t.closeLockEntry,t.closeLockAcquired)) broadcastMs=\(ms(t.broadcastEntry,t.broadcastReturn)) unlockToWaitReturnMs=\(ms(t.closeUnlockEntry,t.lastWaitReturn)) waitReturnToReadUnlockMs=\(ms(t.lastWaitReturn,t.readUnlockEntry)) closeLockToReadUnlockMs=\(ms(t.closeLockEntry,t.readUnlockEntry)) ringExitNs=\(t.readUnlockEntry) closeUnlockEntryNs=\(t.closeUnlockEntry)")
+                    && outerCancelEntry <= t.closeLockEntry
+                    && t.closeUnlockEntry <= outerCancelReturn
+                    && t.readUnlockEntry <= outerReadReturn
+                print("G0_LIVE_CONDITION case=\(name) waits=\(t.waits) returns=\(t.returns) timedOut=\(t.timedOut ? 1 : 0) closed=\(t.closedAtReadExit ? 1 : 0) failed=\(t.failedAtReadExit ? 1 : 0) ordered=\(orderingOK ? 1 : 0) readLockMs=\(ms(t.readLockEntry,t.readLockAcquired)) closeLockMs=\(ms(t.closeLockEntry,t.closeLockAcquired)) broadcastMs=\(ms(t.broadcastEntry,t.broadcastReturn)) unlockToWaitReturnMs=\(ms(t.closeUnlockEntry,t.lastWaitReturn)) waitReturnToReadUnlockMs=\(ms(t.lastWaitReturn,t.readUnlockEntry)) closeLockToReadUnlockMs=\(ms(t.closeLockEntry,t.readUnlockEntry)) ringExitNs=\(t.readUnlockEntry) closeUnlockEntryNs=\(t.closeUnlockEntry) outerCancelToRingCloseMs=\(ms(outerCancelEntry,t.closeLockEntry)) ringCloseUnlockToCancelReturnMs=\(ms(t.closeUnlockEntry,outerCancelReturn)) ringReadUnlockToOuterReturnMs=\(ms(t.readUnlockEntry,outerReadReturn))")
                 XCTAssertTrue(orderingOK, name)
                 XCTAssertGreaterThanOrEqual(t.waits, 1, name)
                 XCTAssertEqual(t.waits, t.returns, name)
@@ -389,6 +398,14 @@ private final class CancellationTrace: @unchecked Sendable {
         events[name] = now
         lock.unlock()
     }
+
+    #if DEBUG
+    func instant(_ name: String) -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        return events[name]
+    }
+    #endif
 
     func seconds(from start: String, to end: String) -> Double? {
         lock.lock()
