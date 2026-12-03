@@ -117,8 +117,34 @@ final class LiveRetryTests: XCTestCase {
         )
     }
 
+    // Paired differential: the only deliberately varied parameter is the
+    // reader queue's requested QoS. Fresh token and stream for every trial.
+    // Alternate pair order to reduce systematic warm-up/order bias.
+    func testG0PairedCancellationReaderQoS() {
+        for pair in 1...10 {
+            let order: [Bool] = pair.isMultiple(of: 2) ? [true, false] : [false, true]
+            for elevated in order {
+                let mode = elevated ? "elevated" : "matched"
+                let stream = LiveHTTPStream(
+                    url: URL(string: "https://station.example/stream")!, headers: [:]
+                )
+                let token = LiveStreamCancellation()
+                token.register(stream)
+                runCancellationControl(
+                    name: "qos.\(pair).\(mode)",
+                    readerQoS: elevated ? .userInitiated : .default,
+                    read: { destination in stream.read(into: destination, count: 4) },
+                    cancel: { token.cancel() },
+                    failed: { stream.hasError }
+                )
+            }
+        }
+        print("G0_LIVE_QOS plannedPairs=10 plannedTrials=20 loopReturned=1")
+    }
+
     private func runCancellationControl(
         name: String,
+        readerQoS: DispatchQoS = .default,
         read: @escaping @Sendable (UnsafeMutablePointer<UInt8>) -> Int,
         cancel: @escaping @Sendable () -> Void,
         failed: @escaping @Sendable () -> Bool
@@ -129,7 +155,7 @@ final class LiveRetryTests: XCTestCase {
         let finished = expectation(description: "\(name) reader returned")
         let cancelled = expectation(description: "\(name) cancel returned")
         let results = ReadResult()
-        let reader = DispatchQueue(label: "g0.reader.\(name)", qos: .default)
+        let reader = DispatchQueue(label: "g0.reader.\(name)", qos: readerQoS)
         let closer = DispatchQueue(label: "g0.closer.\(name)", qos: .default)
         reader.async {
             var bytes = [UInt8](repeating: 0, count: 4)
