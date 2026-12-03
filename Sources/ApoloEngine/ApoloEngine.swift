@@ -575,6 +575,7 @@ public final class ApoloEngine {
     public func seek(to seconds: TimeInterval) async {
         guard queue.current?.streamMode != .live else { return }
         traceIntent("seek")
+        let diagnosticSeekEpoch = loadEpoch
         switch route {
         case .avPlayer:
             await host.seek(to: seconds)
@@ -583,6 +584,9 @@ public final class ApoloEngine {
         }
         elapsed = seconds
         refreshNowPlaying()
+        if diagnosticSeekEpoch == loadEpoch {
+            traceIntent("seek.return")
+        }
     }
 
     /// Queues a source to start when the current one ends, with no gap on the
@@ -680,6 +684,7 @@ public final class ApoloEngine {
         state = .idle
         queue.clear()
         metadata = nil
+        traceIntent("stop.return")
     }
 
     private func advanceFromQueue() {
@@ -918,6 +923,7 @@ public final class ApoloEngine {
             "lifecycle v=1 action=\(action) epoch=\(loadEpoch) "
                 + "route=\(routeName) live=\(live) uptimeMs=\(uptimeMs)"
         )
+        diagnosticEvents.recordDeviceResources(action: action, epoch: String(loadEpoch), route: routeName, live: live)
     }
 
     private func refreshNowPlaying() {
@@ -970,6 +976,16 @@ final class AudioDiagnostics: @unchecked Sendable {
         if let summary {
             callback(summary.logLine)
         }
+    }
+
+    /// Runs only from engine lifecycle actions, not I/O or render callbacks.
+    func recordDeviceResources(action: String, epoch: String, route: String, live: Bool) {
+        lock.lock()
+        let callback = handler
+        lock.unlock()
+        guard let callback else { return }
+        let snapshot = G0DeviceResourceSnapshot.capture()
+        callback("resource.snapshot v=1 action=\(action) epoch=\(epoch) route=\(route) live=\(live) " + snapshot.fields)
     }
 
     static func elapsedMs(since start: UInt64) -> Int {
