@@ -412,15 +412,16 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             self.diagnostics.emit("renderer.g0WorkerDeadline epoch=\(plan.epoch)")
             self.publish(.failed("Recovery preparation deadline"))
         }
+        let atGate: @Sendable () -> Void = { [weak self] in
+            hostQueue.async { [weak self] in
+                self?.diagnostics.emit("renderer.g0WorkerGate epoch=\(plan.epoch) decoded=1")
+            }
+        }
         workerQueue.asyncAfter(deadline: .now() + plan.delay) { [weak self] in
             let prepared = Self.g0PrepareWorker(
                 plan: plan, rate: rate, boundary: boundary,
-                deadline: deadline, cancellation: cancellation
-            ) {
-                hostQueue.async { [weak self] in
-                    self?.diagnostics.emit("renderer.g0WorkerGate epoch=\(plan.epoch) decoded=1")
-                }
-            }
+                deadline: deadline, cancellation: cancellation, atGate: atGate
+            )
             // Publication is the only ownership crossing. No subsequent
             // worker access to this decoder/PCM, even on a stale completion.
             hostQueue.async { [weak self] in
@@ -428,8 +429,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 self.g0WorkerBusy = false
                 guard self.g0RecoveryPending, self.g0RecoverySerial == serial,
                       self.currentPlaybackEpoch == plan.epoch else {
-                    // A parcel not taken here releases its decoder exactly
-                    // once on destruction, without ever touching the renderer.
+                    // Dispose of an unadopted decoder without touching the renderer.
+                    // If the host has gone away, ARC disposes the parcel instead.
                     if let (unused, _) = prepared?.take() { unused.close() }
                     self.diagnostics.emit("renderer.g0HandoffStale epoch=\(plan.epoch) currentEpoch=\(self.currentPlaybackEpoch)")
                     return
@@ -460,7 +461,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                       self.renderer.isReadyForMoreMediaData else {
                     fresh.close()
                     self.decoder = nil
-                    self.synchronizer.setRate(0, time: beforeEnqueue)
+                    self.synchronizer.setRate(0, time: beforeEnqueue.isNumeric ? beforeEnqueue : .zero)
                     self.diagnostics.emit("renderer.g0HandoffRejected epoch=\(plan.epoch) worker=1 afterClose=1")
                     self.publish(.failed("Recovery margin exhausted"))
                     return
