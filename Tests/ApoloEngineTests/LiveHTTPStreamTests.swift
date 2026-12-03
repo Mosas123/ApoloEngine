@@ -1628,6 +1628,200 @@ final class LiveHTTPStreamTests: XCTestCase {
         XCTAssertNil(trace.value("serverError"))
     }
 
+    #if DEBUG
+    @MainActor
+    func testG0LateICYCallbackCannotRestoreStoppedStation() async throws {
+        try await runG0LateICYFence(replace: false)
+    }
+
+    @MainActor
+    func testG0LateICYCallbackCannotOverwriteReplacementTitle() async throws {
+        try await runG0LateICYFence(replace: true)
+    }
+
+    @MainActor
+    private func runG0LateICYFence(replace: Bool) async throws {
+        let trace = G0LiveAVIOTrace()
+        defer { trace.emit(replace ? "replace" : "stop", marker: "G0_ICY_LATE_FENCE") }
+        let gate = DispatchSemaphore(value: 0)
+        let station = try G0EpochLoopbackStation(
+            trace: trace, payload: G0ProbeFixture.activeWAV,
+            paced: true, icyTitles: true, lateFirstTitle: true
+        )
+        let engine = ApoloEngine(
+            managesSystemMediaControls: false, managesAudioSession: false
+        )
+        engine.limiterEnabled = false
+        let firstEpoch = engine.loadEpoch &+ 1
+        let newEpoch = firstEpoch &+ 1
+        var didStop = false
+        defer {
+            // Release a held delegate on all exits, including failed setup.
+            gate.signal()
+            engine.setDiagnosticHandler(nil)
+            if !didStop { engine.stop() }
+            station.close()
+        }
+        engine.setDiagnosticHandler { event in
+            let fields = event.split(separator: " ")
+            guard let field = fields.first(where: { $0.hasPrefix("epoch=") }),
+                  let epoch = UInt64(field.dropFirst(6)) else { return }
+            if event.hasPrefix("icy.callback.received ") {
+                trace.increment("received.\(epoch)")
+                if epoch == firstEpoch && trace.value("received.\(epoch)") == 2 {
+                    trace.mark("late.received")
+                    let released = gate.wait(timeout: .now() + 12) == .success
+                    trace.record("gateReleased", released ? 1 : 0)
+                    trace.mark("gate.return")
+                }
+            } else if event.hasPrefix("icy.callback.applied ") {
+                trace.increment("applied.\(epoch)")
+                trace.markFirst("applied.\(epoch)")
+            } else if event.hasPrefix("icy.callback.discarded ") {
+                trace.increment("discarded.\(epoch)")
+                trace.markFirst("discarded.\(epoch)")
+                if let current = fields.first(where: { $0.hasPrefix("engineEpoch=") }),
+                   let value = Int(current.dropFirst(12)) {
+                    trace.record("discardedAt.\(epoch)", value)
+                }
+            } else if event.hasPrefix("lifecycle ") {
+                if event.contains("action=state.failed ") || event.contains("action=state.finished ") {
+                    trace.increment("unexpectedState")
+                }
+                if event.contains("action=state.playing ") {
+                    trace.increment("playing.\(epoch)")
+                }
+            }
+        }
+        let listening = await g0Until(seconds: 5) {
+            trace.timestamp("listener.ready") != nil
+        }
+        guard listening else { XCTFail("Listener not ready"); return }
+        let port = try XCTUnwrap(station.port)
+        let first = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/first.wav"))
+        let second = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/second.wav"))
+        let hint = "audio/x-icy"
+        let firstLoad = Task { @MainActor in
+            do {
+                try await engine.loadLive(url: first, sourceMIMEType: hint)
+                trace.record("first.normalReturn", 1)
+            } catch {
+                trace.record("first.normalReturn", 0)
+            }
+        }
+        defer { firstLoad.cancel() }
+        let firstReady = await g0Until(seconds: 8) {
+            trace.value("first.normalReturn") == 1
+                && trace.timestamp("first.sent") != nil
+                && trace.timestamp("late.received") != nil
+                && engine.state == .playing && engine.liveTitle == "A"
+        }
+        guard firstReady, trace.timestamp("gate.return") == nil else {
+            XCTFail("A not playing with a real second ICY callback held")
+            return
+        }
+        XCTAssertEqual(engine.loadEpoch, firstEpoch)
+        XCTAssertEqual(engine.currentTrack?.url, first)
+        XCTAssertEqual(engine.diagnostics.route, .libavcodec)
+        XCTAssertEqual(trace.value("received.\(firstEpoch)"), 2)
+        XCTAssertEqual(trace.value("applied.\(firstEpoch)"), 1)
+        XCTAssertNil(trace.value("discarded.\(firstEpoch)"))
+        XCTAssertEqual(trace.value("first.chunks"), 40)
+        XCTAssertEqual(trace.value("first.bytes"), G0ProbeFixture.activeWAV.count)
+        trace.mark("first.ready")
+        trace.mark("invalidate.entry")
+        if replace {
+            let secondLoad = Task { @MainActor in
+                do {
+                    try await engine.loadLive(url: second, sourceMIMEType: hint)
+                    trace.record("second.normalReturn", 1)
+                } catch {
+                    trace.record("second.normalReturn", 0)
+                }
+            }
+            defer { secondLoad.cancel() }
+            let ready = await g0Until(seconds: 8) {
+                trace.value("second.normalReturn") == 1
+                    && trace.timestamp("second.sent") != nil
+                    && engine.loadEpoch == newEpoch
+                    && engine.state == .playing && engine.liveTitle == "B"
+            }
+            guard ready, trace.timestamp("gate.return") == nil else {
+                XCTFail("B did not reach playing/title B while old callback held")
+                return
+            }
+            XCTAssertEqual(engine.currentTrack?.url, second)
+            XCTAssertEqual(trace.value("received.\(newEpoch)"), 1)
+            XCTAssertEqual(trace.value("applied.\(newEpoch)"), 1)
+            trace.record("replacementReady", 1)
+        } else {
+            engine.stop()
+            didStop = true
+            XCTAssertEqual(engine.state, .idle)
+            XCTAssertNil(engine.liveTitle)
+            XCTAssertNil(engine.currentTrack)
+            XCTAssertNil(engine.media)
+        }
+        XCTAssertEqual(engine.loadEpoch, newEpoch)
+        trace.mark("invalidate.return")
+        guard trace.timestamp("gate.return") == nil else {
+            XCTFail("Callback was not held until invalidation")
+            return
+        }
+        trace.mark("gate.release")
+        gate.signal()
+        let discarded = await g0Until(seconds: 5) {
+            trace.value("discarded.\(firstEpoch)") == 1
+        }
+        guard discarded else { XCTFail("No actual old callback discard observed"); return }
+        XCTAssertEqual(trace.value("gateReleased"), 1)
+        XCTAssertEqual(trace.value("discardedAt.\(firstEpoch)"), Int(newEpoch))
+        XCTAssertEqual(trace.value("applied.\(firstEpoch)"), 1)
+        XCTAssertEqual(trace.value("received.\(firstEpoch)"), 2)
+        let delay = try XCTUnwrap(trace.seconds(from: "gate.release", to: "discarded.\(firstEpoch)"))
+        XCTAssertGreaterThanOrEqual(delay, 0)
+        XCTAssertLessThan(delay, 5)
+
+        // Observe the actual accepted title (or nil) after the stale delivery.
+        var bad = 0
+        var samples = 0
+        let start = DispatchTime.now().uptimeNanoseconds
+        while DispatchTime.now().uptimeNanoseconds - start < 1_000_000_000 {
+            samples += 1
+            if engine.loadEpoch != newEpoch
+                || (replace
+                    ? (engine.state != .playing || engine.liveTitle != "B" || engine.currentTrack?.url != second)
+                    : (engine.state != .idle || engine.liveTitle != nil || engine.currentTrack != nil || engine.media != nil)) {
+                bad += 1
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        trace.record("samples", samples)
+        trace.record("badSamples", bad)
+        trace.record("titlePreserved", engine.liveTitle == (replace ? "B" : nil) ? 1 : 0)
+        XCTAssertEqual(bad, 0)
+        XCTAssertEqual(trace.value("titlePreserved"), 1)
+        XCTAssertEqual(trace.value("discarded.\(firstEpoch)"), 1)
+        XCTAssertEqual(trace.value("applied.\(firstEpoch)"), 1)
+        XCTAssertEqual(trace.value("unexpectedState") ?? 0, 0)
+        XCTAssertEqual(trace.value("playing.\(firstEpoch)"), 1)
+        XCTAssertEqual(trace.value("requests"), replace ? 2 : 1)
+        XCTAssertNil(trace.value("serverError"))
+        if replace {
+            XCTAssertEqual(trace.value("playing.\(newEpoch)"), 1)
+            XCTAssertEqual(trace.value("second.chunks"), 40)
+            XCTAssertEqual(trace.value("second.bytes"), G0ProbeFixture.activeWAV.count)
+            engine.stop()
+            didStop = true
+        }
+        XCTAssertEqual(engine.state, .idle)
+        XCTAssertNil(engine.liveTitle)
+        XCTAssertNil(engine.currentTrack)
+        XCTAssertNil(engine.media)
+        trace.mark("observation.return")
+    }
+    #endif
+
     // Foundation marks Thread.isMainThread unavailable directly in async contexts.
     @MainActor
     private func g0IsOnMainThread() -> Bool {
@@ -1929,15 +2123,17 @@ private final class G0EpochLoopbackStation: @unchecked Sendable {
     private let paced: Bool
     private let icyTitles: Bool
     private let retryTracking: Bool
+    private let lateFirstTitle: Bool
 
     var port: UInt16? { listener.port?.rawValue }
 
-    init(trace: G0LiveAVIOTrace, payload: Data = G0ProbeFixture.streamInfoWAV, paced: Bool = false, icyTitles: Bool = false, retryTracking: Bool = false) throws {
+    init(trace: G0LiveAVIOTrace, payload: Data = G0ProbeFixture.streamInfoWAV, paced: Bool = false, icyTitles: Bool = false, retryTracking: Bool = false, lateFirstTitle: Bool = false) throws {
         self.trace = trace
         self.payload = payload
         self.paced = paced
         self.icyTitles = icyTitles
         self.retryTracking = retryTracking
+        self.lateFirstTitle = lateFirstTitle
         let parameters = NWParameters.tcp
         parameters.requiredInterfaceType = .loopback
         listener = try NWListener(using: parameters, on: .any)
@@ -1999,8 +2195,9 @@ private final class G0EpochLoopbackStation: @unchecked Sendable {
             let name = self.retryTracking && pathName == "first" && ordinal > 1
                 ? (ordinal == 2 ? "retry" : "retry.\(ordinal)") : pathName
             self.trace.markFirst("\(name).request")
+            let icyLength = self.lateFirstTitle && name == "first" ? 2097356 : 2097340
             let lengthHeader = self.icyTitles
-                ? "Content-Length: 2097340\r\nicy-metaint: 16384\r\n"
+                ? "Content-Length: \(icyLength)\r\nicy-metaint: 16384\r\n"
                 : "Content-Length: 2097196\r\n"
             let header = Data(
                 ("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n"
@@ -2050,9 +2247,14 @@ private final class G0EpochLoopbackStation: @unchecked Sendable {
             let boundary = ((offset / 16384) + 1) * 16384
             if boundary <= end {
                 let title = name == "first" ? "A" : (name == "second" ? "B" : "R")
-                let metadata = boundary == 16384
-                    ? Data([1]) + Data("StreamTitle='\(title)';".utf8)
-                    : Data([0])
+                let metadata: Data
+                if boundary == 16384 {
+                    metadata = Data([1]) + Data("StreamTitle='\(title)';".utf8)
+                } else if lateFirstTitle && name == "first" && boundary == 40 * 16384 {
+                    metadata = Data([1]) + Data("StreamTitle='L';".utf8)
+                } else {
+                    metadata = Data([0])
+                }
                 chunk.insert(contentsOf: metadata, at: boundary - offset)
             }
         }

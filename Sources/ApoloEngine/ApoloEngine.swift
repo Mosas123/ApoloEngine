@@ -350,10 +350,29 @@ public final class ApoloEngine {
 
             let cancellation = LiveStreamCancellation()
             liveCancellation = cancellation
+            #if DEBUG
+            // Numeric diagnostics only; a test subscriber can hold delivery
+            // before the MainActor hop to exercise the real epoch fence.
+            let icyDiagnostics = diagnosticEvents
+            #endif
             let onTitle: @Sendable (String) -> Void = { [weak self] title in
+                #if DEBUG
+                icyDiagnostics.emit("icy.callback.received epoch=\(epoch)")
+                #endif
                 Task { @MainActor [weak self] in
-                    guard let self, self.loadEpoch == epoch else { return }
+                    #if DEBUG
+                    let observedEpoch = self?.loadEpoch ?? 0
+                    #endif
+                    guard let self, self.loadEpoch == epoch else {
+                        #if DEBUG
+                        icyDiagnostics.emit("icy.callback.discarded epoch=\(epoch) engineEpoch=\(observedEpoch)")
+                        #endif
+                        return
+                    }
                     self.liveTitle = title
+                    #if DEBUG
+                    icyDiagnostics.emit("icy.callback.applied epoch=\(epoch) engineEpoch=\(observedEpoch)")
+                    #endif
                 }
             }
             let source: OpenedSource
