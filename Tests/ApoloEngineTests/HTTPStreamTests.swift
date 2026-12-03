@@ -925,6 +925,199 @@ final class HTTPStreamTests: XCTestCase {
         }
     }
 
+    // Renderer time is not a hardware acknowledgement. Preserve both bounds
+    // of a fractional frame; abstain on invalid or out-of-range evidence.
+    private struct G0ClockBounds {
+        let lower: Int64
+        let upper: Int64
+        let enqueuedEnd: Int64
+    }
+
+    private func g0ClockBounds(clock: CMTime, start: CMTime, end: CMTime,
+                               rate: Int32) -> G0ClockBounds? {
+        guard rate > 0, clock.isNumeric, start.isNumeric, end.isNumeric,
+              clock.epoch == start.epoch, end.epoch == start.epoch,
+              CMTimeCompare(clock, start) >= 0, CMTimeCompare(clock, end) <= 0 else { return nil }
+        let relative = CMTimeSubtract(clock, start)
+        let relativeEnd = CMTimeSubtract(end, start)
+        let lower = CMTimeConvertScale(relative, timescale: rate, method: .roundTowardZero)
+        let upper = CMTimeConvertScale(relative, timescale: rate, method: .roundAwayFromZero)
+        let limit = CMTimeConvertScale(relativeEnd, timescale: rate, method: .roundTowardZero)
+        guard lower.isNumeric, upper.isNumeric, limit.isNumeric,
+              CMTimeCompare(limit, relativeEnd) == 0,
+              lower.value >= 0, upper.value >= lower.value,
+              upper.value - lower.value <= 1, upper.value <= limit.value else { return nil }
+        return .init(lower: lower.value, upper: upper.value, enqueuedEnd: limit.value)
+    }
+
+    func testG0FiniteClockFrontierRationalBounds() throws {
+        var checked = 0
+        for rate: Int32 in [44_100, 48_000, 96_000] {
+            for origin: Int64 in [0, Int64(rate) * 137] {
+                let start = CMTime(value: origin, timescale: rate)
+                let end = CMTime(value: origin + 8192, timescale: rate)
+                for frame: Int64 in [0, 1, 4095, 4096, 8191] {
+                    for fraction: Int64 in 0...3 {
+                        let clock = CMTime(value: (origin + frame) * 4 + fraction,
+                                           timescale: rate * 4)
+                        let bounds = try XCTUnwrap(g0ClockBounds(clock: clock, start: start,
+                                                               end: end, rate: rate))
+                        XCTAssertEqual(bounds.lower, frame)
+                        XCTAssertEqual(bounds.upper, frame + (fraction == 0 ? 0 : 1))
+                        XCTAssertEqual(bounds.enqueuedEnd, 8192)
+                        checked += 1
+                    }
+                }
+                let atEnd = try XCTUnwrap(g0ClockBounds(clock: end, start: start, end: end, rate: rate))
+                XCTAssertEqual(atEnd.lower, 8192)
+                XCTAssertEqual(atEnd.upper, 8192)
+                checked += 1
+                for clock in [CMTime.invalid, CMTime.indefinite,
+                              CMTime(value: origin - 1, timescale: rate),
+                              CMTime(value: origin + 8193, timescale: rate)] {
+                    XCTAssertNil(g0ClockBounds(clock: clock, start: start, end: end, rate: rate))
+                    checked += 1
+                }
+                XCTAssertNil(g0ClockBounds(clock: start, start: start,
+                    end: CMTime(value: (origin + 8192) * 2 + 1, timescale: rate * 2), rate: rate))
+                checked += 1
+                XCTAssertNil(g0ClockBounds(clock: start, start: start, end: end, rate: 0))
+                checked += 1
+            }
+        }
+        print("G0_RENDER_FRONTIER case=rational checks=\(checked)")
+    }
+
+#if DEBUG
+    @MainActor
+    func testG0FiniteRendererFailureFrontier44100() async throws {
+        try await runG0FiniteRendererFailureFrontier(rate: 44_100)
+    }
+
+    @MainActor
+    func testG0FiniteRendererFailureFrontier48000() async throws {
+        try await runG0FiniteRendererFailureFrontier(rate: 48_000)
+    }
+
+    @MainActor
+    private func runG0FiniteRendererFailureFrontier(rate: Int) async throws {
+        let original = makeRecoveryFLAC(rate: rate, blocks: 256)
+        let totalFrames = 256 * 4096
+        let boundary = 2 << 20
+        let url = try XCTUnwrap(URL(string: "https://mock.local/frontier.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        MockURLProtocol.resetFailures()
+        defer { MockURLProtocol.resetFailures() }
+        let reference = try decodeHandoffPCM(url)
+        XCTAssertEqual(reference.frames, totalFrames)
+        MockURLProtocol.resetFailures()
+        let prefix = try decodeFieldPCM(url: url, failAtOrAfter: boundary,
+                                        expectedRate: rate, armAfterFirstBuffer: true)
+        XCTAssertEqual(prefix.error, -5)
+        XCTAssertFalse(prefix.eof)
+        XCTAssertEqual(MockURLProtocol.rejectedOffsets(), [boundary])
+        let prefixFrames = prefix.pcm.count / 8
+        XCTAssertGreaterThan(prefixFrames, 0)
+        XCTAssertLessThan(prefixFrames, totalFrames)
+        XCTAssertTrue(reference.bytes.prefix(prefix.pcm.count).elementsEqual(prefix.pcm))
+
+        MockURLProtocol.resetFailures()
+        let events = DiagnosticEvents()
+        let diagnostics = AudioDiagnostics()
+        diagnostics.setHandler { events.append($0) }
+        let epoch: UInt64 = 301
+        let host = LibavcodecAudioHost(
+            onState: { state, e in
+                switch state {
+                case .failed(let message): events.append("test.failed epoch=\(e) \(message)")
+                case .idle: events.append("test.idle epoch=\(e)")
+                case .finished: events.append("test.finished epoch=\(e)")
+                default: break
+                }
+            },
+            onTime: { _, _ in }, onTrackChange: { _, _ in },
+            diagnostics: diagnostics
+        )
+        var stopped = false
+        defer { if !stopped { host.stop() }; diagnostics.setHandler(nil) }
+        host.volume = 0
+        host.configure(equalizer: .flat, limiterEnabled: false, trackGainDB: 0)
+        let source = try OpenedSource.open(url: url, sessionConfiguration: makeConfiguration())
+        XCTAssertTrue(MockURLProtocol.observedOffsets().allSatisfy { $0 < boundary })
+        MockURLProtocol.configureFailure(offset: boundary, remaining: 5, status: 400,
+                                          body: Data(repeating: 0xee, count: 2250), atOrAfter: true)
+        host.load(source: source, epoch: epoch)
+        let start = DispatchTime.now().uptimeNanoseconds
+        while !events.snapshot().contains(where: { $0.hasPrefix("test.failed ") }),
+              DispatchTime.now().uptimeNanoseconds - start < 25_000_000_000 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let captured = events.snapshot()
+        let failure = try XCTUnwrap(captured.firstIndex(where: { $0.hasPrefix("test.failed ") }))
+        let first = try XCTUnwrap(captured.firstIndex(where: { $0.hasPrefix("renderer.firstPCM ") }))
+        let marker = try XCTUnwrap(captured.firstIndex(where: { $0.hasPrefix("renderer.failureFrontier ") }))
+        XCTAssertLessThan(first, marker)
+        XCTAssertLessThan(marker, failure)
+        XCTAssertTrue(captured[failure].contains("epoch=301"))
+        XCTAssertTrue(captured[failure].contains("(-5)"))
+        XCTAssertEqual(MockURLProtocol.rejectedOffsets(), [boundary])
+        XCTAssertFalse(captured.contains(where: { $0.hasPrefix("test.finished ") }))
+        let line = captured[marker]
+        print("G0_RENDER_FRONTIER raw rate=\(rate) \(line)")
+        var fields: [String: String] = [:]
+        for token in line.split(separator: " ") {
+            let pair = token.split(separator: "=", maxSplits: 1)
+            if pair.count == 2 { fields[String(pair[0])] = String(pair[1]) }
+        }
+        func field(_ name: String) throws -> Int64 {
+            try XCTUnwrap(fields[name].flatMap { Int64($0) }, "Missing \(name)")
+        }
+        XCTAssertEqual(try field("epoch"), 301)
+        XCTAssertEqual(try field("freezeNumeric"), 1)
+        XCTAssertEqual(try field("endNumeric"), 1)
+        XCTAssertEqual(try field("freezeEpoch"), 0)
+        XCTAssertEqual(try field("endEpoch"), 0)
+        XCTAssertEqual(try field("sampleRate"), Int64(rate))
+        XCTAssertEqual(try field("started"), 1)
+        XCTAssertEqual(try field("wantsPlay"), 1)
+        XCTAssertEqual(fields["trackStart"].flatMap { Double($0) }, 0)
+        let clock = CMTime(value: try field("freezeValue"), timescale: Int32(try field("freezeScale")))
+        let end = CMTime(value: try field("endValue"), timescale: Int32(try field("endScale")))
+
+        host.stop()
+        let stopStart = DispatchTime.now().uptimeNanoseconds
+        while !events.snapshot().contains("test.idle epoch=301"),
+              DispatchTime.now().uptimeNanoseconds - stopStart < 5_000_000_000 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        stopped = events.snapshot().contains("test.idle epoch=301")
+        XCTAssertTrue(stopped)
+
+        let bounds = try XCTUnwrap(g0ClockBounds(clock: clock, start: .zero,
+                                                 end: end, rate: Int32(rate)))
+        XCTAssertEqual(bounds.enqueuedEnd, Int64(prefixFrames))
+        XCTAssertGreaterThan(bounds.lower, 0)
+        XCTAssertLessThan(bounds.upper, bounds.enqueuedEnd)
+        // The clock bounds are candidate cut points, NOT samples known to
+        // have reached the speaker. Model a flushed queue at either bound.
+        let low = Int(bounds.lower)
+        let high = Int(bounds.upper)
+        for cut in Set([low, high]) {
+            var stitched = Data(prefix.pcm.prefix(cut * 8))
+            stitched.append(contentsOf: reference.bytes.dropFirst(cut * 8))
+            XCTAssertEqual(stitched, reference.bytes)
+            // Incorrectly restarting at decoder end after flushing skips
+            // exactly the still-pending PCM interval in this model.
+            var wrong = Data(prefix.pcm.prefix(cut * 8))
+            wrong.append(contentsOf: reference.bytes.dropFirst(prefixFrames * 8))
+            XCTAssertNotEqual(wrong, reference.bytes)
+            XCTAssertEqual(reference.bytes.count - wrong.count, (prefixFrames - cut) * 8)
+        }
+        print("G0_RENDER_FRONTIER case=host rate=\(rate) totalFrames=\(totalFrames) enqueuedEnd=\(bounds.enqueuedEnd) clockLower=\(bounds.lower) clockUpper=\(bounds.upper) pendingMin=\(bounds.enqueuedEnd - bounds.upper) pendingMax=\(bounds.enqueuedEnd - bounds.lower) clockAmbiguity=\(bounds.upper - bounds.lower) rejectedOffset=\(boundary) modelExact=1 wrongBoundaryDetected=1 idle=1")
+    }
+#endif
+
     private func decodeFieldPCM(
         url: URL, failAtOrAfter: Int? = nil, expectedRate: Int = 48_000,
         armAfterFirstBuffer: Bool = false
