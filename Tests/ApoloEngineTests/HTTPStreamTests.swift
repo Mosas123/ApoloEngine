@@ -378,11 +378,18 @@ final class HTTPStreamTests: XCTestCase {
     private struct IdentityObservation {
         let verdict: IdentityVerdict
         let bytes: Int
+        let snapshot: Data?
+
+        init(verdict: IdentityVerdict, bytes: Int, snapshot: Data? = nil) {
+            self.verdict = verdict
+            self.bytes = bytes
+            self.snapshot = snapshot
+        }
     }
 
     private func observeIdentity(
         url: URL, expectedLength: Int, expectedDigest: Data?,
-        byteBudget: Int = 16 << 20
+        byteBudget: Int = 16 << 20, captureSnapshot: Bool = false
     ) -> IdentityObservation {
         guard let expectedDigest, expectedDigest.count == 32 else {
             return .init(verdict: .missingDigest, bytes: 0)
@@ -397,6 +404,8 @@ final class HTTPStreamTests: XCTestCase {
             return .init(verdict: .sizeMismatch, bytes: 0)
         }
         var hash = SHA256()
+        var snapshot = Data()
+        if captureSnapshot { snapshot.reserveCapacity(expectedLength) }
         var bytes = [UInt8](repeating: 0, count: 1 << 20)
         var received = 0
         while received < expectedLength {
@@ -407,7 +416,9 @@ final class HTTPStreamTests: XCTestCase {
             guard n > 0, n <= requested, !stream.hasError else {
                 return .init(verdict: .readFailure, bytes: received)
             }
-            hash.update(data: Data(bytes.prefix(n)))
+            let chunk = Data(bytes.prefix(n))
+            hash.update(data: chunk)
+            if captureSnapshot { snapshot.append(chunk) }
             received += n
         }
         let end = bytes.withUnsafeMutableBufferPointer {
@@ -416,10 +427,9 @@ final class HTTPStreamTests: XCTestCase {
         guard end == 0, !stream.hasError else {
             return .init(verdict: .readFailure, bytes: received)
         }
-        return .init(
-            verdict: Data(hash.finalize()) == expectedDigest ? .match : .mismatch,
-            bytes: received
-        )
+        let match = Data(hash.finalize()) == expectedDigest
+        return .init(verdict: match ? .match : .mismatch, bytes: received,
+                     snapshot: match && captureSnapshot ? snapshot : nil)
     }
 
     private func assertIdentity(
@@ -541,6 +551,221 @@ final class HTTPStreamTests: XCTestCase {
         try assertIdentity("flac.budget", original: original, candidate: original,
                            verdict: .overBudget, expectedBytes: 0, expectedRequests: 0,
                            byteBudget: original.count - 1)
+    }
+
+    // Experimental handoff only: the candidate is hashed while collecting the
+    // same bytes. A successful immutable Data value is materialized in a
+    // unique test-owned directory. The decoder reads the local file, not the
+    // mutable remote URL. This models remote mutation, not hostile local writes.
+    private func withVerifiedLocalFile<T>(
+        _ observation: IdentityObservation, ext: String,
+        _ body: (URL) throws -> T
+    ) throws -> T {
+        XCTAssertEqual(observation.verdict, .match)
+        let bytes = try XCTUnwrap(observation.snapshot)
+        XCTAssertEqual(bytes.count, observation.bytes)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("g0-verified-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("snapshot").appendingPathExtension(ext)
+        try bytes.write(to: file, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: file.path)
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        return try body(file)
+    }
+
+    private struct HandoffPCM {
+        let bytes: Data
+        let frames: Int
+        let rate: Int
+        let channels: Int
+    }
+
+    private func decodeHandoffPCM(_ url: URL) throws -> HandoffPCM {
+        let source = try OpenedSource.open(url: url, sessionConfiguration: makeConfiguration())
+        let decoder = AudioDecoder()
+        decoder.limiterEnabled = false
+        defer { decoder.close(); source.close() }
+        let track = try XCTUnwrap(source.info.audioTracks.first)
+        let rate = track.sampleRate
+        let channels = track.channels
+        XCTAssertGreaterThan(rate, 0)
+        XCTAssertGreaterThan(channels, 0)
+        try decoder.adopt(source)
+        var pcm = Data()
+        var total = 0
+        for _ in 0..<10_000 {
+            guard let buffer = try decoder.readNextBuffer() else {
+                XCTAssertGreaterThan(total, 0)
+                return .init(bytes: pcm, frames: total, rate: rate, channels: channels)
+            }
+            let frames = CMSampleBufferGetNumSamples(buffer)
+            XCTAssertGreaterThan(frames, 0)
+            XCTAssertEqual(CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(buffer),
+                                        CMTime(value: Int64(total), timescale: Int32(rate))), 0)
+            let block = try XCTUnwrap(CMSampleBufferGetDataBuffer(buffer))
+            let count = CMBlockBufferGetDataLength(block)
+            XCTAssertEqual(count, frames * channels * 4)
+            guard count > 0 else { throw ApoloError.readFailed(code: -5) }
+            var bytes = Data(count: count)
+            let code = bytes.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: count,
+                                           destination: raw.baseAddress!)
+            }
+            XCTAssertEqual(code, kCMBlockBufferNoErr)
+            guard code == kCMBlockBufferNoErr else { throw ApoloError.readFailed(code: -5) }
+            pcm.append(bytes)
+            total += frames
+        }
+        XCTFail("Handoff decoder did not reach EOF")
+        throw ApoloError.readFailed(code: -5)
+    }
+
+    func testG0VerifiedHandoffWAVSurvivesRemoteMutation() throws {
+        let original = makeWAV(sampleRate: 48_000, seconds: 12, variableSignal: true)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/renewed.wav"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        defer { MockURLProtocol.resetFailures() }
+        let reference = try decodeHandoffPCM(url)
+        XCTAssertEqual(reference.frames, 576_000)
+        XCTAssertEqual(reference.rate, 48_000)
+        XCTAssertEqual(reference.channels, 2)
+        MockURLProtocol.resetFailures()
+        let start = DispatchTime.now().uptimeNanoseconds
+        let result = observeIdentity(url: url, expectedLength: original.count,
+                                     expectedDigest: Data(SHA256.hash(data: original)),
+                                     captureSnapshot: true)
+        let verifyMs = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+        let verifiedRequests = MockURLProtocol.observedOffsets()
+        XCTAssertEqual(verifiedRequests, [0, 1 << 20, 2 << 20])
+        XCTAssertEqual(result.snapshot, original)
+
+        // Deterministic TOCTOU control: same URL and length, changed late PCM.
+        var changed = original
+        changed[changed.count - 4] ^= 1
+        MockURLProtocol.payload = changed
+        MockURLProtocol.resetFailures()
+        let decodeStart = DispatchTime.now().uptimeNanoseconds
+        var localFile: URL?
+        let recovered = try withVerifiedLocalFile(result, ext: "wav") { file in
+            localFile = file
+            return try decodeHandoffPCM(file)
+        }
+        let handoffMs = Double(DispatchTime.now().uptimeNanoseconds - decodeStart) / 1_000_000
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(localFile).path))
+        XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+        XCTAssertEqual(recovered.frames, reference.frames)
+        XCTAssertEqual(recovered.rate, reference.rate)
+        XCTAssertEqual(recovered.channels, reference.channels)
+        XCTAssertEqual(recovered.bytes, reference.bytes)
+        let unsafe = try decodeHandoffPCM(url)
+        XCTAssertEqual(unsafe.frames, reference.frames)
+        XCTAssertNotEqual(unsafe.bytes, reference.bytes)
+        XCTAssertFalse(MockURLProtocol.observedOffsets().isEmpty)
+        print("G0_VERIFIED_HANDOFF case=wav.mutation bytes=\(result.bytes) verifiedRequests=\(verifiedRequests.count) handoffRequests=0 frames=\(recovered.frames) rate=\(recovered.rate) channels=\(recovered.channels) pcmExact=1 unsafeDifferent=1 cleanup=1 verifyMs=\(verifyMs) handoffMs=\(handoffMs)")
+    }
+
+    func testG0VerifiedHandoffFLACSurvivesRemoteRejection() throws {
+        let original = try identityFLAC()
+        let url = try XCTUnwrap(URL(string: "https://mock.local/renewed.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        defer { MockURLProtocol.resetFailures() }
+        let reference = try decodeHandoffPCM(url)
+        MockURLProtocol.resetFailures()
+        let start = DispatchTime.now().uptimeNanoseconds
+        let result = observeIdentity(url: url, expectedLength: original.count,
+                                     expectedDigest: Data(SHA256.hash(data: original)),
+                                     captureSnapshot: true)
+        let verifyMs = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+        XCTAssertEqual(MockURLProtocol.observedOffsets(), [0])
+        XCTAssertEqual(result.snapshot, original)
+        MockURLProtocol.resetFailures()
+        MockURLProtocol.configureFailure(offset: 0, remaining: 5, status: 400,
+                                          body: Data(repeating: 0xee, count: 2250))
+        var localFile: URL?
+        let decodeStart = DispatchTime.now().uptimeNanoseconds
+        let recovered = try withVerifiedLocalFile(result, ext: "flac") { file in
+            localFile = file
+            return try decodeHandoffPCM(file)
+        }
+        let handoffMs = Double(DispatchTime.now().uptimeNanoseconds - decodeStart) / 1_000_000
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(localFile).path))
+        XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+        XCTAssertEqual(recovered.frames, reference.frames)
+        XCTAssertEqual(recovered.rate, reference.rate)
+        XCTAssertEqual(recovered.channels, reference.channels)
+        XCTAssertEqual(recovered.bytes, reference.bytes)
+        let unsafe = observeIdentity(url: url, expectedLength: original.count,
+                                     expectedDigest: Data(SHA256.hash(data: original)),
+                                     captureSnapshot: true)
+        XCTAssertEqual(unsafe.verdict, .readFailure)
+        XCTAssertNil(unsafe.snapshot)
+        XCTAssertEqual(MockURLProtocol.rejectedOffsets(), [0])
+        XCTAssertEqual(MockURLProtocol.observedOffsets(), [0])
+        print("G0_VERIFIED_HANDOFF case=flac.rejection bytes=\(result.bytes) verifiedRequests=1 handoffRequests=0 frames=\(recovered.frames) rate=\(recovered.rate) channels=\(recovered.channels) pcmExact=1 unsafeRejected=1 cleanup=1 verifyMs=\(verifyMs) handoffMs=\(handoffMs)")
+    }
+
+    private func assertNoHandoff(_ name: String, original: Data, candidate: Data,
+                                 verdict: IdentityVerdict, expectedBytes: Int,
+                                 expectedRequests: Int, failureOffset: Int? = nil,
+                                 hasDigest: Bool = true, byteBudget: Int = 16 << 20) throws {
+        MockURLProtocol.resetFailures()
+        defer { MockURLProtocol.resetFailures() }
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = candidate
+        if let failureOffset {
+            MockURLProtocol.configureFailure(offset: failureOffset, remaining: 5, status: 400,
+                                              body: Data(repeating: 0xee, count: 2250))
+        }
+        let url = try XCTUnwrap(URL(string: "https://mock.local/rejected"))
+        let result = observeIdentity(url: url, expectedLength: original.count,
+                                     expectedDigest: hasDigest ? Data(SHA256.hash(data: original)) : nil,
+                                     byteBudget: byteBudget, captureSnapshot: true)
+        XCTAssertEqual(result.verdict, verdict)
+        XCTAssertEqual(result.bytes, expectedBytes)
+        XCTAssertNil(result.snapshot, "A rejected or incomplete read cannot publish a snapshot")
+        XCTAssertEqual(MockURLProtocol.observedOffsets(), (0..<expectedRequests).map { $0 << 20 })
+        XCTAssertEqual(MockURLProtocol.rejectedOffsets(), failureOffset.map { [$0] } ?? [])
+        print("G0_VERIFIED_HANDOFF case=\(name) verdict=\(result.verdict.rawValue) bytes=\(result.bytes) requests=\(expectedRequests) snapshotPublished=0")
+    }
+
+    func testG0VerifiedHandoffRejectsChangedFLAC() throws {
+        let original = try identityFLAC()
+        var changed = original
+        changed[changed.count - 1] ^= 1
+        try assertNoHandoff("flac.changed", original: original, candidate: changed,
+                            verdict: .mismatch, expectedBytes: original.count, expectedRequests: 1)
+    }
+
+    func testG0VerifiedHandoffRejectsPartialWAV() throws {
+        let original = makeWAV(sampleRate: 48_000, seconds: 12, variableSignal: true)
+        try assertNoHandoff("wav.partial", original: original, candidate: original,
+                            verdict: .readFailure, expectedBytes: 1 << 20, expectedRequests: 2,
+                            failureOffset: 1 << 20)
+    }
+
+    func testG0VerifiedHandoffRejectsSizeMismatch() throws {
+        let original = try identityFLAC()
+        try assertNoHandoff("flac.size", original: original, candidate: Data(original.dropLast()),
+                            verdict: .sizeMismatch, expectedBytes: 0, expectedRequests: 1)
+    }
+
+    func testG0VerifiedHandoffWithoutDigestAbstains() throws {
+        let original = try identityFLAC()
+        try assertNoHandoff("flac.noDigest", original: original, candidate: original,
+                            verdict: .missingDigest, expectedBytes: 0, expectedRequests: 0,
+                            hasDigest: false)
+    }
+
+    func testG0VerifiedHandoffOverBudgetAbstains() throws {
+        let original = try identityFLAC()
+        try assertNoHandoff("flac.budget", original: original, candidate: original,
+                            verdict: .overBudget, expectedBytes: 0, expectedRequests: 0,
+                            byteBudget: original.count - 1)
     }
 
     private func decodeFieldPCM(
