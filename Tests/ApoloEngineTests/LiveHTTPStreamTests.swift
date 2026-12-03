@@ -1000,7 +1000,7 @@ final class LiveHTTPStreamTests: XCTestCase {
         XCTAssertNotNil(trace.timestamp("stalledRead.entry"))
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertNil(trace.timestamp("stalledRead.return"))
-        trace.record("cancelOnMain", Thread.isMainThread ? 1 : 0)
+        trace.record("cancelOnMain", g0IsOnMainThread() ? 1 : 0)
         trace.mark("cancel.entry")
         token.cancel()
         trace.mark("cancel.return")
@@ -1100,7 +1100,7 @@ final class LiveHTTPStreamTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(3500))
         XCTAssertNil(trace.timestamp("host.failed"))
         XCTAssertNil(trace.timestamp("host.idle"))
-        trace.record("cancelOnMain", Thread.isMainThread ? 1 : 0)
+        trace.record("cancelOnMain", g0IsOnMainThread() ? 1 : 0)
         trace.mark("cancel.entry")
         token.cancel()
         trace.mark("cancel.return")
@@ -1138,6 +1138,12 @@ final class LiveHTTPStreamTests: XCTestCase {
         // idle is emitted after reset/decoder.close on the owner queue,
         // not an independent count of freed allocations or physical silence.
         trace.mark("observation.return")
+    }
+
+    // Foundation marks Thread.isMainThread unavailable directly in async contexts.
+    @MainActor
+    private func g0IsOnMainThread() -> Bool {
+        Thread.isMainThread
     }
 
     private func g0Configuration() -> URLSessionConfiguration {
