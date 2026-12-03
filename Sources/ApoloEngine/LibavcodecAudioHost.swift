@@ -267,7 +267,16 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         }
     }
 
+    // Diagnostic timestamps are captured on the executing queue. The caller's
+    // submit timestamp is passed by value; no host state is read off-queue.
+    private func g0Trace(_ event: String, detail: String = "") {
+        guard g0EnqueueObserver != nil else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        diagnostics.emit("renderer.g0Timeline event=\(event) ns=\(now) epoch=\(currentPlaybackEpoch) serial=\(g0RecoverySerial) pending=\(g0RecoveryPending ? 1 : 0) \(detail)")
+    }
+
     private func g0InvalidateQueueHandoff(reason: String) {
+        g0Trace("invalidate.entry", detail: "reason=\(reason)")
         g0RecoverySerial &+= 1
         g0WorkerCancellation?.cancel()
         g0WorkerCancellation = nil
@@ -276,6 +285,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             synchronizer.setRate(0, time: synchronizer.currentTime())
             diagnostics.emit("renderer.g0HandoffCancelled epoch=\(currentPlaybackEpoch) reason=\(reason)")
         }
+        g0Trace("invalidate.return", detail: "reason=\(reason)")
     }
 
     // Leave the current timebase and already submitted PCM alone during
@@ -305,6 +315,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         let serial = g0RecoverySerial
         g0RecoveryPending = true
         let entry = DispatchTime.now().uptimeNanoseconds
+        g0Trace("pending", detail: "offHost=\(plan.offHost ? 1 : 0) ahead=\(end.seconds - clock.seconds)")
         diagnostics.emit("renderer.g0HandoffPending epoch=\(plan.epoch) endFrame=\(boundary.value) rate=\(rate) clock=\(clock.seconds) ahead=\(end.seconds - clock.seconds)")
         if plan.offHost {
             g0StartWorkerHandoff(plan: plan, serial: serial, end: end, rate: rate,
@@ -312,8 +323,11 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                                  budget: min(2, end.seconds - clock.seconds))
             return true
         }
-        queue.asyncAfter(deadline: .now() + plan.delay) { [weak self] in
+        let scheduled = DispatchTime.now() + plan.delay
+        g0Trace("legacy.scheduled", detail: "dueNs=\(scheduled.uptimeNanoseconds) planSerial=\(serial)")
+        queue.asyncAfter(deadline: scheduled) { [weak self] in
             guard let self else { return }
+            self.g0Trace("legacy.entry", detail: "dueNs=\(scheduled.uptimeNanoseconds) planSerial=\(serial) planEpoch=\(plan.epoch)")
             guard self.g0RecoveryPending, self.g0RecoverySerial == serial,
                   self.currentPlaybackEpoch == plan.epoch else {
                 self.diagnostics.emit("renderer.g0HandoffStale epoch=\(plan.epoch) currentEpoch=\(self.currentPlaybackEpoch)")
@@ -382,6 +396,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 self.startRequesting()
             } catch {
                 self.synchronizer.setRate(0, time: self.synchronizer.currentTime())
+                self.g0Trace("legacy.rejected", detail: "planSerial=\(serial) clock=\(self.synchronizer.currentTime().seconds) end=\(end.seconds)")
                 self.diagnostics.emit("renderer.g0HandoffRejected epoch=\(plan.epoch) clock=\(self.synchronizer.currentTime().seconds)")
                 self.publish(.failed(Self.describe(error)))
             }
@@ -402,18 +417,24 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         let hostQueue = queue
         let workerQueue = g0WorkerQueue
         // Deadline handling never waits for the worker to return.
+        g0Trace("deadline.scheduled", detail: "dueNs=\(deadline.uptimeNanoseconds) planSerial=\(serial)")
         queue.asyncAfter(deadline: deadline) { [weak self] in
-            guard let self, self.g0RecoveryPending, self.g0RecoverySerial == serial,
+            guard let self else { return }
+            self.g0Trace("deadline.entry", detail: "dueNs=\(deadline.uptimeNanoseconds) planSerial=\(serial) planEpoch=\(plan.epoch)")
+            guard self.g0RecoveryPending, self.g0RecoverySerial == serial,
                   self.currentPlaybackEpoch == plan.epoch else { return }
             cancellation.cancel()
             self.g0WorkerCancellation = nil
             self.g0RecoveryPending = false
             self.synchronizer.setRate(0, time: self.synchronizer.currentTime())
+            self.g0Trace("deadline.fired", detail: "planSerial=\(serial)")
             self.diagnostics.emit("renderer.g0WorkerDeadline epoch=\(plan.epoch)")
             self.publish(.failed("Recovery preparation deadline"))
         }
         let atGate: @Sendable () -> Void = { [weak self] in
+            let decodedNs = DispatchTime.now().uptimeNanoseconds
             hostQueue.async { [weak self] in
+                self?.g0Trace("gate.delivered", detail: "decodedNs=\(decodedNs) planSerial=\(serial)")
                 self?.diagnostics.emit("renderer.g0WorkerGate epoch=\(plan.epoch) decoded=1")
             }
         }
@@ -424,8 +445,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             )
             // Publication is the only ownership crossing. No subsequent
             // worker access to this decoder/PCM, even on a stale completion.
+            let returnedNs = DispatchTime.now().uptimeNanoseconds
             hostQueue.async { [weak self] in
                 guard let self else { return }
+                self.g0Trace("worker.delivered", detail: "returnedNs=\(returnedNs) planSerial=\(serial) prepared=\(prepared == nil ? 0 : 1)")
                 self.g0WorkerBusy = false
                 guard self.g0RecoveryPending, self.g0RecoverySerial == serial,
                       self.currentPlaybackEpoch == plan.epoch else {
@@ -587,8 +610,14 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         isLive: Bool = false,
         epoch: UInt64 = 0
     ) {
+#if DEBUG
+        let submittedNs = DispatchTime.now().uptimeNanoseconds
+#endif
         queue.async { [weak self] in
             guard let self else { return }
+#if DEBUG
+            self.g0Trace("load.entry", detail: "submittedNs=\(submittedNs) targetEpoch=\(epoch)")
+#endif
             self.setPlaybackEpoch(epoch)
             self.reset()
             self.isLive = isLive
@@ -628,9 +657,13 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     }
 
     func pause() {
+#if DEBUG
+        let submittedNs = DispatchTime.now().uptimeNanoseconds
+#endif
         queue.async { [weak self] in
             guard let self else { return }
 #if DEBUG
+            self.g0Trace("pause.entry", detail: "submittedNs=\(submittedNs)")
             self.g0InvalidateQueueHandoff(reason: "pause")
 #endif
             self.wantsToPlay = false
@@ -683,8 +716,14 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     }
 
     func stop() {
+#if DEBUG
+        let submittedNs = DispatchTime.now().uptimeNanoseconds
+#endif
         queue.async { [weak self] in
             guard let self else { return }
+#if DEBUG
+            self.g0Trace("stop.entry", detail: "submittedNs=\(submittedNs)")
+#endif
             self.reset()
             self.publish(.idle)
         }
@@ -951,6 +990,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
 
     private func reset() {
 #if DEBUG
+        g0Trace("reset.entry")
         g0InvalidateQueueHandoff(reason: "reset")
 #endif
         isLive = false
@@ -972,6 +1012,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
 #endif
         setTrackStart(0)
         finishToken &+= 1
+#if DEBUG
+        g0Trace("reset.return")
+#endif
     }
 
     private static func endSeconds(of buffer: CMSampleBuffer) -> TimeInterval {
@@ -995,6 +1038,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     }
 
     private func publish(_ state: PlaybackState) {
+#if DEBUG
+        g0Trace("publish", detail: "state=\(String(describing: state))")
+#endif
         onState(state, currentPlaybackEpoch)
     }
 
