@@ -11,6 +11,42 @@ final class LiveAudioBuffer: @unchecked Sendable {
     private var failed = false
     private var closed = false
 
+    #if DEBUG
+    // One-shot lab trace. All mutable fields use the existing condition lock.
+    struct G0WaitTrace: Sendable {
+        var readLockEntry: UInt64 = 0
+        var readLockAcquired: UInt64 = 0
+        var firstWaitEntry: UInt64 = 0
+        var lastWaitReturn: UInt64 = 0
+        var waits = 0
+        var returns = 0
+        var timedOut = false
+        var closeLockEntry: UInt64 = 0
+        var closeLockAcquired: UInt64 = 0
+        var broadcastEntry: UInt64 = 0
+        var broadcastReturn: UInt64 = 0
+        var closeUnlockEntry: UInt64 = 0
+        var readUnlockEntry: UInt64 = 0
+        var closedAtReadExit = false
+        var failedAtReadExit = false
+    }
+    private var g0Trace: G0WaitTrace?
+    private var g0WaitGate: DispatchSemaphore?
+
+    func g0EnableWaitTrace(gate: DispatchSemaphore) {
+        condition.lock()
+        defer { condition.unlock() }
+        g0Trace = G0WaitTrace()
+        g0WaitGate = gate
+    }
+
+    func g0WaitTraceSnapshot() -> G0WaitTrace? {
+        condition.lock()
+        defer { condition.unlock() }
+        return g0Trace
+    }
+    #endif
+
     var capacity: Int { storage.count }
 
     init(capacity: Int = 512 * 1_024) {
@@ -71,12 +107,48 @@ final class LiveAudioBuffer: @unchecked Sendable {
         timeout: TimeInterval = 20
     ) -> Int {
         guard count > 0 else { return 0 }
+        #if DEBUG
+        let g0LockEntry = DispatchTime.now().uptimeNanoseconds
+        #endif
         condition.lock()
-        defer { condition.unlock() }
+        #if DEBUG
+        if g0Trace != nil {
+            g0Trace?.readLockEntry = g0LockEntry
+            g0Trace?.readLockAcquired = DispatchTime.now().uptimeNanoseconds
+        }
+        #endif
+        defer {
+            #if DEBUG
+            if g0Trace != nil {
+                g0Trace?.closedAtReadExit = closed
+                g0Trace?.failedAtReadExit = failed
+                g0Trace?.readUnlockEntry = DispatchTime.now().uptimeNanoseconds
+            }
+            #endif
+            condition.unlock()
+        }
 
         let deadline = Date().addingTimeInterval(max(0, timeout))
         while available == 0, !failed, !closed {
-            if !condition.wait(until: deadline) {
+            #if DEBUG
+            if g0Trace != nil {
+                g0Trace?.waits += 1
+                if g0Trace?.waits == 1 {
+                    g0Trace?.firstWaitEntry = DispatchTime.now().uptimeNanoseconds
+                    g0WaitGate?.signal()
+                    g0WaitGate = nil
+                }
+            }
+            #endif
+            let signalled = condition.wait(until: deadline)
+            #if DEBUG
+            if g0Trace != nil {
+                g0Trace?.returns += 1
+                g0Trace?.lastWaitReturn = DispatchTime.now().uptimeNanoseconds
+                g0Trace?.timedOut = !signalled
+            }
+            #endif
+            if !signalled {
                 failed = true
                 condition.broadcast()
                 break
@@ -111,9 +183,27 @@ final class LiveAudioBuffer: @unchecked Sendable {
     }
 
     func close() {
+        #if DEBUG
+        let g0LockEntry = DispatchTime.now().uptimeNanoseconds
+        #endif
         condition.lock()
+        #if DEBUG
+        if g0Trace != nil {
+            g0Trace?.closeLockEntry = g0LockEntry
+            g0Trace?.closeLockAcquired = DispatchTime.now().uptimeNanoseconds
+        }
+        #endif
         closed = true
+        #if DEBUG
+        if g0Trace != nil { g0Trace?.broadcastEntry = DispatchTime.now().uptimeNanoseconds }
+        #endif
         condition.broadcast()
+        #if DEBUG
+        if g0Trace != nil {
+            g0Trace?.broadcastReturn = DispatchTime.now().uptimeNanoseconds
+            g0Trace?.closeUnlockEntry = DispatchTime.now().uptimeNanoseconds
+        }
+        #endif
         condition.unlock()
     }
 }
