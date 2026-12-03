@@ -1,3 +1,4 @@
+import AetherLibavformat
 import CoreMedia
 import Foundation
 import XCTest
@@ -227,6 +228,82 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertFalse(logged.contains("mock.local"))
     }
 
+    // Field replay: six valid 1 MiB windows followed by a rejected Range.
+    // Synthetic bytes only; no media, external service, or host recovery policy.
+    func testFieldHTTP400AfterSixWindowsIsEIONotEOFAndFreshStreamCanRead() throws {
+        let window = 1 << 20
+        let boundary = 6 * window
+        let block = 32 * 1024
+        var payload = Data()
+        for i in 0..<6 {
+            payload.append(Data(repeating: UInt8(i + 1), count: window))
+        }
+        payload.append(Data(repeating: 0x7b, count: 2 * block))
+        MockURLProtocol.payload = payload
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.configureFailure(
+            offset: boundary, remaining: 5, status: 400,
+            body: Data(repeating: 0xee, count: 2250)
+        )
+        let url = try XCTUnwrap(URL(string: "https://mock.local/field-replay"))
+        let stream = HTTPStream(url: url, headers: [:], configuration: makeConfiguration())
+        let transport = try XCTUnwrap(HTTPTransport(stream: stream))
+        defer { transport.close() }
+        let context = try XCTUnwrap(transport.context)
+        var bytes = [UInt8](repeating: 0, count: block)
+        for offset in stride(from: 0, to: boundary, by: block) {
+            let n = bytes.withUnsafeMutableBufferPointer {
+                avio_read(context, $0.baseAddress!, Int32(block))
+            }
+            XCTAssertEqual(n, Int32(block), "offset \(offset)")
+            XCTAssertEqual(Data(bytes), payload.subdata(in: offset..<(offset + block)))
+        }
+        for i in 0..<6 {
+            XCTAssertEqual(MockURLProtocol.requests(at: i * window), 1)
+        }
+        bytes = [UInt8](repeating: 0xa5, count: block)
+        let error = bytes.withUnsafeMutableBufferPointer {
+            avio_read(context, $0.baseAddress!, Int32(block))
+        }
+        XCTAssertEqual(error, -5)
+        XCTAssertEqual(context.pointee.error, -5)
+        XCTAssertTrue(stream.hasError)
+        XCTAssertEqual(MockURLProtocol.requests(at: boundary), 1)
+        XCTAssertTrue(bytes.allSatisfy { $0 == 0xa5 }, "Rejected body must not reach caller")
+
+        // The old stream is poisoned. Removing the synthetic rejection does
+        // not make it reusable. A fresh stream is a byte-level control only.
+        MockURLProtocol.resetFailures()
+        let oldRead = bytes.withUnsafeMutableBufferPointer {
+            stream.read(into: $0.baseAddress!, count: block)
+        }
+        XCTAssertEqual(oldRead, 0)
+        XCTAssertTrue(stream.hasError)
+        XCTAssertEqual(MockURLProtocol.requests(at: boundary), 0)
+        transport.close()
+        XCTAssertNil(transport.context)
+
+        let fresh = HTTPStream(url: url, headers: [:], configuration: makeConfiguration())
+        XCTAssertEqual(fresh.seek(offset: Int64(boundary), whence: 0), Int64(boundary))
+        let freshTransport = try XCTUnwrap(HTTPTransport(stream: fresh))
+        defer { freshTransport.close() }
+        let freshContext = try XCTUnwrap(freshTransport.context)
+        for offset in stride(from: boundary, to: payload.count, by: block) {
+            let n = bytes.withUnsafeMutableBufferPointer {
+                avio_read(freshContext, $0.baseAddress!, Int32(block))
+            }
+            XCTAssertEqual(n, Int32(block))
+            XCTAssertEqual(Data(bytes), payload.subdata(in: offset..<(offset + block)))
+        }
+        let eof = bytes.withUnsafeMutableBufferPointer {
+            avio_read(freshContext, $0.baseAddress!, Int32(block))
+        }
+        XCTAssertEqual(eof, -541_478_725)
+        XCTAssertFalse(fresh.hasError)
+        XCTAssertEqual(MockURLProtocol.requests(at: boundary), 1)
+        print("G0_HTTP400_REPLAY prefixBytes=6291456 rejectionBodyBytes=2250 error=\(error) freshTailBytes=65536 eof=\(eof)")
+    }
+
     private func makeConfiguration() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [MockURLProtocol.self]
@@ -298,6 +375,7 @@ private final class MockURLProtocol: URLProtocol {
     nonisolated(unsafe) private static var failureOffset: Int?
     nonisolated(unsafe) private static var failuresRemaining = 0
     nonisolated(unsafe) private static var failureStatus: Int?
+    nonisolated(unsafe) private static var failureBody = Data()
     nonisolated(unsafe) private static var requestOffsets: [Int] = []
 
     static func resetFailures() {
@@ -305,15 +383,17 @@ private final class MockURLProtocol: URLProtocol {
         failureOffset = nil
         failuresRemaining = 0
         failureStatus = nil
+        failureBody = Data()
         requestOffsets = []
         failureLock.unlock()
     }
 
-    static func configureFailure(offset: Int, remaining: Int, status: Int?) {
+    static func configureFailure(offset: Int, remaining: Int, status: Int?, body: Data = Data()) {
         failureLock.lock()
         failureOffset = offset
         failuresRemaining = remaining
         failureStatus = status
+        failureBody = body
         failureLock.unlock()
     }
 
@@ -347,6 +427,7 @@ private final class MockURLProtocol: URLProtocol {
             && Self.failuresRemaining > 0
         if shouldFail { Self.failuresRemaining -= 1 }
         let injectedStatus = Self.failureStatus
+        let injectedBody = Self.failureBody
         Self.failureLock.unlock()
 
         if shouldFail {
@@ -355,13 +436,14 @@ private final class MockURLProtocol: URLProtocol {
                     url: url,
                     statusCode: injectedStatus,
                     httpVersion: "HTTP/1.1",
-                    headerFields: [:]
+                    headerFields: ["Content-Length": "\(injectedBody.count)"]
                 )!
                 client?.urlProtocol(
                     self,
                     didReceive: response,
                     cacheStoragePolicy: .notAllowed
                 )
+                if !injectedBody.isEmpty { client?.urlProtocol(self, didLoad: injectedBody) }
                 client?.urlProtocolDidFinishLoading(self)
             } else {
                 client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
