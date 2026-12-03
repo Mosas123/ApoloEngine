@@ -264,6 +264,123 @@ final class LiveHTTPStreamTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testG0CancelLiveProbeWithNoBytes() throws {
+        try runG0StalledProbe(mode: "empty", preCancelled: false)
+    }
+
+    @MainActor
+    func testG0CancelLiveProbeWithTruncatedWAVHeader() throws {
+        try runG0StalledProbe(mode: "truncated", preCancelled: false)
+    }
+
+    @MainActor
+    func testG0PreCancelledLiveProbeDoesNotStartRequest() throws {
+        try runG0StalledProbe(mode: "preCancelled", preCancelled: true)
+    }
+
+    @MainActor
+    private func runG0StalledProbe(mode: String, preCancelled: Bool) throws {
+        let trace = G0LiveAVIOTrace()
+        defer { trace.emit(mode, marker: "G0_LIVE_PROBE") }
+        let fixtureReady = preCancelled ? nil : expectation(description: "\(mode) mock response sent")
+        let finished = expectation(description: "\(mode) probe returned")
+        let path = "/\(mode)/\(UUID().uuidString)"
+        let url = try XCTUnwrap(URL(string: "https://g0-probe.mock\(path)"))
+        let fixture = G0ProbeFixture(
+            trace: trace,
+            ready: { fixtureReady?.fulfill() },
+            payload: mode == "truncated" ? G0ProbeFixture.truncatedWAV : Data()
+        )
+        G0StalledProbeURLProtocol.registry.insert(fixture, path: path)
+        defer { G0StalledProbeURLProtocol.registry.remove(path: path) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [G0StalledProbeURLProtocol.self]
+        let token = LiveStreamCancellation()
+        defer { token.cancel() }
+        let diagnostics = AudioDiagnostics()
+        diagnostics.setHandler { event in
+            if event.hasPrefix("probe.open ") {
+                trace.mark("ffmpeg.open.return")
+                if let field = event.split(separator: " ").first(where: { $0.hasPrefix("code=") }),
+                   let code = Int(field.dropFirst(5)) {
+                    trace.record("openCode", code)
+                }
+            } else if event.hasPrefix("probe.streamInfo ") {
+                trace.mark("ffmpeg.streamInfo.return")
+            }
+        }
+        trace.record("cancelOnMain", Thread.isMainThread ? 1 : 0)
+        trace.record("cancelQoS", Thread.current.qualityOfService.rawValue)
+        if preCancelled {
+            trace.mark("cancel.entry")
+            token.cancel()
+            trace.mark("cancel.return")
+        }
+        let queue = DispatchQueue(label: "g0.live.probe.\(mode)", qos: .userInitiated)
+        queue.async {
+            trace.record("probeQoS", Thread.current.qualityOfService.rawValue)
+            trace.mark("probe.entry")
+            do {
+                let source = try OpenedSource.open(
+                    url: url,
+                    sessionConfiguration: config,
+                    isLive: true,
+                    liveCancellation: token,
+                    diagnostics: diagnostics
+                )
+                // Unexpected success is still disposed on the probe owner.
+                trace.record("opened", 1)
+                source.close()
+            } catch ApoloError.openFailed(let code) {
+                trace.record("opened", 0)
+                trace.record("caughtOpenCode", Int(code))
+            } catch {
+                trace.record("opened", 0)
+                trace.record("unexpectedError", 1)
+            }
+            trace.mark("probe.return")
+            finished.fulfill()
+        }
+        if let fixtureReady {
+            wait(for: [fixtureReady], timeout: 5)
+            Thread.sleep(forTimeInterval: 0.05)
+            XCTAssertNotNil(trace.timestamp("probe.entry"))
+            XCTAssertNotNil(trace.timestamp("fixture.sent"))
+            XCTAssertNil(trace.timestamp("probe.return"))
+            XCTAssertNil(trace.timestamp("ffmpeg.open.return"))
+            trace.mark("cancel.entry")
+            token.cancel()
+            trace.mark("cancel.return")
+        }
+        wait(for: [finished], timeout: 8)
+        trace.mark("wait.return")
+
+        XCTAssertEqual(trace.value("cancelOnMain"), 1)
+        XCTAssertEqual(trace.value("opened"), 0)
+        XCTAssertNil(trace.value("unexpectedError"))
+        let openCode = try XCTUnwrap(trace.value("openCode"))
+        XCTAssertLessThan(openCode, 0)
+        XCTAssertEqual(trace.value("caughtOpenCode"), openCode)
+        XCTAssertNil(trace.timestamp("ffmpeg.streamInfo.return"))
+        XCTAssertNil(token.terminalHTTPStatus)
+        XCTAssertEqual(trace.value("requestCount") ?? 0, preCancelled ? 0 : 1)
+        if !preCancelled {
+            XCTAssertEqual(trace.value("fixtureBytes"), fixture.payload.count)
+            XCTAssertEqual(trace.value("fixtureStatus"), 200)
+        } else {
+            XCTAssertNil(trace.timestamp("fixture.sent"))
+        }
+        for endpoint in ["cancel.return", "ffmpeg.open.return", "probe.return", "wait.return"] {
+            let seconds = try XCTUnwrap(trace.seconds(from: "cancel.entry", to: endpoint), endpoint)
+            XCTAssertGreaterThanOrEqual(seconds, 0, endpoint)
+            XCTAssertLessThan(seconds, 8, endpoint)
+        }
+        // OpenedSource's error return occurs after its error-path transport
+        // close. This is not an independent count of allocations/deallocations.
+    }
+
     private func g0Configuration() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [G0StalledLiveURLProtocol.self]
@@ -400,7 +517,13 @@ private final class G0LiveAVIOTrace: @unchecked Sendable {
         return (Double(end) - Double(start)) / 1_000_000_000
     }
 
-    func emit(_ name: String) {
+    func increment(_ name: String) {
+        lock.lock()
+        values[name, default: 0] += 1
+        lock.unlock()
+    }
+
+    func emit(_ name: String, marker: String = "G0_LIVE_AVIO") {
         lock.lock()
         let t = times
         let v = values
@@ -409,6 +532,83 @@ private final class G0LiveAVIOTrace: @unchecked Sendable {
             "\($0)Ms=\((Double(t[$0]!) - Double(origin)) / 1_000_000)"
         }
         let metrics = v.keys.sorted().map { "\($0)=\(v[$0]!)" }
-        print("G0_LIVE_AVIO case=\(name) \((timestamps + metrics).joined(separator: " "))")
+        print("\(marker) case=\(name) \((timestamps + metrics).joined(separator: " "))")
+    }
+}
+
+
+// Per-URL registry isolates fixtures without mutable unsynchronized globals.
+private struct G0ProbeFixture: Sendable {
+    let trace: G0LiveAVIOTrace
+    let ready: @Sendable () -> Void
+    let payload: Data
+
+    // RIFF/WAVE signature and length only, deliberately no fmt/data chunks.
+    static let truncatedWAV = Data([
+        0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x10, 0x00,
+        0x57, 0x41, 0x56, 0x45
+    ])
+}
+
+private final class G0ProbeRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fixtures: [String: G0ProbeFixture] = [:]
+
+    func insert(_ fixture: G0ProbeFixture, path: String) {
+        lock.lock()
+        fixtures[path] = fixture
+        lock.unlock()
+    }
+
+    func lookup(path: String) -> G0ProbeFixture? {
+        lock.lock()
+        defer { lock.unlock() }
+        return fixtures[path]
+    }
+
+    func remove(path: String) {
+        lock.lock()
+        fixtures.removeValue(forKey: path)
+        lock.unlock()
+    }
+}
+
+private final class G0StalledProbeURLProtocol: URLProtocol {
+    static let registry = G0ProbeRegistry()
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host == "g0-probe.mock"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url,
+              let fixture = Self.registry.lookup(path: url.path),
+              let response = HTTPURLResponse(
+                url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "audio/wav"]
+              ) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        fixture.trace.increment("requestCount")
+        fixture.trace.record("fixtureStatus", 200)
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if !fixture.payload.isEmpty {
+            client?.urlProtocol(self, didLoad: fixture.payload)
+        }
+        fixture.trace.record("fixtureBytes", fixture.payload.count)
+        fixture.trace.mark("fixture.sent")
+        fixture.ready()
+        // No completion and no unsolicited failure.
+    }
+
+    override func stopLoading() {
+        if let path = request.url?.path,
+           let fixture = Self.registry.lookup(path: path) {
+            fixture.trace.increment("stopLoadingCount")
+            fixture.trace.mark("fixture.stopLoading")
+        }
     }
 }
