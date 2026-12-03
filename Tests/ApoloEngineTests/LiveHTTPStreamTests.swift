@@ -7,24 +7,50 @@ import XCTest
 
 final class LiveHTTPStreamTests: XCTestCase {
     func testLiveNetworkStripsICYAndDeliversAudio() {
-        MockLiveURLProtocol.payload = [
+        runG0ICYTitleDelivery(name: "original", coalesced: false)
+    }
+
+    func testG0ICYTitleDeliveryAcrossChunkSchedules() {
+        for trial in 0..<24 {
+            runG0ICYTitleDelivery(
+                name: "repeat.\(trial + 1)",
+                coalesced: trial.isMultiple(of: 2)
+            )
+        }
+    }
+
+    private func runG0ICYTitleDelivery(name: String, coalesced: Bool) {
+        let parts = [
             Data("abcd".utf8),
             Data([1]) + Data("StreamTitle='A';".utf8),
             Data("efgh".utf8)
         ]
+        MockLiveURLProtocol.payload = coalesced
+            ? [parts.reduce(into: Data()) { $0.append($1) }] : parts
         MockLiveURLProtocol.headers = [
             "Content-Type": "audio/ogg",
             "icy-metaint": "4",
         ]
         MockLiveURLProtocol.statusCode = 200
 
+        let trace = G0LiveAVIOTrace()
+        trace.record("coalesced", coalesced ? 1 : 0)
+        defer { trace.emit(name, marker: "G0_ICY_TITLE") }
+        let titled = expectation(description: "\(name) title delivered")
+        titled.assertForOverFulfill = true
         let titles = LiveTitleRecorder()
         let stream = LiveHTTPStream(
             url: URL(string: "https://radio.mock/stream")!,
             headers: [:],
             capacity: 128,
             configuration: configuration(),
-            onICYTitle: { titles.record($0) }
+            onICYTitle: { title in
+                trace.mark("callback.entry")
+                titles.record(title)
+                trace.increment("callbacks")
+                trace.mark("callback.stored")
+                titled.fulfill()
+            }
         )
         stream.start()
         defer { stream.close() }
@@ -41,9 +67,103 @@ final class LiveHTTPStreamTests: XCTestCase {
             if next == 0 { break }
             count += next
         }
+        trace.mark("audio.return")
+        let immediate = titles.values
+        trace.mark("snapshot.return")
+        trace.record("immediateCount", immediate.count)
+        trace.record("audioBytes", count)
+        trace.record("audioExact", bytes == Array("abcdefgh".utf8) ? 1 : 0)
         XCTAssertEqual(count, 8)
         XCTAssertEqual(bytes, Array("abcdefgh".utf8))
-        XCTAssertEqual(titles.values, ["A"])
+        // Reading the audio does not guarantee that the delegate has
+        // completed the independent title callback. Keep the old snapshot
+        // as evidence, not as the synchronization mechanism.
+        wait(for: [titled], timeout: 5)
+        trace.mark("title.waitReturn")
+        let final = titles.values
+        trace.record("finalCount", final.count)
+        trace.record("titleExact", final == ["A"] ? 1 : 0)
+        XCTAssertEqual(final, ["A"])
+        XCTAssertEqual(trace.value("callbacks"), 1)
+        if let stored = trace.timestamp("callback.stored"),
+           let read = trace.timestamp("audio.return") {
+            trace.record("callbackAfterRead", stored > read ? 1 : 0)
+        }
+    }
+
+    // Deterministic scheduling control: invoke the production delegate with
+    // one coalesced packet, but hold only the test's title consumer before it
+    // stores the value. The reader must be able to consume the full audio
+    // while that consumer is pending. No real network request is started.
+    func testG0ICYAudioCanReturnBeforeTitleConsumerStores() throws {
+        let trace = G0LiveAVIOTrace()
+        defer { trace.emit("controlled", marker: "G0_ICY_TITLE") }
+        let entered = expectation(description: "title callback entered")
+        let finished = expectation(description: "delegate returned")
+        let gate = DispatchSemaphore(value: 0)
+        let titles = LiveTitleRecorder()
+        let url = try XCTUnwrap(URL(string: "https://radio.mock/controlled"))
+        let stream = LiveHTTPStream(
+            url: url, headers: [:], capacity: 128,
+            onICYTitle: { title in
+                trace.mark("callback.entry")
+                entered.fulfill()
+                let released = gate.wait(timeout: .now() + 5) == .success
+                trace.record("gateReleased", released ? 1 : 0)
+                titles.record(title)
+                trace.increment("callbacks")
+                trace.mark("callback.stored")
+            }
+        )
+        let session = URLSession(configuration: .ephemeral)
+        let task = session.dataTask(with: url)
+        defer { task.cancel(); session.invalidateAndCancel(); stream.close() }
+        let response = try XCTUnwrap(HTTPURLResponse(
+            url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "audio/ogg", "icy-metaint": "4"]
+        ))
+        stream.urlSession(session, dataTask: task, didReceive: response) { disposition in
+            trace.record("responseAllowed", disposition == .allow ? 1 : 0)
+        }
+        let payload = Data("abcd".utf8) + Data([1])
+            + Data("StreamTitle='A';".utf8) + Data("efgh".utf8)
+        DispatchQueue(label: "g0.icy.controlled").async {
+            stream.urlSession(session, dataTask: task, didReceive: payload)
+            trace.mark("delegate.return")
+            finished.fulfill()
+        }
+        wait(for: [entered], timeout: 3)
+        // Avoid a blocking read on a failed setup; release the gate on all
+        // paths so the worker can finish and resources can be closed.
+        let buffered = stream.bufferedBytes
+        trace.record("beforeReadBuffered", buffered)
+        XCTAssertEqual(buffered, 8)
+        var bytes = [UInt8](repeating: 0, count: 8)
+        let count = buffered == 8 ? bytes.withUnsafeMutableBufferPointer {
+            stream.read(into: $0.baseAddress!, count: 8)
+        } : 0
+        trace.mark("audio.return")
+        trace.record("audioBytes", count)
+        trace.record("audioExact", bytes == Array("abcdefgh".utf8) ? 1 : 0)
+        let immediate = titles.values
+        trace.record("immediateCount", immediate.count)
+        XCTAssertEqual(count, 8)
+        XCTAssertEqual(bytes, Array("abcdefgh".utf8))
+        XCTAssertTrue(immediate.isEmpty)
+        trace.mark("gate.release")
+        gate.signal()
+        wait(for: [finished], timeout: 5)
+        trace.mark("title.waitReturn")
+        let final = titles.values
+        trace.record("finalCount", final.count)
+        trace.record("titleExact", final == ["A"] ? 1 : 0)
+        XCTAssertEqual(trace.value("responseAllowed"), 1)
+        XCTAssertEqual(trace.value("gateReleased"), 1)
+        XCTAssertEqual(trace.value("callbacks"), 1)
+        XCTAssertEqual(final, ["A"])
+        XCTAssertFalse(stream.hasError)
+        let delay = try XCTUnwrap(trace.seconds(from: "audio.return", to: "callback.stored"))
+        XCTAssertGreaterThanOrEqual(delay, 0)
     }
 
     func testRejectedRadioResponseFailsWithoutBufferGrowth() {
