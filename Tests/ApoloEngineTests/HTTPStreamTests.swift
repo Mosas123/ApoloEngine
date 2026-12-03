@@ -1118,6 +1118,203 @@ final class HTTPStreamTests: XCTestCase {
     }
 #endif
 
+#if DEBUG
+    @MainActor
+    func testG0QueueHandoffPreservesFLAC44100() async throws {
+        try await runG0QueueHandoff(rate: 44_100, mode: "recover")
+    }
+
+    @MainActor
+    func testG0QueueHandoffPreservesFLAC48000() async throws {
+        try await runG0QueueHandoff(rate: 48_000, mode: "recover")
+    }
+
+    @MainActor
+    func testG0QueueHandoffStopInvalidatesPending() async throws {
+        try await runG0QueueHandoff(rate: 48_000, mode: "stop")
+    }
+
+    @MainActor
+    func testG0QueueHandoffPauseInvalidatesPending() async throws {
+        try await runG0QueueHandoff(rate: 48_000, mode: "pause")
+    }
+
+    @MainActor
+    func testG0QueueHandoffReplaceInvalidatesPending() async throws {
+        try await runG0QueueHandoff(rate: 48_000, mode: "replace")
+    }
+
+    @MainActor
+    private func runG0QueueHandoff(rate: Int, mode: String) async throws {
+        let original = makeRecoveryFLAC(rate: rate, blocks: 160)
+        let totalFrames = 160 * 4096
+        let boundary = 2 << 20
+        let url = try XCTUnwrap(URL(string: "https://mock.local/queue-original.flac"))
+        let freshURL = try XCTUnwrap(URL(string: "https://mock.local/queue-renewed.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        defer { MockURLProtocol.resetFailures() }
+        let verified = observeIdentity(url: freshURL, expectedLength: original.count,
+                                       expectedDigest: Data(SHA256.hash(data: original)),
+                                       captureSnapshot: true)
+        XCTAssertEqual(verified.verdict, .match)
+        let snapshot = try XCTUnwrap(verified.snapshot)
+        XCTAssertEqual(snapshot, original)
+        XCTAssertEqual(MockURLProtocol.observedOffsets(), [0, 1 << 20, 2 << 20])
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("g0-queue-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let local = dir.appendingPathComponent("verified.flac")
+        try snapshot.write(to: local, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: local.path)
+        XCTAssertEqual(try Data(contentsOf: local), snapshot)
+        let reference = try decodeHandoffPCM(local)
+        XCTAssertEqual(reference.frames, totalFrames)
+        XCTAssertEqual(reference.rate, rate)
+        XCTAssertEqual(reference.channels, 2)
+
+        let replacement = dir.appendingPathComponent("replacement.wav")
+        try makeWAV(sampleRate: rate, seconds: 0.25).write(to: replacement)
+        let replacementReference = try decodeHandoffPCM(replacement)
+        MockURLProtocol.resetFailures()
+        let source = try OpenedSource.open(url: url, sessionConfiguration: makeConfiguration())
+        XCTAssertTrue(MockURLProtocol.observedOffsets().allSatisfy { $0 < boundary })
+        MockURLProtocol.configureFailure(offset: boundary, remaining: 5, status: 400,
+                                          body: Data(repeating: 0xee, count: 2250), atOrAfter: true)
+        let events = DiagnosticEvents()
+        let pcm = G0QueuePCMRecorder(rate: Int32(rate))
+        let diagnostics = AudioDiagnostics()
+        diagnostics.setHandler { events.append($0) }
+        let host = LibavcodecAudioHost(
+            onState: { state, epoch in
+                switch state {
+                case .failed(let message): events.append("test.failed epoch=\(epoch) \(message)")
+                case .idle: events.append("test.idle epoch=\(epoch)")
+                case .finished: events.append("test.finished epoch=\(epoch)")
+                case .paused: events.append("test.paused epoch=\(epoch)")
+                case .playing: events.append("test.playing epoch=\(epoch)")
+                default: break
+                }
+            },
+            onTime: { _, _ in }, onTrackChange: { _, _ in },
+            diagnostics: diagnostics
+        )
+        var stopped = false
+        defer {
+            if !stopped { host.stop() }
+            diagnostics.setHandler(nil)
+        }
+        let epoch: UInt64 = 401
+        let replacementEpoch: UInt64 = 402
+        host.volume = 0
+        host.configure(equalizer: .flat, limiterEnabled: false, trackGainDB: 0)
+        host.g0ArmQueueHandoff(url: local, epoch: epoch,
+                               delay: mode == "recover" ? 0.12 : 1.5) { buffer, e in
+            pcm.append(buffer, epoch: e)
+        }
+        host.load(source: source, epoch: epoch)
+        func waitFor(_ prefix: String, seconds: Double) async throws -> Bool {
+            let start = DispatchTime.now().uptimeNanoseconds
+            while DispatchTime.now().uptimeNanoseconds - start < UInt64(seconds * 1_000_000_000) {
+                if events.snapshot().contains(where: { $0.hasPrefix(prefix) }) { return true }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            return events.snapshot().contains(where: { $0.hasPrefix(prefix) })
+        }
+        let pending = try await waitFor("renderer.g0HandoffPending epoch=401 ", seconds: 20)
+        guard pending else {
+            print("G0_QUEUE_HANDOFF case=missingPending mode=\(mode) rate=\(rate) \(events.snapshot().suffix(12))")
+            XCTFail("Expected eligible pending handoff"); return
+        }
+        let pendingLine = try XCTUnwrap(events.snapshot().first { $0.hasPrefix("renderer.g0HandoffPending ") })
+        print("G0_QUEUE_HANDOFF raw rate=\(rate) mode=\(mode) \(pendingLine)")
+        let prefix = pcm.snapshot(epoch: epoch)
+        // The polling task may observe pending after a fast accepted
+        // handoff. Positive cases use the recorded frontier, not the
+        // observer's scheduling latency, to identify the old prefix.
+        XCTAssertTrue(pendingLine.contains("endFrame=520192 "))
+        XCTAssertGreaterThanOrEqual(prefix.frames, 520_192)
+        if mode != "recover" { XCTAssertEqual(prefix.frames, 520_192) }
+        XCTAssertEqual(prefix.bad, 0)
+        XCTAssertTrue(reference.bytes.prefix(prefix.bytes.count).elementsEqual(prefix.bytes))
+        let oldOffsets = MockURLProtocol.observedOffsets()
+        XCTAssertEqual(MockURLProtocol.rejectedOffsets(), [boundary])
+        if mode == "recover" {
+            let accepted = try await waitFor("renderer.g0HandoffAccepted epoch=401 ", seconds: 5)
+            guard accepted else {
+                print("G0_QUEUE_HANDOFF case=missingAccepted rate=\(rate) \(events.snapshot().suffix(12))")
+                XCTFail("Expected accepted handoff"); return
+            }
+            let acceptedLine = try XCTUnwrap(events.snapshot().first { $0.hasPrefix("renderer.g0HandoffAccepted ") })
+            print("G0_QUEUE_HANDOFF raw rate=\(rate) mode=\(mode) \(acceptedLine)")
+            XCTAssertTrue(acceptedLine.contains("boundary=520192 replayed=520192"))
+            let margin = try XCTUnwrap(acceptedLine.split(separator: " ")
+                .first { $0.hasPrefix("remainingAtEnqueue=") }
+                .flatMap { Double($0.dropFirst("remainingAtEnqueue=".count)) })
+            XCTAssertGreaterThan(margin, 0, "Enqueue must precede the old PCM end in media time")
+            let finished = try await waitFor("test.finished epoch=401", seconds: 12)
+            XCTAssertTrue(finished)
+            let all = pcm.snapshot(epoch: epoch)
+            XCTAssertEqual(all.bad, 0)
+            XCTAssertEqual(all.frames, totalFrames)
+            XCTAssertEqual(all.bytes, reference.bytes)
+            let log = events.snapshot()
+            XCTAssertEqual(log.filter { $0.hasPrefix("renderer.firstPCM epoch=401 ") }.count, 1)
+            XCTAssertEqual(log.filter { $0.hasPrefix("renderer.g0HandoffAccepted ") }.count, 1)
+            XCTAssertEqual(log.filter { $0.hasPrefix("renderer.autoFlush ") }.count, 0)
+            XCTAssertEqual(log.filter { $0.hasPrefix("test.failed ") }.count, 0)
+            XCTAssertEqual(log.filter { $0.hasPrefix("test.finished ") }.count, 1)
+            XCTAssertEqual(MockURLProtocol.observedOffsets(), oldOffsets)
+            print("G0_QUEUE_HANDOFF case=recover rate=\(rate) prefixFrames=520192 tailFrames=\(all.frames - 520192) frames=\(all.frames) buffers=\(all.buffers) badPTS=\(all.bad) pcmExact=1 additionalHTTP=0 firstPCM=1 finished=1")
+        } else {
+            let start = DispatchTime.now().uptimeNanoseconds
+            if mode == "stop" { host.stop() }
+            else if mode == "pause" { host.pause() }
+            else if mode == "replace" {
+                let replacementSource = try OpenedSource.open(url: replacement)
+                host.load(source: replacementSource, epoch: replacementEpoch)
+            } else { XCTFail("Unknown mode"); return }
+            let stale = try await waitFor("renderer.g0HandoffStale epoch=401 ", seconds: 5)
+            XCTAssertTrue(stale)
+            let staleMs = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+            if mode == "replace" {
+                let finished = try await waitFor("test.finished epoch=402", seconds: 5)
+                XCTAssertTrue(finished)
+                let newPCM = pcm.snapshot(epoch: replacementEpoch)
+                XCTAssertEqual(newPCM.bad, 0)
+                XCTAssertEqual(newPCM.frames, replacementReference.frames)
+                XCTAssertEqual(newPCM.bytes, replacementReference.bytes)
+            } else {
+                let expected = mode == "stop" ? "test.idle epoch=401" : "test.paused epoch=401"
+                let reached = try await waitFor(expected, seconds: 2)
+                XCTAssertTrue(reached)
+                if mode == "stop" { stopped = reached }
+            }
+            let after = pcm.snapshot(epoch: epoch)
+            XCTAssertEqual(after.bytes, prefix.bytes)
+            XCTAssertEqual(after.frames, prefix.frames)
+            let log = events.snapshot()
+            XCTAssertEqual(log.filter { $0.hasPrefix("renderer.g0HandoffCancelled ") }.count, 1)
+            XCTAssertEqual(log.filter { $0.hasPrefix("renderer.g0HandoffStale ") }.count, 1)
+            XCTAssertFalse(log.contains { $0.hasPrefix("renderer.g0HandoffAccepted ") })
+            XCTAssertFalse(log.contains { $0.hasPrefix("test.failed ") })
+            XCTAssertFalse(log.contains("test.finished epoch=401"))
+            XCTAssertEqual(MockURLProtocol.observedOffsets(), oldOffsets)
+            print("G0_QUEUE_HANDOFF case=\(mode) rate=\(rate) oldFrames=\(after.frames) replacementFrames=\(pcm.snapshot(epoch: replacementEpoch).frames) stale=1 cancelled=1 additionalHTTP=0 staleMs=\(staleMs)")
+        }
+        if !stopped {
+            host.stop()
+            let idle = try await waitFor("test.idle epoch=\(mode == "replace" ? replacementEpoch : epoch)", seconds: 5)
+            stopped = idle
+            XCTAssertTrue(idle)
+        }
+        try FileManager.default.removeItem(at: dir)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path))
+    }
+#endif
+
     private func decodeFieldPCM(
         url: URL, failAtOrAfter: Int? = nil, expectedRate: Int = 48_000,
         armAfterFirstBuffer: Bool = false
@@ -1232,6 +1429,54 @@ final class HTTPStreamTests: XCTestCase {
         return data
     }
 }
+
+#if DEBUG
+// Observe actual submitted buffers synchronously on the host queue.
+// Copies are test-only; no buffer or decoder ownership crosses queues.
+private final class G0QueuePCMRecorder: @unchecked Sendable {
+    struct Record {
+        var bytes = Data()
+        var frames = 0
+        var buffers = 0
+        var bad = 0
+    }
+    private let lock = NSLock()
+    private let rate: Int32
+    private var byEpoch: [UInt64: Record] = [:]
+
+    init(rate: Int32) { self.rate = rate }
+
+    func append(_ buffer: CMSampleBuffer, epoch: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        var r = byEpoch.removeValue(forKey: epoch) ?? Record()
+        defer { byEpoch[epoch] = r }
+        let frames = CMSampleBufferGetNumSamples(buffer)
+        guard frames > 0, let block = CMSampleBufferGetDataBuffer(buffer),
+              CMBlockBufferGetDataLength(block) == frames * 8,
+              CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(buffer),
+                            CMTime(value: Int64(r.frames), timescale: rate)) == 0 else {
+            r.bad += 1
+            return
+        }
+        var data = Data(count: frames * 8)
+        let status = data.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+            CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: frames * 8,
+                                       destination: raw.baseAddress!)
+        }
+        guard status == kCMBlockBufferNoErr else { r.bad += 1; return }
+        r.bytes.append(data)
+        r.frames += frames
+        r.buffers += 1
+    }
+
+    func snapshot(epoch: UInt64) -> Record {
+        lock.lock()
+        defer { lock.unlock() }
+        return byEpoch[epoch] ?? Record()
+    }
+}
+#endif
 
 private final class DiagnosticEvents: @unchecked Sendable {
     private let lock = NSLock()

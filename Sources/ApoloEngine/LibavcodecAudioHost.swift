@@ -47,6 +47,18 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     // hardware presentation acknowledgement. Never used to drive playback.
     private var g0LastPCMEnd: CMTime = .invalid
     private var g0LastPCMRate: Int32 = 0
+
+    // Opt-in laboratory only. The caller supplies a previously verified
+    // local fixture. No provider discovery or public API is wired here.
+    private struct G0QueuePlan: Sendable {
+        let url: URL
+        let epoch: UInt64
+        let delay: TimeInterval
+    }
+    private var g0QueuePlan: G0QueuePlan?
+    private var g0RecoverySerial: UInt64 = 0
+    private var g0RecoveryPending = false
+    private var g0EnqueueObserver: (@Sendable (CMSampleBuffer, UInt64) -> Void)?
 #endif
     /// Absolute synchronizer position where the current track starts. The
     /// public time is always relative to it, even after gapless switches.
@@ -119,6 +131,11 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     /// the same queue as enqueues, rewind the decoder to the CURRENT clock,
     /// flush stranded buffers, and ask for fresh PCM. Do not restart at zero.
     private func handleAutomaticFlush(observedEpoch: UInt64) {
+#if DEBUG
+        if observedEpoch == currentPlaybackEpoch {
+            g0InvalidateQueueHandoff(reason: "automaticFlush")
+        }
+#endif
         guard observedEpoch == currentPlaybackEpoch,
               !isLive, decoder != nil, started else { return }
 
@@ -198,6 +215,132 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             return false
         }
     }
+
+#if DEBUG
+    func g0ArmQueueHandoff(
+        url: URL, epoch: UInt64, delay: TimeInterval,
+        observeEnqueue: @escaping @Sendable (CMSampleBuffer, UInt64) -> Void
+    ) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.g0QueuePlan = G0QueuePlan(url: url, epoch: epoch, delay: delay)
+            self.g0EnqueueObserver = observeEnqueue
+        }
+    }
+
+    private func g0InvalidateQueueHandoff(reason: String) {
+        g0RecoverySerial &+= 1
+        if g0RecoveryPending {
+            g0RecoveryPending = false
+            synchronizer.setRate(0, time: synchronizer.currentTime())
+            diagnostics.emit("renderer.g0HandoffCancelled epoch=\(currentPlaybackEpoch) reason=\(reason)")
+        }
+    }
+
+    // Leave the current timebase and already submitted PCM alone during
+    // this experiment. Do not use a clock estimate as a sample receipt.
+    // Work is serialized with the host; only the deliberate delay yields
+    // to queued commands. Bounded replay is not interruptible once begun.
+    private func g0TryQueueHandoff(error: Error) -> Bool {
+        guard let plan = g0QueuePlan else { return false }
+        g0QueuePlan = nil
+        guard let apolo = error as? ApoloError, case .readFailed(let code) = apolo, code == -5,
+              plan.url.isFileURL, plan.epoch == currentPlaybackEpoch,
+              plan.delay.isFinite, plan.delay >= 0, plan.delay <= 2,
+              !isLive, started, wantsToPlay, !awaitingManualRouteRecovery,
+              nextTrack == nil, currentTrackStart == 0,
+              equalizer == .flat, !limiterEnabled, trackGainDB == 0,
+              g0LastPCMEnd.isNumeric, g0LastPCMRate > 0 else { return false }
+        let end = g0LastPCMEnd
+        let rate = g0LastPCMRate
+        let boundary = CMTimeConvertScale(end, timescale: rate, method: .roundTowardZero)
+        let clock = synchronizer.currentTime()
+        guard boundary.isNumeric, CMTimeCompare(boundary, end) == 0,
+              boundary.value > 0, boundary.value <= 1_048_576,
+              clock.isNumeric, CMTimeCompare(clock, .zero) >= 0,
+              CMTimeCompare(clock, end) < 0, synchronizer.rate > 0 else { return false }
+        g0RecoverySerial &+= 1
+        let serial = g0RecoverySerial
+        g0RecoveryPending = true
+        let entry = DispatchTime.now().uptimeNanoseconds
+        diagnostics.emit("renderer.g0HandoffPending epoch=\(plan.epoch) endFrame=\(boundary.value) rate=\(rate) clock=\(clock.seconds) ahead=\(end.seconds - clock.seconds)")
+        queue.asyncAfter(deadline: .now() + plan.delay) { [weak self] in
+            guard let self else { return }
+            guard self.g0RecoveryPending, self.g0RecoverySerial == serial,
+                  self.currentPlaybackEpoch == plan.epoch else {
+                self.diagnostics.emit("renderer.g0HandoffStale epoch=\(plan.epoch) currentEpoch=\(self.currentPlaybackEpoch)")
+                return
+            }
+            self.g0RecoveryPending = false
+            let fresh = AudioDecoder()
+            fresh.processingSettings = self.equalizer
+            fresh.limiterEnabled = self.limiterEnabled
+            fresh.trackGainDB = self.trackGainDB
+            var adopted = false
+            defer { if !adopted { fresh.close() } }
+            do {
+                guard self.wantsToPlay, self.started, !self.awaitingManualRouteRecovery,
+                      CMTimeCompare(self.g0LastPCMEnd, end) == 0,
+                      self.synchronizer.rate > 0,
+                      CMTimeCompare(self.synchronizer.currentTime(), end) < 0 else {
+                    throw ApoloError.playbackUnavailable
+                }
+                let source = try OpenedSource.open(url: plan.url)
+                defer { source.close() }
+                guard source.info.audioTracks.first?.sampleRate == Int(rate),
+                      source.info.audioTracks.first?.channels == 2,
+                      source.info.audioTracks.first?.codec == "flac" else {
+                    throw ApoloError.playbackUnavailable
+                }
+                try fresh.adopt(source)
+                var first: CMSampleBuffer?
+                var replayed: Int64 = 0
+                for _ in 0..<1024 {
+                    guard self.synchronizer.currentTime().seconds < end.seconds,
+                          let buffer = try fresh.readNextBuffer() else {
+                        throw ApoloError.playbackUnavailable
+                    }
+                    let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
+                    let frames = Int64(CMSampleBufferGetNumSamples(buffer))
+                    guard frames > 0,
+                          CMTimeCompare(pts, CMTime(value: replayed, timescale: rate)) == 0 else {
+                        throw ApoloError.playbackUnavailable
+                    }
+                    if replayed == boundary.value {
+                        first = buffer
+                        break
+                    }
+                    replayed += frames
+                    guard replayed <= boundary.value else { throw ApoloError.playbackUnavailable }
+                }
+                guard let first, replayed == boundary.value,
+                      self.g0RecoverySerial == serial,
+                      self.currentPlaybackEpoch == plan.epoch,
+                      self.synchronizer.rate > 0 else { throw ApoloError.playbackUnavailable }
+                let beforeSwap = self.synchronizer.currentTime()
+                guard beforeSwap.isNumeric, CMTimeCompare(beforeSwap, end) < 0,
+                      self.renderer.isReadyForMoreMediaData else {
+                    throw ApoloError.playbackUnavailable
+                }
+                // Both decoders have only been touched on this serial queue.
+                // Preserve renderer, started, clock, trackStart and timeline.
+                self.decoder?.close()
+                self.decoder = fresh
+                adopted = true
+                self.finishToken &+= 1
+                self.enqueueDecoded(first)
+                let afterEnqueue = self.synchronizer.currentTime()
+                self.diagnostics.emit("renderer.g0HandoffAccepted epoch=\(plan.epoch) boundary=\(boundary.value) replayed=\(replayed) clock=\(beforeSwap.seconds) ahead=\(end.seconds - beforeSwap.seconds) afterEnqueue=\(afterEnqueue.seconds) remainingAtEnqueue=\(end.seconds - afterEnqueue.seconds) elapsedMs=\(AudioDiagnostics.elapsedMs(since: entry))")
+                self.startRequesting()
+            } catch {
+                self.synchronizer.setRate(0, time: self.synchronizer.currentTime())
+                self.diagnostics.emit("renderer.g0HandoffRejected epoch=\(plan.epoch) clock=\(self.synchronizer.currentTime().seconds)")
+                self.publish(.failed(Self.describe(error)))
+            }
+        }
+        return true
+    }
+#endif
 
     private var currentPlaybackEpoch: UInt64 {
         epochLock.lock()
@@ -287,6 +430,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     func play() {
         queue.async { [weak self] in
             guard let self else { return }
+#if DEBUG
+            self.g0InvalidateQueueHandoff(reason: "play")
+#endif
             self.wantsToPlay = true
             if self.awaitingManualRouteRecovery {
                 guard self.reprimeAtCurrentClock(reason: "manualPlay") else {
@@ -303,6 +449,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     func pause() {
         queue.async { [weak self] in
             guard let self else { return }
+#if DEBUG
+            self.g0InvalidateQueueHandoff(reason: "pause")
+#endif
             self.wantsToPlay = false
             if self.started {
                 self.synchronizer.setRate(0, time: self.synchronizer.currentTime())
@@ -314,6 +463,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     func seek(to seconds: TimeInterval) {
         queue.async { [weak self] in
             guard let self, let decoder = self.decoder else { return }
+#if DEBUG
+            self.g0InvalidateQueueHandoff(reason: "seek")
+#endif
             do {
                 let relativeTarget = max(0, seconds)
                 let target = self.currentTrackStart + relativeTarget
@@ -364,6 +516,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     ) {
         queue.async { [weak self] in
             guard let self else { return }
+#if DEBUG
+            self.g0InvalidateQueueHandoff(reason: "configure")
+#endif
             self.equalizer = equalizer
             self.limiterEnabled = limiterEnabled
             self.trackGainDB = trackGainDB
@@ -413,6 +568,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             )
             requesting = false
             renderer.stopRequestingMediaData()
+#if DEBUG
+            if g0TryQueueHandoff(error: error) { return }
+#endif
             let freezeTime = synchronizer.currentTime()
             synchronizer.setRate(0, time: freezeTime)
 #if DEBUG
@@ -533,6 +691,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         timelineEnd = max(timelineEnd, Self.endSeconds(of: buffer))
         renderer.enqueue(buffer)
 #if DEBUG
+        g0EnqueueObserver?(buffer, currentPlaybackEpoch)
         g0LastPCMEnd = .invalid
         g0LastPCMRate = 0
         if let format = CMSampleBufferGetFormatDescription(buffer),
@@ -555,6 +714,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     func enqueueNext(_ track: ApoloTrack) {
         queue.async { [weak self] in
             guard let self, !self.isLive else { return }
+#if DEBUG
+            self.g0InvalidateQueueHandoff(reason: "next")
+#endif
             self.nextTrack = track
             self.finishToken &+= 1
             // The host may have already reached `.finished`; restart the
@@ -569,6 +731,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
 
     func clearNext() {
         queue.async { [weak self] in
+#if DEBUG
+            self?.g0InvalidateQueueHandoff(reason: "clearNext")
+#endif
             self?.nextTrack = nil
         }
     }
@@ -604,6 +769,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     }
 
     private func reset() {
+#if DEBUG
+        g0InvalidateQueueHandoff(reason: "reset")
+#endif
         isLive = false
         requesting = false
         renderer.stopRequestingMediaData()
