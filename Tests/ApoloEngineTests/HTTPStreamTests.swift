@@ -1174,8 +1174,16 @@ final class HTTPStreamTests: XCTestCase {
         try await runG0QueueHandoff(rate: 48_000, mode: "expire", offHost: true)
     }
 
+    // Explicit opposite-order control: the worker deadline must publish a
+    // failure before Stop is submitted. This does not change the early tests.
     @MainActor
-    private func runG0QueueHandoff(rate: Int, mode: String, offHost: Bool = false) async throws {
+    func testG0WorkerHandoffStopAfterDeadline() async throws {
+        try await runG0QueueHandoff(rate: 48_000, mode: "stop", offHost: true, lateStop: true)
+    }
+
+    @MainActor
+    private func runG0QueueHandoff(rate: Int, mode: String, offHost: Bool = false,
+                                   lateStop: Bool = false) async throws {
         let original = makeRecoveryFLAC(rate: rate, blocks: 160)
         let totalFrames = 160 * 4096
         let boundary = 2 << 20
@@ -1217,6 +1225,22 @@ final class HTTPStreamTests: XCTestCase {
         let pcm = G0QueuePCMRecorder(rate: Int32(rate))
         let diagnostics = AudioDiagnostics()
         diagnostics.setHandler { events.append($0) }
+        func observe(_ event: String) {
+            events.append("test.g0Timeline event=\(event) ns=\(DispatchTime.now().uptimeNanoseconds)")
+        }
+        // Emit evidence even on an early guard return or failed assertion.
+        defer {
+            let log = events.snapshot()
+            for line in log where line.hasPrefix("renderer.g0Timeline ") ||
+                line.hasPrefix("test.g0Timeline ") ||
+                line.hasPrefix("renderer.g0Handoff") ||
+                line.hasPrefix("renderer.g0Worker") ||
+                line.hasPrefix("test.failed ") || line.hasPrefix("test.idle ") ||
+                line.hasPrefix("test.paused ") || line.hasPrefix("test.finished ") {
+                print("G0_ORDER_TRACE mode=\(mode) rate=\(rate) offHost=\(offHost ? 1 : 0) lateStop=\(lateStop ? 1 : 0) \(line)")
+            }
+            print("G0_ORDER_COUNTS mode=\(mode) rate=\(rate) offHost=\(offHost ? 1 : 0) lateStop=\(lateStop ? 1 : 0) cancelled=\(log.filter { $0.hasPrefix("renderer.g0HandoffCancelled ") }.count) stale=\(log.filter { $0.hasPrefix("renderer.g0HandoffStale ") }.count) accepted=\(log.filter { $0.hasPrefix("renderer.g0HandoffAccepted ") }.count) rejected=\(log.filter { $0.hasPrefix("renderer.g0HandoffRejected ") }.count) deadline=\(log.filter { $0.hasPrefix("renderer.g0WorkerDeadline ") }.count) failed=\(log.filter { $0.hasPrefix("test.failed ") }.count)")
+        }
         let host = LibavcodecAudioHost(
             onState: { state, epoch in
                 switch state {
@@ -1257,6 +1281,7 @@ final class HTTPStreamTests: XCTestCase {
             return events.snapshot().contains(where: { $0.hasPrefix(prefix) })
         }
         let pending = try await waitFor("renderer.g0HandoffPending epoch=401 ", seconds: 20)
+        observe("pending.observed")
         guard pending else {
             print("G0_QUEUE_HANDOFF case=missingPending mode=\(mode) rate=\(rate) \(events.snapshot().suffix(12))")
             XCTFail("Expected eligible pending handoff"); return
@@ -1267,8 +1292,11 @@ final class HTTPStreamTests: XCTestCase {
             guard try await waitFor("renderer.g0WorkerGate epoch=401 decoded=1", seconds: 3) else {
                 XCTFail("Worker did not decode before control"); return
             }
+            observe("gate.observed")
             XCTAssertFalse(events.snapshot().contains { $0.hasPrefix("renderer.g0HandoffAccepted ") })
-            XCTAssertFalse(events.snapshot().contains { $0.hasPrefix("renderer.g0WorkerDeadline ") })
+            if !lateStop {
+                XCTAssertFalse(events.snapshot().contains { $0.hasPrefix("renderer.g0WorkerDeadline ") })
+            }
         }
         let prefix = pcm.snapshot(epoch: epoch)
         // The polling task may observe pending after a fast accepted
@@ -1310,13 +1338,24 @@ final class HTTPStreamTests: XCTestCase {
             XCTAssertEqual(MockURLProtocol.observedOffsets(), oldOffsets)
             print("G0_QUEUE_HANDOFF case=recover rate=\(rate) prefixFrames=520192 tailFrames=\(all.frames - 520192) frames=\(all.frames) buffers=\(all.buffers) badPTS=\(all.bad) pcmExact=1 additionalHTTP=0 firstPCM=1 finished=1 offHost=\(offHost ? 1 : 0)")
         } else {
+            if lateStop {
+                guard try await waitFor("test.failed epoch=401 ", seconds: 2.5) else {
+                    XCTFail("Expected deadline failure before late Stop"); return
+                }
+                XCTAssertEqual(events.snapshot().filter { $0.hasPrefix("renderer.g0WorkerDeadline ") }.count, 1)
+                observe("deadline.observed.beforeStop")
+            }
             let start = DispatchTime.now().uptimeNanoseconds
+            observe("command.begin")
             if mode == "stop" { host.stop() }
             else if mode == "pause" { host.pause() }
             else if mode == "replace" {
+                observe("replacement.open.begin")
                 let replacementSource = try OpenedSource.open(url: replacement)
+                observe("replacement.open.return")
                 host.load(source: replacementSource, epoch: replacementEpoch)
             } else if mode != "expire" { XCTFail("Unknown mode"); return }
+            observe("command.return")
             if offHost {
                 // The worker owns a real decoder and has decoded at least one
                 // buffer, but cannot continue until the test releases the gate.
@@ -1334,15 +1373,18 @@ final class HTTPStreamTests: XCTestCase {
                 XCTAssertTrue(completedWhileHeld, "Host must respond while worker gate is held")
                 let heldLog = events.snapshot()
                 XCTAssertFalse(heldLog.contains { $0.hasPrefix("renderer.g0HandoffStale ") })
-                if mode == "expire" {
+                if mode == "expire" || lateStop {
                     XCTAssertEqual(heldLog.filter { $0.hasPrefix("renderer.g0WorkerDeadline ") }.count, 1)
                 } else {
                     XCTAssertFalse(heldLog.contains { $0.hasPrefix("renderer.g0WorkerDeadline ") })
                 }
                 print("G0_WORKER_CONTROL mode=\(mode) held=1 completed=\(completedWhileHeld ? 1 : 0) observedMs=\(heldMs)")
+                observe("control.observed")
+                observe("gate.release")
                 workerGate?.signal()
             }
             let stale = try await waitFor("renderer.g0HandoffStale epoch=401 ", seconds: 5)
+            observe("stale.poll.return")
             XCTAssertTrue(stale)
             let staleMs = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
             if mode == "replace" {
@@ -1362,13 +1404,13 @@ final class HTTPStreamTests: XCTestCase {
             XCTAssertEqual(after.bytes, prefix.bytes)
             XCTAssertEqual(after.frames, prefix.frames)
             let log = events.snapshot()
-            XCTAssertEqual(log.filter { $0.hasPrefix("renderer.g0HandoffCancelled ") }.count, mode == "expire" ? 0 : 1)
+            XCTAssertEqual(log.filter { $0.hasPrefix("renderer.g0HandoffCancelled ") }.count, mode == "expire" || lateStop ? 0 : 1)
             XCTAssertEqual(log.filter { $0.hasPrefix("renderer.g0HandoffStale ") }.count, 1)
             XCTAssertFalse(log.contains { $0.hasPrefix("renderer.g0HandoffAccepted ") })
-            XCTAssertEqual(log.filter { $0.hasPrefix("test.failed ") }.count, mode == "expire" ? 1 : 0)
+            XCTAssertEqual(log.filter { $0.hasPrefix("test.failed ") }.count, mode == "expire" || lateStop ? 1 : 0)
             XCTAssertFalse(log.contains("test.finished epoch=401"))
             XCTAssertEqual(MockURLProtocol.observedOffsets(), oldOffsets)
-            print("G0_QUEUE_HANDOFF case=\(mode) rate=\(rate) oldFrames=\(after.frames) replacementFrames=\(pcm.snapshot(epoch: replacementEpoch).frames) stale=1 cancelled=\(mode == "expire" ? 0 : 1) additionalHTTP=0 staleMs=\(staleMs) offHost=\(offHost ? 1 : 0)")
+            print("G0_QUEUE_HANDOFF case=\(mode) rate=\(rate) oldFrames=\(after.frames) replacementFrames=\(pcm.snapshot(epoch: replacementEpoch).frames) stale=\(log.filter { $0.hasPrefix("renderer.g0HandoffStale ") }.count) cancelled=\(log.filter { $0.hasPrefix("renderer.g0HandoffCancelled ") }.count) additionalHTTP=\(MockURLProtocol.observedOffsets().count - oldOffsets.count) staleMs=\(staleMs) offHost=\(offHost ? 1 : 0) lateStop=\(lateStop ? 1 : 0)")
         }
         if !stopped {
             host.stop()
