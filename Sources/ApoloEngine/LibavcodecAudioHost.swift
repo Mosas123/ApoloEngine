@@ -50,7 +50,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
 
     // Opt-in laboratory only. The caller supplies a previously verified
     // local fixture. No provider discovery or public API is wired here.
-    private struct G0QueuePlan {
+    private struct G0QueuePlan: Sendable {
         let url: URL
         let epoch: UInt64
         let delay: TimeInterval
@@ -329,7 +329,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 adopted = true
                 self.finishToken &+= 1
                 self.enqueueDecoded(first)
-                self.diagnostics.emit("renderer.g0HandoffAccepted epoch=\(plan.epoch) boundary=\(boundary.value) replayed=\(replayed) clock=\(beforeSwap.seconds) ahead=\(end.seconds - beforeSwap.seconds) elapsedMs=\(AudioDiagnostics.elapsedMs(since: entry))")
+                let afterEnqueue = self.synchronizer.currentTime()
+                self.diagnostics.emit("renderer.g0HandoffAccepted epoch=\(plan.epoch) boundary=\(boundary.value) replayed=\(replayed) clock=\(beforeSwap.seconds) ahead=\(end.seconds - beforeSwap.seconds) afterEnqueue=\(afterEnqueue.seconds) remainingAtEnqueue=\(end.seconds - afterEnqueue.seconds) elapsedMs=\(AudioDiagnostics.elapsedMs(since: entry))")
                 self.startRequesting()
             } catch {
                 self.synchronizer.setRate(0, time: self.synchronizer.currentTime())
