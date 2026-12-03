@@ -1212,8 +1212,39 @@ final class HTTPStreamTests: XCTestCase {
     }
 
     @MainActor
+    func testG0WorkerRecovery44100ConcurrentRepeat() async throws {
+        try await runG0QueueHandoff(rate: 44_100, mode: "recover", offHost: true)
+    }
+
+    @MainActor
+    func testG0WorkerRecovery48000ConcurrentRepeat() async throws {
+        try await runG0QueueHandoff(rate: 48_000, mode: "recover", offHost: true)
+    }
+
+    @MainActor
+    func testG0WorkerRecovery44100DeferredA() async throws {
+        try await runG0QueueHandoff(rate: 44_100, mode: "recover", offHost: true, deferPrefix: true)
+    }
+
+    @MainActor
+    func testG0WorkerRecovery44100DeferredB() async throws {
+        try await runG0QueueHandoff(rate: 44_100, mode: "recover", offHost: true, deferPrefix: true)
+    }
+
+    @MainActor
+    func testG0WorkerRecovery48000DeferredA() async throws {
+        try await runG0QueueHandoff(rate: 48_000, mode: "recover", offHost: true, deferPrefix: true)
+    }
+
+    @MainActor
+    func testG0WorkerRecovery48000DeferredB() async throws {
+        try await runG0QueueHandoff(rate: 48_000, mode: "recover", offHost: true, deferPrefix: true)
+    }
+
+    @MainActor
     private func runG0QueueHandoff(rate: Int, mode: String, offHost: Bool = false,
-                                   lateStop: Bool = false, causalStop: Bool = false, contentionMs: Int = 0) async throws {
+                                   lateStop: Bool = false, causalStop: Bool = false, contentionMs: Int = 0,
+                                   deferPrefix: Bool = false) async throws {
         let original = makeRecoveryFLAC(rate: rate, blocks: 160)
         let totalFrames = 160 * 4096
         let boundary = 2 << 20
@@ -1325,10 +1356,11 @@ final class HTTPStreamTests: XCTestCase {
         host.volume = 0
         host.configure(equalizer: .flat, limiterEnabled: false, trackGainDB: 0)
         let workerGate = offHost && mode != "recover" ? DispatchSemaphore(value: 0) : nil
+        let lifetime = offHost ? LibavcodecAudioHost.G0LifetimeProbe() : nil
         defer { workerGate?.signal() }
         host.g0ArmQueueHandoff(url: local, epoch: epoch,
                                delay: offHost ? 0 : (mode == "recover" ? 0.12 : 1.5),
-                               offHost: offHost, workerGate: workerGate) { buffer, e in
+                               offHost: offHost, workerGate: workerGate, lifetime: lifetime) { buffer, e in
             pcm.append(buffer, epoch: e)
         }
         host.load(source: source, epoch: epoch)
@@ -1382,12 +1414,13 @@ final class HTTPStreamTests: XCTestCase {
             observe("prefix.compare.return")
         }
         if mode == "recover" {
-            verifyPrefix()
+            if !deferPrefix { verifyPrefix() }
             let accepted = try await waitFor("renderer.g0HandoffAccepted epoch=401 ", seconds: 5)
             guard accepted else {
                 print("G0_QUEUE_HANDOFF case=missingAccepted rate=\(rate) \(events.snapshot().suffix(12))")
                 XCTFail("Expected accepted handoff"); return
             }
+            if deferPrefix { verifyPrefix() }
             let acceptedLine = try XCTUnwrap(events.snapshot().first { $0.hasPrefix("renderer.g0HandoffAccepted ") })
             print("G0_QUEUE_HANDOFF raw rate=\(rate) mode=\(mode) \(acceptedLine)")
             XCTAssertTrue(acceptedLine.contains("boundary=520192 replayed=520192"))
@@ -1409,6 +1442,53 @@ final class HTTPStreamTests: XCTestCase {
             XCTAssertEqual(log.filter { $0.hasPrefix("test.failed ") }.count, 0)
             XCTAssertEqual(log.filter { $0.hasPrefix("test.finished ") }.count, 1)
             XCTAssertEqual(MockURLProtocol.observedOffsets(), oldOffsets)
+            if offHost {
+                func phase(_ event: String, prefix: String = "renderer.g0WorkerLifecycle",
+                           key: String = "ns") throws -> UInt64 {
+                    let lines = log.filter { $0.hasPrefix("\(prefix) event=\(event) ") }
+                    XCTAssertEqual(lines.count, 1, "Expected exactly one \(event)")
+                    let line = try XCTUnwrap(lines.first)
+                    return try XCTUnwrap(line.split(separator: " ")
+                        .first { $0.hasPrefix("\(key)=") }
+                        .flatMap { UInt64($0.dropFirst(key.count + 1)) })
+                }
+                let hostPrefix = "renderer.g0Timeline"
+                let testPrefix = "test.g0Timeline"
+                let scheduled = try phase("worker.scheduled", prefix: hostPrefix, key: "dueNs")
+                let workerEntry = try phase("worker.entry")
+                let created = try phase("decoder.created")
+                let openBegin = try phase("open.begin")
+                let openEnd = try phase("open.return")
+                let adoptBegin = try phase("adopt.begin")
+                let adoptEnd = try phase("adopt.return")
+                let replayBegin = try phase("replay.begin")
+                let replayFirst = try phase("replay.first")
+                let replayEnd = try phase("replay.boundary")
+                let transfer = try phase("decoder.transfer")
+                let sourceCloseBegin = try phase("source.close.begin")
+                let sourceCloseEnd = try phase("source.close.return")
+                let returned = try phase("worker.delivered", prefix: hostPrefix, key: "returnedNs")
+                let delivered = try phase("worker.delivered", prefix: hostPrefix)
+                let oldCloseBegin = try phase("swap.old.close.begin", prefix: hostPrefix)
+                let oldCloseEnd = try phase("swap.old.close.return", prefix: hostPrefix)
+                let enqueueBegin = try phase("swap.enqueue.begin", prefix: hostPrefix)
+                let enqueueEnd = try phase("swap.enqueue.return", prefix: hostPrefix)
+                let ordered = [scheduled, workerEntry, created, openBegin, openEnd, adoptBegin,
+                               adoptEnd, replayBegin, replayFirst, replayEnd, transfer,
+                               sourceCloseBegin, sourceCloseEnd, returned, delivered,
+                               oldCloseBegin, oldCloseEnd, enqueueBegin, enqueueEnd]
+                XCTAssertEqual(ordered, ordered.sorted())
+                XCTAssertLessThan(enqueueEnd, try phase("deadline.scheduled", prefix: hostPrefix, key: "dueNs"))
+                let compareBegin = try phase("prefix.compare.begin", prefix: testPrefix)
+                let compareEnd = try phase("prefix.compare.return", prefix: testPrefix)
+                XCTAssertLessThanOrEqual(compareBegin, compareEnd)
+                if deferPrefix { XCTAssertLessThanOrEqual(enqueueEnd, compareBegin) }
+                func ms(_ a: UInt64, _ b: UInt64) -> Double {
+                    (Double(b) - Double(a)) / 1_000_000
+                }
+                let overlap = max(0, ms(max(compareBegin, workerEntry), min(compareEnd, returned)))
+                print("G0_WORKER_PHASES rate=\(rate) deferred=\(deferPrefix ? 1 : 0) queueMs=\(ms(scheduled, workerEntry)) openMs=\(ms(openBegin, openEnd)) adoptMs=\(ms(adoptBegin, adoptEnd)) firstReadMs=\(ms(replayBegin, replayFirst)) replayMs=\(ms(replayBegin, replayEnd)) sourceCloseMs=\(ms(sourceCloseBegin, sourceCloseEnd)) prepareMs=\(ms(workerEntry, returned)) deliveryMs=\(ms(returned, delivered)) oldCloseMs=\(ms(oldCloseBegin, oldCloseEnd)) enqueueMs=\(ms(enqueueBegin, enqueueEnd)) compareMs=\(ms(compareBegin, compareEnd)) overlapMs=\(overlap)")
+            }
             print("G0_QUEUE_HANDOFF case=recover rate=\(rate) prefixFrames=520192 tailFrames=\(all.frames - 520192) frames=\(all.frames) buffers=\(all.buffers) badPTS=\(all.bad) pcmExact=1 additionalHTTP=0 firstPCM=1 finished=1 offHost=\(offHost ? 1 : 0)")
         } else {
             if lateStop {
@@ -1552,6 +1632,21 @@ final class HTTPStreamTests: XCTestCase {
             let idle = try await waitFor("test.idle epoch=\(mode == "replace" ? replacementEpoch : epoch)", seconds: 5)
             stopped = idle
             XCTAssertTrue(idle)
+        }
+        if let lifetime {
+            // A closed decoder may still be retained by an executing closure.
+            // Observe eventual weak-reference clearance after idle and delivery,
+            // not a new deadline for FFmpeg or evidence of all native frees.
+            let start = DispatchTime.now().uptimeNanoseconds
+            let expectedSeen = mode == "recover" ? 15 : 7
+            var life = lifetime.snapshot()
+            while life.alive != 0 && DispatchTime.now().uptimeNanoseconds - start < 5_000_000_000 {
+                try await Task.sleep(for: .milliseconds(10))
+                life = lifetime.snapshot()
+            }
+            XCTAssertEqual(life.seen, expectedSeen)
+            XCTAssertEqual(life.alive, 0, "Observed objects must no longer be retained")
+            print("G0_WEAK_LIFETIME mode=\(mode) rate=\(rate) deferred=\(deferPrefix ? 1 : 0) contentionMs=\(contentionMs) seen=\(life.seen) alive=\(life.alive) observedMs=\(Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)")
         }
         try FileManager.default.removeItem(at: dir)
         XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path))
