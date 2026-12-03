@@ -44,6 +44,16 @@ final class LiveHTTPStream: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     var capacity: Int { buffer.capacity }
     var hasError: Bool { buffer.hasFailed }
 
+    #if DEBUG
+    func g0EnableWaitTrace(gate: DispatchSemaphore) {
+        buffer.g0EnableWaitTrace(gate: gate)
+    }
+
+    func g0WaitTraceSnapshot() -> LiveAudioBuffer.G0WaitTrace? {
+        buffer.g0WaitTraceSnapshot()
+    }
+    #endif
+
     func start() {
         stateLock.lock()
         guard !stopped, session == nil else {
