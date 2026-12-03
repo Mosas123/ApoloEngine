@@ -768,15 +768,173 @@ final class HTTPStreamTests: XCTestCase {
                             byteBudget: original.count - 1)
     }
 
+    // Deterministic valid FLAC with verbatim stereo subframes, fixed 4096
+    // sample blocks, header CRC8 and frame CRC16. STREAMINFO MD5 absent
+    // (zero is permitted); independently known SHA256 binds recovery.
+    // This intentionally tests lossless framing, not predictive compression.
+    private func makeRecoveryFLAC(rate: Int, blocks: Int = 832, changed: Bool = false) -> Data {
+        let block = 4096
+        let crc8Table = (0..<256).map { n -> UInt8 in
+            var x = UInt8(n)
+            for _ in 0..<8 { x = (x & 0x80) != 0 ? (x << 1) ^ 0x07 : x << 1 }
+            return x
+        }
+        let crc16Table = (0..<256).map { n -> UInt16 in
+            var x = UInt16(n) << 8
+            for _ in 0..<8 { x = (x & 0x8000) != 0 ? (x << 1) ^ 0x8005 : x << 1 }
+            return x
+        }
+        var data = Data([0x66,0x4c,0x61,0x43,0x80,0,0,34,0x10,0,0x10,0,0,0,0,0,0,0])
+        let packed = (UInt64(rate) << 44) | (UInt64(1) << 41) | (UInt64(15) << 36) | UInt64(block * blocks)
+        for shift in stride(from: 56, through: 0, by: -8) {
+            data.append(UInt8(truncatingIfNeeded: packed >> shift))
+        }
+        data.append(Data(repeating: 0, count: 16))
+        var state: UInt32 = 0x13579bdf
+        var samples = [UInt16](repeating: 0, count: block * 2)
+        for number in 0..<blocks {
+            for i in samples.indices {
+                state ^= state << 13; state ^= state >> 17; state ^= state << 5
+                samples[i] = UInt16(bitPattern: Int16(Int(state & 0x1fff) - 4096))
+            }
+            if changed && number == blocks - 1 { samples[samples.count - 2] ^= 1 }
+            var frame: [UInt8] = [0xff,0xf8,0xc0,0x18]
+            if number < 128 { frame.append(UInt8(number)) }
+            else {
+                frame.append(UInt8(0xc0 | (number >> 6)))
+                frame.append(UInt8(0x80 | (number & 63)))
+            }
+            var crc8: UInt8 = 0
+            for b in frame { crc8 = crc8Table[Int(crc8 ^ b)] }
+            frame.append(crc8)
+            frame.reserveCapacity(block * 4 + 10)
+            for channel in 0..<2 {
+                frame.append(0x02)
+                for i in 0..<block {
+                    let v = samples[i * 2 + channel]
+                    frame.append(UInt8(v >> 8))
+                    frame.append(UInt8(truncatingIfNeeded: v))
+                }
+            }
+            var crc: UInt16 = 0
+            for b in frame { crc = (crc << 8) ^ crc16Table[Int(UInt8(crc >> 8) ^ b)] }
+            frame.append(UInt8(crc >> 8))
+            frame.append(UInt8(truncatingIfNeeded: crc))
+            data.append(contentsOf: frame)
+        }
+        return data
+    }
+
+    func testG0FiniteFLACMidstream44100() throws {
+        try runG0FiniteFLACMidstream(rate: 44_100, boundary: 10 << 20)
+    }
+
+    func testG0FiniteFLACMidstream48000() throws {
+        try runG0FiniteFLACMidstream(rate: 48_000, boundary: 12 << 20)
+    }
+
+    private func runG0FiniteFLACMidstream(rate: Int, boundary: Int) throws {
+        let original = makeRecoveryFLAC(rate: rate)
+        let frames = 832 * 4096
+        XCTAssertEqual(original.count, 13_640_554)
+        let originalURL = try XCTUnwrap(URL(string: "https://mock.local/interrupted.flac"))
+        let freshURL = try XCTUnwrap(URL(string: "https://mock.local/renewed.flac"))
+        let digest = Data(SHA256.hash(data: original))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        defer { MockURLProtocol.resetFailures() }
+
+        // Full sequential reference with actual FLAC decoding, not just bytes.
+        let reference = try decodeHandoffPCM(originalURL)
+        XCTAssertEqual(reference.frames, frames)
+        XCTAssertEqual(reference.rate, rate)
+        XCTAssertEqual(reference.channels, 2)
+        XCTAssertEqual(reference.bytes.count, frames * 8)
+        MockURLProtocol.resetFailures()
+
+        // Arm the rejection only after the first PCM buffer was returned.
+        let failed = try decodeFieldPCM(url: originalURL, failAtOrAfter: boundary,
+                                       expectedRate: rate, armAfterFirstBuffer: true)
+        let rejected = MockURLProtocol.rejectedOffsets()
+        let prefixFrames = failed.pcm.count / 8
+        print("G0_FLAC_MIDSTREAM case=prefix rate=\(rate) boundary=\(boundary) rejectedOffset=\(rejected.first ?? -1) rejectionCount=\(rejected.count) prefixFrames=\(prefixFrames) error=\(failed.error.map { String($0) } ?? "nil") eof=\(failed.eof)")
+        XCTAssertEqual(rejected.count, 1)
+        XCTAssertGreaterThanOrEqual(rejected.first ?? -1, boundary)
+        XCTAssertEqual(failed.error, -5)
+        XCTAssertFalse(failed.eof)
+        XCTAssertGreaterThan(prefixFrames, 4096)
+        XCTAssertLessThan(prefixFrames, frames)
+        XCTAssertTrue(reference.bytes.prefix(failed.pcm.count).elementsEqual(failed.pcm))
+        guard prefixFrames > 0, prefixFrames < frames,
+              failed.pcm.count < reference.bytes.count else {
+            XCTFail("No valid midstream boundary"); return
+        }
+
+        // New URL. Capture the exact bytes in the verification pass.
+        MockURLProtocol.resetFailures()
+        let verifyStart = DispatchTime.now().uptimeNanoseconds
+        let verified = observeIdentity(url: freshURL, expectedLength: original.count,
+                                       expectedDigest: digest, captureSnapshot: true)
+        let verifyMs = Double(DispatchTime.now().uptimeNanoseconds - verifyStart) / 1_000_000
+        XCTAssertEqual(verified.verdict, .match)
+        XCTAssertEqual(verified.bytes, original.count)
+        XCTAssertEqual(MockURLProtocol.observedOffsets(), (0..<14).map { $0 << 20 })
+        XCTAssertTrue(try XCTUnwrap(verified.snapshot).elementsEqual(original))
+
+        // Candidate endpoint is rejected after verification. Use only the
+        // verified local copy. Reconstruct decoder state from frame zero;
+        // discard decoded prefix in the oracle, not via a seek/ramp.
+        MockURLProtocol.resetFailures()
+        MockURLProtocol.configureFailure(offset: 0, remaining: 5, status: 400,
+                                          body: Data(repeating: 0xee, count: 2250))
+        let decodeStart = DispatchTime.now().uptimeNanoseconds
+        var localFile: URL?
+        let fresh = try withVerifiedLocalFile(verified, ext: "flac") { file in
+            localFile = file
+            return try decodeHandoffPCM(file)
+        }
+        let decodeMs = Double(DispatchTime.now().uptimeNanoseconds - decodeStart) / 1_000_000
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(localFile).path))
+        XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+        XCTAssertEqual(fresh.rate, rate)
+        XCTAssertEqual(fresh.channels, 2)
+        XCTAssertEqual(fresh.frames, frames)
+        XCTAssertTrue(fresh.bytes.elementsEqual(reference.bytes))
+        let tail = fresh.bytes.dropFirst(failed.pcm.count)
+        XCTAssertTrue(tail.elementsEqual(reference.bytes.dropFirst(failed.pcm.count)))
+        var stitched = failed.pcm
+        stitched.append(contentsOf: tail)
+        XCTAssertTrue(stitched.elementsEqual(reference.bytes))
+        XCTAssertEqual(stitched.count / 8, frames)
+        print("G0_FLAC_MIDSTREAM case=recovered rate=\(rate) sourceBytes=\(original.count) referenceFrames=\(frames) prefixFrames=\(prefixFrames) tailFrames=\(tail.count / 8) pcmExact=1 verifiedRequests=14 handoffRequests=0 cleanup=1 verifyMs=\(verifyMs) decodeMs=\(decodeMs)")
+
+        // A separately generated, valid FLAC with updated frame CRC and one
+        // changed late sample is not the original, even with equal length.
+        if rate == 48_000 {
+            let changed = makeRecoveryFLAC(rate: rate, changed: true)
+            XCTAssertEqual(changed.count, original.count)
+            XCTAssertTrue(changed.prefix(13_190_336).elementsEqual(original.prefix(13_190_336)))
+            try assertNoHandoff("flac.midstream.changed", original: original, candidate: changed,
+                                verdict: .mismatch, expectedBytes: original.count, expectedRequests: 14)
+            MockURLProtocol.payload = changed
+            let changedPCM = try decodeHandoffPCM(freshURL)
+            XCTAssertEqual(changedPCM.frames, frames)
+            XCTAssertTrue(changedPCM.bytes.prefix(failed.pcm.count).elementsEqual(failed.pcm))
+            XCTAssertFalse(changedPCM.bytes.elementsEqual(reference.bytes))
+            print("G0_FLAC_MIDSTREAM case=changed rate=\(rate) frames=\(changedPCM.frames) samePrefix=1 pcmDifferent=1 snapshotPublished=0")
+        }
+    }
+
     private func decodeFieldPCM(
-        url: URL, failAtOrAfter: Int? = nil
+        url: URL, failAtOrAfter: Int? = nil, expectedRate: Int = 48_000,
+        armAfterFirstBuffer: Bool = false
     ) throws -> (pcm: Data, error: Int32?, eof: Bool) {
         let source = try OpenedSource.open(url: url, sessionConfiguration: makeConfiguration())
         let decoder = AudioDecoder()
         decoder.limiterEnabled = false
         defer { decoder.close() }
         try decoder.adopt(source)
-        if let boundary = failAtOrAfter {
+        if let boundary = failAtOrAfter, !armAfterFirstBuffer {
             MockURLProtocol.configureFailure(
                 offset: boundary, remaining: 5, status: 400,
                 body: Data(repeating: 0xee, count: 2250), atOrAfter: true
@@ -795,7 +953,7 @@ final class HTTPStreamTests: XCTestCase {
             XCTAssertGreaterThan(frames, 0)
             XCTAssertEqual(CMTimeCompare(
                 CMSampleBufferGetPresentationTimeStamp(buffer),
-                CMTime(value: Int64(pcm.count / 8), timescale: 48_000)
+                CMTime(value: Int64(pcm.count / 8), timescale: Int32(expectedRate))
             ), 0, "PCM timeline must be contiguous")
             let block = try XCTUnwrap(CMSampleBufferGetDataBuffer(buffer))
             let count = CMBlockBufferGetDataLength(block)
@@ -807,6 +965,15 @@ final class HTTPStreamTests: XCTestCase {
             }
             XCTAssertEqual(status, kCMBlockBufferNoErr)
             guard status == kCMBlockBufferNoErr else { return (pcm, nil, false) }
+            if pcm.isEmpty, armAfterFirstBuffer, let boundary = failAtOrAfter {
+                XCTAssertEqual(source.info.audioTracks.first?.codec, "flac")
+                XCTAssertEqual(source.info.audioTracks.first?.sampleRate, expectedRate)
+                XCTAssertTrue(MockURLProtocol.rejectedOffsets().isEmpty)
+                MockURLProtocol.configureFailure(
+                    offset: boundary, remaining: 5, status: 400,
+                    body: Data(repeating: 0xee, count: 2250), atOrAfter: true
+                )
+            }
             pcm.append(bytes)
         }
         XCTFail("Decoder did not terminate within the buffer budget")
