@@ -283,13 +283,13 @@ final class LiveHTTPStreamTests: XCTestCase {
     private func runG0StalledProbe(mode: String, preCancelled: Bool) throws {
         let trace = G0LiveAVIOTrace()
         defer { trace.emit(mode, marker: "G0_LIVE_PROBE") }
-        let fixtureReady = expectation(description: "\(mode) mock response sent")
+        let fixtureReady = preCancelled ? nil : expectation(description: "\(mode) mock response sent")
         let finished = expectation(description: "\(mode) probe returned")
         let path = "/\(mode)/\(UUID().uuidString)"
         let url = try XCTUnwrap(URL(string: "https://g0-probe.mock\(path)"))
         let fixture = G0ProbeFixture(
             trace: trace,
-            ready: { fixtureReady.fulfill() },
+            ready: { fixtureReady?.fulfill() },
             payload: mode == "truncated" ? G0ProbeFixture.truncatedWAV : Data()
         )
         G0StalledProbeURLProtocol.registry.insert(fixture, path: path)
@@ -343,7 +343,7 @@ final class LiveHTTPStreamTests: XCTestCase {
             trace.mark("probe.return")
             finished.fulfill()
         }
-        if !preCancelled {
+        if let fixtureReady {
             wait(for: [fixtureReady], timeout: 5)
             Thread.sleep(forTimeInterval: 0.05)
             XCTAssertNotNil(trace.timestamp("probe.entry"))
