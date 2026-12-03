@@ -42,6 +42,12 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private var trackGainDB: Double = 0
     private var nextTrack: ApoloTrack?
     private var timelineEnd: TimeInterval = 0
+#if DEBUG
+    // Diagnostic only: exact end of the last enqueued PCM buffer, not a
+    // hardware presentation acknowledgement. Never used to drive playback.
+    private var g0LastPCMEnd: CMTime = .invalid
+    private var g0LastPCMRate: Int32 = 0
+#endif
     /// Absolute synchronizer position where the current track starts. The
     /// public time is always relative to it, even after gapless switches.
     private var trackStart: TimeInterval = 0
@@ -130,6 +136,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             renderer.stopRequestingMediaData()
             requesting = false
             renderer.flush()
+#if DEBUG
+            g0LastPCMEnd = .invalid
+            g0LastPCMRate = 0
+#endif
             started = false
             finishToken &+= 1
             awaitingManualRouteRecovery = true
@@ -158,6 +168,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             // Apple recommends an explicit flush on the enqueue queue after
             // an automatic flush to discard any stranded future samples.
             renderer.flush()
+#if DEBUG
+            g0LastPCMEnd = .invalid
+            g0LastPCMRate = 0
+#endif
             started = false
             timelineEnd = absolute
             finishToken &+= 1
@@ -310,6 +324,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 // First PCM now re-arms playback with the preroll gate.
                 self.synchronizer.setRate(0, time: self.synchronizer.currentTime())
                 self.renderer.flush()
+#if DEBUG
+                self.g0LastPCMEnd = .invalid
+                self.g0LastPCMRate = 0
+#endif
                 self.started = false
                 self.timelineEnd = target
                 self.finishToken &+= 1
@@ -395,7 +413,24 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             )
             requesting = false
             renderer.stopRequestingMediaData()
-            synchronizer.setRate(0, time: synchronizer.currentTime())
+            let freezeTime = synchronizer.currentTime()
+            synchronizer.setRate(0, time: freezeTime)
+#if DEBUG
+            if !isLive {
+                let observed = synchronizer.currentTime()
+                diagnostics.emit(
+                    "renderer.failureFrontier epoch=\(currentPlaybackEpoch) "
+                        + "freezeValue=\(freezeTime.value) freezeScale=\(freezeTime.timescale) "
+                        + "freezeEpoch=\(freezeTime.epoch) freezeNumeric=\(freezeTime.isNumeric ? 1 : 0) "
+                        + "observedValue=\(observed.value) observedScale=\(observed.timescale) "
+                        + "observedEpoch=\(observed.epoch) observedNumeric=\(observed.isNumeric ? 1 : 0) "
+                        + "endValue=\(g0LastPCMEnd.value) endScale=\(g0LastPCMEnd.timescale) "
+                        + "endEpoch=\(g0LastPCMEnd.epoch) endNumeric=\(g0LastPCMEnd.isNumeric ? 1 : 0) "
+                        + "sampleRate=\(g0LastPCMRate) trackStart=\(currentTrackStart) "
+                        + "started=\(started ? 1 : 0) wantsPlay=\(wantsToPlay ? 1 : 0)"
+                )
+            }
+#endif
             publish(.failed(Self.describe(error)))
             return
         }
@@ -497,6 +532,24 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         }
         timelineEnd = max(timelineEnd, Self.endSeconds(of: buffer))
         renderer.enqueue(buffer)
+#if DEBUG
+        g0LastPCMEnd = .invalid
+        g0LastPCMRate = 0
+        if let format = CMSampleBufferGetFormatDescription(buffer),
+           let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format),
+           asbd.pointee.mFormatID == kAudioFormatLinearPCM {
+            let rate = asbd.pointee.mSampleRate
+            let start = CMSampleBufferGetPresentationTimeStamp(buffer)
+            if rate.isFinite, rate > 0, rate <= Double(Int32.max),
+               rate.rounded(.towardZero) == rate, start.isNumeric {
+                g0LastPCMRate = Int32(rate)
+                g0LastPCMEnd = CMTimeAdd(start, CMTime(
+                    value: Int64(CMSampleBufferGetNumSamples(buffer)),
+                    timescale: g0LastPCMRate
+                ))
+            }
+        }
+#endif
     }
 
     func enqueueNext(_ track: ApoloTrack) {
@@ -564,6 +617,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         awaitingManualRouteRecovery = false
         nextTrack = nil
         timelineEnd = 0
+#if DEBUG
+        g0LastPCMEnd = .invalid
+        g0LastPCMRate = 0
+#endif
         setTrackStart(0)
         finishToken &+= 1
     }
