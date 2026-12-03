@@ -1088,7 +1088,7 @@ final class LiveHTTPStreamTests: XCTestCase {
                     trace.mark("host.failed")
                 case .idle:
                     trace.increment("idle")
-                    trace.mark("host.idle")
+                    trace.markFirst("host.idle")
                 case .finished: trace.increment("finished")
                 case .paused: trace.increment("paused")
                 }
@@ -1097,7 +1097,21 @@ final class LiveHTTPStreamTests: XCTestCase {
             onTrackChange: { _, _ in trace.increment("trackChanges") },
             diagnostics: diagnostics
         )
-        defer { token.cancel(); host.stop(); station.close() }
+        var resetObserved = false
+        defer {
+            trace.mark("cleanup.entry")
+            token.cancel()
+            // Do not enqueue a redundant second reset after the measured
+            // reset completed. Preserve fallback cleanup on failure paths.
+            if !resetObserved {
+                trace.record("cleanupStop", 1)
+                host.stop()
+            } else {
+                trace.record("cleanupStop", 0)
+            }
+            station.close()
+            trace.mark("cleanup.return")
+        }
         host.volume = 0
         host.configure(equalizer: .flat, limiterEnabled: false, trackGainDB: 0)
         let ready = await g0Until(seconds: 5) {
@@ -1159,6 +1173,7 @@ final class LiveHTTPStreamTests: XCTestCase {
             trace.timestamp("host.idle") != nil
         }
         XCTAssertTrue(stopped)
+        resetObserved = stopped
         XCTAssertEqual(trace.value("cancelOnMain"), 1)
         XCTAssertNotNil(trace.timestamp("open.success"))
         XCTAssertNotNil(trace.timestamp("streamInfo.success"))
@@ -1428,6 +1443,191 @@ final class LiveHTTPStreamTests: XCTestCase {
         XCTAssertNil(engine.liveTitle)
     }
 
+    @MainActor
+    func testG0PublicLiveReconnectAfterTransientDisconnect() async throws {
+        try await runG0PublicRetryControl(allowRetry: true)
+    }
+
+    @MainActor
+    func testG0PublicStopCancelsScheduledLiveReconnect() async throws {
+        try await runG0PublicRetryControl(allowRetry: false)
+    }
+
+    @MainActor
+    private func runG0PublicRetryControl(allowRetry: Bool) async throws {
+        let trace = G0LiveAVIOTrace()
+        defer { trace.emit(allowRetry ? "recover" : "cancel", marker: "G0_LIVE_RETRY_CONTROL") }
+        let station = try G0EpochLoopbackStation(
+            trace: trace, payload: G0ProbeFixture.activeWAV,
+            paced: true, icyTitles: true, retryTracking: true
+        )
+        let engine = ApoloEngine(
+            managesSystemMediaControls: false, managesAudioSession: false
+        )
+        engine.volume = 0
+        engine.limiterEnabled = false
+        var didStop = false
+        defer {
+            engine.setDiagnosticHandler(nil)
+            if !didStop { engine.stop() }
+            station.close()
+        }
+        engine.setDiagnosticHandler { event in
+            let fields = event.split(separator: " ")
+            guard let epochField = fields.first(where: { $0.hasPrefix("epoch=") }),
+                  let epoch = UInt64(epochField.dropFirst(6)) else { return }
+            if event.hasPrefix("renderer.decodeFailure ") {
+                trace.increment("rawFailure.\(epoch)")
+                trace.markFirst("rawFailure.\(epoch)")
+            } else if event.hasPrefix("lifecycle "),
+                      let actionField = fields.first(where: { $0.hasPrefix("action=") }) {
+                let action = String(actionField.dropFirst(7))
+                trace.increment("lifecycle.\(action).\(epoch)")
+                trace.markFirst("lifecycle.\(action).\(epoch)")
+                if action == "state.failed" { trace.increment("publishedFailed") }
+                if action == "state.playing" { trace.increment("publishedPlaying") }
+                if action == "state.finished" { trace.increment("publishedFinished") }
+            }
+        }
+        let listening = await g0Until(seconds: 5) {
+            trace.timestamp("listener.ready") != nil
+        }
+        guard listening else { XCTFail("Listener not ready"); return }
+        let port = try XCTUnwrap(station.port)
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/first.wav"))
+        let firstEpoch = engine.loadEpoch &+ 1
+        let retryEpoch = firstEpoch &+ 1
+        let hint = "audio/x-icy"
+        XCTAssertTrue(ApoloEngine.supportsFFmpegLive(url, hint: hint))
+        XCTAssertFalse(ApoloEngine.supportsNativeLive(url, hint: hint))
+        let initialLoad = Task { @MainActor in
+            do {
+                try await engine.loadLive(url: url, sourceMIMEType: hint)
+                trace.record("loadNormal", 1)
+            } catch {
+                trace.record("loadNormal", 0)
+            }
+            trace.mark("load.return")
+        }
+        defer { initialLoad.cancel() }
+        let ready = await g0Until(seconds: 8) {
+            trace.value("loadNormal") == 1 && trace.timestamp("first.sent") != nil
+                && engine.state == .playing && engine.liveTitle == "A"
+        }
+        guard ready else { XCTFail("Initial active station not ready"); return }
+        XCTAssertEqual(engine.loadEpoch, firstEpoch)
+        XCTAssertEqual(engine.currentTrack?.url, url)
+        XCTAssertEqual(engine.diagnostics.route, .libavcodec)
+        XCTAssertEqual(engine.media?.audioTracks.count, 1)
+        XCTAssertEqual(trace.value("first.chunks"), 40)
+        XCTAssertEqual(trace.value("first.bytes"), G0ProbeFixture.activeWAV.count)
+        XCTAssertEqual(trace.value("requests"), 1)
+        trace.mark("initial.ready")
+        // The server cuts only the accepted connection, not the listener.
+        // The incomplete declared HTTP body creates a real transport failure.
+        station.disconnectFirst()
+        let failed = await g0Until(seconds: 8) {
+            if case .failed = engine.state {
+                return engine.loadEpoch == firstEpoch
+                    && trace.timestamp("lifecycle.state.failed.\(firstEpoch)") != nil
+            }
+            return false
+        }
+        guard failed else { XCTFail("No current-generation failure after disconnect"); return }
+        trace.mark("failed.observed")
+        XCTAssertEqual(engine.currentTrack?.url, url)
+        XCTAssertEqual(trace.value("requests"), 1)
+        XCTAssertEqual(trace.value("rawFailure.\(firstEpoch)"), 1)
+        XCTAssertEqual(trace.value("publishedFailed"), 1)
+        let disconnectToFailure = try XCTUnwrap(trace.seconds(
+            from: "server.disconnect", to: "lifecycle.state.failed.\(firstEpoch)"
+        ))
+        XCTAssertGreaterThanOrEqual(disconnectToFailure, 0)
+        XCTAssertLessThan(disconnectToFailure, 8)
+        // apply(.failed) synchronously schedules the retry before yielding
+        // the MainActor. The positive case verifies the observable effect.
+        trace.record("failedObserved", 1)
+        if allowRetry {
+            let recovered = await g0Until(seconds: 8) {
+                engine.loadEpoch == retryEpoch
+                    && engine.state == .playing
+                    && engine.liveTitle == "R"
+                    && trace.timestamp("retry.sent") != nil
+            }
+            guard recovered else { XCTFail("Retry did not recover actual playback"); return }
+            trace.mark("recovered")
+            XCTAssertEqual(engine.currentTrack?.url, url)
+            XCTAssertEqual(engine.diagnostics.route, .libavcodec)
+            XCTAssertEqual(engine.media?.audioTracks.count, 1)
+            XCTAssertEqual(trace.value("requests"), 2)
+            XCTAssertEqual(trace.value("first.requests"), 2)
+            XCTAssertEqual(trace.value("retry.chunks"), 40)
+            XCTAssertEqual(trace.value("retry.bytes"), G0ProbeFixture.activeWAV.count)
+            XCTAssertEqual(trace.value("publishedPlaying"), 2)
+            XCTAssertEqual(trace.value("lifecycle.load.\(retryEpoch)") ?? 0, 0)
+            let retryDelay = try XCTUnwrap(trace.seconds(
+                from: "lifecycle.state.failed.\(firstEpoch)", to: "retry.request"
+            ))
+            // The nominal delay is 1s; allow scheduling/network overhead,
+            // but forbid an immediate URLSession retry from passing.
+            XCTAssertGreaterThanOrEqual(retryDelay, 0.95)
+            XCTAssertLessThan(retryDelay, 8)
+            let playingDelay = try XCTUnwrap(trace.seconds(
+                from: "retry.request", to: "lifecycle.state.playing.\(retryEpoch)"
+            ))
+            XCTAssertGreaterThanOrEqual(playingDelay, 0)
+            XCTAssertLessThan(playingDelay, 8)
+            trace.record("recoveredPlaying", 1)
+        } else {
+            XCTAssertEqual(engine.loadEpoch, firstEpoch)
+            XCTAssertNil(trace.timestamp("retry.request"))
+        }
+
+        let finalEpoch = (allowRetry ? retryEpoch : firstEpoch) &+ 1
+        trace.mark("stop.entry")
+        if !allowRetry {
+            let failedToStop = try XCTUnwrap(trace.seconds(
+                from: "lifecycle.state.failed.\(firstEpoch)", to: "stop.entry"
+            ))
+            XCTAssertGreaterThanOrEqual(failedToStop, 0)
+            XCTAssertLessThan(failedToStop, 1)
+        }
+        engine.stop()
+        didStop = true
+        trace.mark("stop.return")
+        let stopSeconds = try XCTUnwrap(trace.seconds(from: "stop.entry", to: "stop.return"))
+        XCTAssertGreaterThanOrEqual(stopSeconds, 0)
+        XCTAssertLessThan(stopSeconds, 8)
+        let start = DispatchTime.now().uptimeNanoseconds
+        var samples = 0
+        var bad = 0
+        while DispatchTime.now().uptimeNanoseconds - start < 8_000_000_000 {
+            samples += 1
+            if engine.state != .idle || engine.currentTrack != nil
+                || engine.media != nil || engine.liveTitle != nil
+                || engine.elapsed != 0 || engine.loadEpoch != finalEpoch
+                || engine.diagnostics.route != .avPlayer {
+                bad += 1
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        trace.mark("observation.return")
+        trace.record("idleSamples", samples)
+        trace.record("badIdleSamples", bad)
+        trace.record("finalEpoch", Int(truncatingIfNeeded: engine.loadEpoch))
+        XCTAssertEqual(bad, 0)
+        XCTAssertEqual(engine.loadEpoch, finalEpoch)
+        XCTAssertEqual(engine.state, .idle)
+        XCTAssertNil(engine.currentTrack)
+        XCTAssertNil(engine.media)
+        XCTAssertNil(engine.liveTitle)
+        XCTAssertEqual(trace.value("requests"), allowRetry ? 2 : 1)
+        XCTAssertEqual(trace.value("publishedFailed"), 1)
+        XCTAssertEqual(trace.value("publishedPlaying"), allowRetry ? 2 : 1)
+        XCTAssertEqual(trace.value("publishedFinished") ?? 0, 0)
+        XCTAssertNil(trace.value("serverError"))
+    }
+
     // Foundation marks Thread.isMainThread unavailable directly in async contexts.
     @MainActor
     private func g0IsOnMainThread() -> Bool {
@@ -1542,6 +1742,13 @@ private final class G0LiveAVIOTrace: @unchecked Sendable {
         let now = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         times[name] = now
+        lock.unlock()
+    }
+
+    func markFirst(_ name: String) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        if times[name] == nil { times[name] = now }
         lock.unlock()
     }
 
@@ -1721,14 +1928,16 @@ private final class G0EpochLoopbackStation: @unchecked Sendable {
     private let payload: Data
     private let paced: Bool
     private let icyTitles: Bool
+    private let retryTracking: Bool
 
     var port: UInt16? { listener.port?.rawValue }
 
-    init(trace: G0LiveAVIOTrace, payload: Data = G0ProbeFixture.streamInfoWAV, paced: Bool = false, icyTitles: Bool = false) throws {
+    init(trace: G0LiveAVIOTrace, payload: Data = G0ProbeFixture.streamInfoWAV, paced: Bool = false, icyTitles: Bool = false, retryTracking: Bool = false) throws {
         self.trace = trace
         self.payload = payload
         self.paced = paced
         self.icyTitles = icyTitles
+        self.retryTracking = retryTracking
         let parameters = NWParameters.tcp
         parameters.requiredInterfaceType = .loopback
         listener = try NWListener(using: parameters, on: .any)
@@ -1775,17 +1984,21 @@ private final class G0EpochLoopbackStation: @unchecked Sendable {
                 return
             }
             self.trace.increment("requests")
-            let name: String
+            let pathName: String
             if text.hasPrefix("GET /first.wav ") {
-                name = "first"
+                pathName = "first"
             } else if text.hasPrefix("GET /second.wav ") {
-                name = "second"
+                pathName = "second"
             } else {
                 self.trace.record("serverError", 3)
                 connection.cancel()
                 return
             }
-            self.trace.increment("\(name).requests")
+            self.trace.increment("\(pathName).requests")
+            let ordinal = self.trace.value("\(pathName).requests") ?? 0
+            let name = self.retryTracking && pathName == "first" && ordinal > 1
+                ? (ordinal == 2 ? "retry" : "retry.\(ordinal)") : pathName
+            self.trace.markFirst("\(name).request")
             let lengthHeader = self.icyTitles
                 ? "Content-Length: 2097340\r\nicy-metaint: 16384\r\n"
                 : "Content-Length: 2097196\r\n"
@@ -1836,7 +2049,7 @@ private final class G0EpochLoopbackStation: @unchecked Sendable {
             // Each paced PCM chunk crosses one interval boundary.
             let boundary = ((offset / 16384) + 1) * 16384
             if boundary <= end {
-                let title = name == "first" ? "A" : "B"
+                let title = name == "first" ? "A" : (name == "second" ? "B" : "R")
                 let metadata = boundary == 16384
                     ? Data([1]) + Data("StreamTitle='\(title)';".utf8)
                     : Data([0])
@@ -1861,6 +2074,21 @@ private final class G0EpochLoopbackStation: @unchecked Sendable {
                 self?.sendPaced(connection, name: name, offset: end)
             }
         })
+    }
+
+    func disconnectFirst() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let connection = self.connections.first
+            self.lock.unlock()
+            guard let connection else {
+                self.trace.record("serverError", 6)
+                return
+            }
+            self.trace.mark("server.disconnect")
+            connection.cancel()
+        }
     }
 
     func close() {
