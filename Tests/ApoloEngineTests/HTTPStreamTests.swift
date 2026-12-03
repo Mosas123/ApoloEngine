@@ -1306,8 +1306,9 @@ final class HTTPStreamTests: XCTestCase {
                 host?.stop()
             }
         }
+        var stopped = true
         defer {
-            host.stop()
+            if !stopped { host.stop() }
             diagnostics.setHandler(nil)
             for line in events.snapshot() where line.hasPrefix("renderer.g0Timeline ") ||
                 line.hasPrefix("renderer.g0Worker") || line.hasPrefix("renderer.g0Handoff") ||
@@ -1375,6 +1376,7 @@ final class HTTPStreamTests: XCTestCase {
                                    workerGate: gate, lifetime: life) { buffer, e in
                 pcm.append(buffer, epoch: e)
             }
+            stopped = false
             host.load(source: source, epoch: epoch)
             let pending = try await require("renderer.g0HandoffPending epoch=\(epoch) ", seconds: 20)
             XCTAssertTrue(pending.contains("endFrame=520192 "))
@@ -1387,7 +1389,13 @@ final class HTTPStreamTests: XCTestCase {
                                             contains: "epoch=\(epoch) ", seconds: 1)
                 let stop = try await require("renderer.g0Timeline event=stop.entry ",
                                              contains: "epoch=\(epoch) ", seconds: 1)
-                XCTAssertLessThan(try ns(stop, key: "ns"), try ns(due, key: "dueNs"))
+                let gateDelivered = try await require("renderer.g0Timeline event=gate.delivered ",
+                                                      contains: "epoch=\(epoch) ", seconds: 1)
+                let submitted = try ns(stop, key: "submittedNs")
+                let entry = try ns(stop, key: "ns")
+                XCTAssertLessThanOrEqual(try ns(gateDelivered, key: "ns"), submitted)
+                XCTAssertLessThanOrEqual(submitted, entry)
+                XCTAssertLessThan(entry, try ns(due, key: "dueNs"))
                 XCTAssertFalse(events.snapshot().contains {
                     $0.hasPrefix("renderer.g0HandoffStale epoch=\(epoch) ")
                 })
@@ -1409,6 +1417,7 @@ final class HTTPStreamTests: XCTestCase {
                 _ = try await require("test.state epoch=\(replacementEpoch) state=finished", seconds: 5)
                 host.stop()
                 _ = try await require("test.state epoch=\(replacementEpoch) state=idle", seconds: 5)
+                stopped = true
                 XCTAssertEqual(MockURLProtocol.observedOffsets(), offsets)
                 XCTAssertEqual(MockURLProtocol.rejectedOffsets(), [boundary])
                 finishRecord(epoch, expected: Data(reference.bytes.prefix(520_192 * 8)), frames: 520_192)
@@ -1428,6 +1437,7 @@ final class HTTPStreamTests: XCTestCase {
                 _ = try await require("test.state epoch=\(epoch) state=finished", seconds: 12)
                 host.stop()
                 _ = try await require("test.state epoch=\(epoch) state=idle", seconds: 5)
+                stopped = true
                 XCTAssertEqual(MockURLProtocol.observedOffsets(), offsets)
                 XCTAssertEqual(MockURLProtocol.rejectedOffsets(), [boundary])
                 XCTAssertEqual(pcm.snapshot(epoch: epoch).buffers, 160)
@@ -1455,7 +1465,8 @@ final class HTTPStreamTests: XCTestCase {
         }
         XCTAssertEqual(Set(stateEpochs), Set(expectedEpochs))
         XCTAssertEqual(stateEpochs, stateEpochs.sorted(), "No old-epoch state callback after a new epoch")
-        XCTAssertFalse(log.contains { $0.hasPrefix("test.track ") || $0.contains(" state=failed(") })
+        XCTAssertTrue(pcm.recordedEpochs().isEmpty, "No late or unexpected PCM epochs")
+        XCTAssertFalse(log.contains { $0.hasPrefix("test.track ") || $0.contains(" state=failed") })
         XCTAssertFalse(log.contains { $0.hasPrefix("renderer.autoFlush ") })
         XCTAssertEqual(log.filter { $0.hasPrefix("renderer.g0HandoffAccepted ") }.count, 2)
         XCTAssertEqual(log.filter { $0.hasPrefix("renderer.g0HandoffCancelled ") }.count, 1)
@@ -2065,6 +2076,12 @@ private final class G0QueuePCMRecorder: @unchecked Sendable {
         lock.lock()
         byEpoch.removeValue(forKey: epoch)
         lock.unlock()
+    }
+
+    func recordedEpochs() -> [UInt64] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(byEpoch.keys)
     }
 }
 #endif
