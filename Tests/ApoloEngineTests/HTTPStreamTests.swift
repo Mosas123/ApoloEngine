@@ -1,5 +1,6 @@
 import AetherLibavformat
 import CoreMedia
+import CryptoKit
 import Foundation
 import XCTest
 @testable import ApoloEngine
@@ -367,6 +368,181 @@ final class HTTPStreamTests: XCTestCase {
         print("G0_HTTP400_PCM referenceFrames=\(reference.pcm.count / 8) recoveredFrames=\(recoveredTail.count / 8) changedSourceControl=1")
     }
 
+    // Test-only conservative byte-identity oracle. The expected digest is
+    // computed from a trusted synthetic/local fixture, never from the candidate
+    // itself. It does not authorize subsequent requests to a mutable URL.
+    private enum IdentityVerdict: String {
+        case match, mismatch, missingDigest, sizeMismatch, overBudget, readFailure
+    }
+
+    private struct IdentityObservation {
+        let verdict: IdentityVerdict
+        let bytes: Int
+    }
+
+    private func observeIdentity(
+        url: URL, expectedLength: Int, expectedDigest: Data?,
+        byteBudget: Int = 16 << 20
+    ) -> IdentityObservation {
+        guard let expectedDigest, expectedDigest.count == 32 else {
+            return .init(verdict: .missingDigest, bytes: 0)
+        }
+        guard expectedLength > 0, expectedLength <= byteBudget else {
+            return .init(verdict: .overBudget, bytes: 0)
+        }
+        let stream = HTTPStream(url: url, headers: [:], configuration: makeConfiguration())
+        let size = stream.seek(offset: 0, whence: 0x10000)
+        guard !stream.hasError else { return .init(verdict: .readFailure, bytes: 0) }
+        guard size == Int64(expectedLength) else {
+            return .init(verdict: .sizeMismatch, bytes: 0)
+        }
+        var hash = SHA256()
+        var bytes = [UInt8](repeating: 0, count: 1 << 20)
+        var received = 0
+        while received < expectedLength {
+            let requested = min(bytes.count, expectedLength - received)
+            let n = bytes.withUnsafeMutableBufferPointer {
+                stream.read(into: $0.baseAddress!, count: requested)
+            }
+            guard n > 0, n <= requested, !stream.hasError else {
+                return .init(verdict: .readFailure, bytes: received)
+            }
+            hash.update(data: Data(bytes.prefix(n)))
+            received += n
+        }
+        let end = bytes.withUnsafeMutableBufferPointer {
+            stream.read(into: $0.baseAddress!, count: 1)
+        }
+        guard end == 0, !stream.hasError else {
+            return .init(verdict: .readFailure, bytes: received)
+        }
+        return .init(
+            verdict: Data(hash.finalize()) == expectedDigest ? .match : .mismatch,
+            bytes: received
+        )
+    }
+
+    private func assertIdentity(
+        _ name: String, original: Data, candidate: Data,
+        verdict: IdentityVerdict, expectedBytes: Int, expectedRequests: Int,
+        failureOffset: Int? = nil, hasDigest: Bool = true,
+        byteBudget: Int = 16 << 20
+    ) throws {
+        let window = 1 << 20
+        let originalURL = try XCTUnwrap(URL(string: "https://mock.local/original"))
+        let freshURL = try XCTUnwrap(URL(string: "https://mock.local/renewed"))
+        XCTAssertNotEqual(originalURL, freshURL)
+        MockURLProtocol.resetFailures()
+        defer { MockURLProtocol.resetFailures() }
+        MockURLProtocol.supportsRange = true
+        // The trusted source is independently read through HTTPStream.
+        // This asserts that the reference fixture is the original bytes.
+        MockURLProtocol.payload = original
+        do {
+            let stream = HTTPStream(url: originalURL, headers: [:], configuration: makeConfiguration())
+            var prefix = [UInt8](repeating: 0, count: min(window, original.count))
+            let count = prefix.withUnsafeMutableBufferPointer {
+                stream.read(into: $0.baseAddress!, count: $0.count)
+            }
+            XCTAssertEqual(count, prefix.count)
+            XCTAssertTrue(Data(prefix).elementsEqual(original.prefix(prefix.count)))
+            XCTAssertEqual(stream.seek(offset: 0, whence: 0x10000), Int64(original.count))
+        }
+        MockURLProtocol.resetFailures()
+        MockURLProtocol.payload = candidate
+        if let failureOffset {
+            MockURLProtocol.configureFailure(
+                offset: failureOffset, remaining: 5, status: 400,
+                body: Data(repeating: 0xee, count: 2250)
+            )
+        }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let result = observeIdentity(
+            url: freshURL, expectedLength: original.count,
+            expectedDigest: hasDigest ? Data(SHA256.hash(data: original)) : nil,
+            byteBudget: byteBudget
+        )
+        let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+        let offsets = MockURLProtocol.observedOffsets()
+        XCTAssertEqual(result.verdict, verdict)
+        XCTAssertEqual(result.bytes, expectedBytes)
+        XCTAssertEqual(offsets.count, expectedRequests)
+        XCTAssertEqual(offsets, (0..<expectedRequests).map { $0 * window })
+        XCTAssertEqual(MockURLProtocol.rejectedOffsets(), failureOffset.map { [$0] } ?? [])
+        print("G0_FINITE_IDENTITY case=\(name) verdict=\(result.verdict.rawValue) originalBytes=\(original.count) candidateBytes=\(candidate.count) verifiedBytes=\(result.bytes) requests=\(offsets.count) rejections=\(MockURLProtocol.rejectedOffsets().count) ms=\(ms)")
+    }
+
+    private func identityFLAC() throws -> Data {
+        let fixture = try XCTUnwrap(Bundle.module.url(
+            forResource: "tone", withExtension: "flac", subdirectory: "Fixtures"
+        ))
+        return try Data(contentsOf: fixture)
+    }
+
+    func testG0FiniteIdentityFLACAcrossURLs() throws {
+        let original = try identityFLAC()
+        try assertIdentity("flac.match", original: original, candidate: original,
+                           verdict: .match, expectedBytes: original.count, expectedRequests: 1)
+    }
+
+    func testG0FiniteIdentityFLACChangedTail() throws {
+        let original = try identityFLAC()
+        var changed = original
+        changed[changed.count - 1] ^= 1
+        XCTAssertEqual(changed.count, original.count)
+        XCTAssertTrue(changed.dropLast().elementsEqual(original.dropLast()))
+        try assertIdentity("flac.tail", original: original, candidate: changed,
+                           verdict: .mismatch, expectedBytes: original.count, expectedRequests: 1)
+    }
+
+    func testG0FiniteIdentityLargeWAVAcrossURLs() throws {
+        let original = makeWAV(sampleRate: 48_000, seconds: 70, variableSignal: true)
+        XCTAssertGreaterThan(original.count, 13_190_336)
+        try assertIdentity("wav.match", original: original, candidate: original,
+                           verdict: .match, expectedBytes: original.count,
+                           expectedRequests: (original.count + (1 << 20) - 1) / (1 << 20))
+    }
+
+    func testG0FiniteIdentityLargeWAVChangedLateSample() throws {
+        let original = makeWAV(sampleRate: 48_000, seconds: 70, variableSignal: true)
+        var changed = original
+        changed[changed.count - 4] ^= 1
+        XCTAssertEqual(changed.count, original.count)
+        XCTAssertTrue(changed.prefix(13_190_336).elementsEqual(original.prefix(13_190_336)))
+        try assertIdentity("wav.tail", original: original, candidate: changed,
+                           verdict: .mismatch, expectedBytes: original.count,
+                           expectedRequests: (original.count + (1 << 20) - 1) / (1 << 20))
+    }
+
+    func testG0FiniteIdentityRejectedCandidateAtTenMiB() throws {
+        let original = makeWAV(sampleRate: 48_000, seconds: 70, variableSignal: true)
+        let boundary = 10 << 20
+        try assertIdentity("wav.http400", original: original, candidate: original,
+                           verdict: .readFailure, expectedBytes: boundary,
+                           expectedRequests: 11, failureOffset: boundary)
+    }
+
+    func testG0FiniteIdentitySizeMismatch() throws {
+        let original = try identityFLAC()
+        let changed = Data(original.dropLast())
+        try assertIdentity("flac.size", original: original, candidate: changed,
+                           verdict: .sizeMismatch, expectedBytes: 0, expectedRequests: 1)
+    }
+
+    func testG0FiniteIdentityMissingTrustedDigestAbstains() throws {
+        let original = try identityFLAC()
+        try assertIdentity("flac.noDigest", original: original, candidate: original,
+                           verdict: .missingDigest, expectedBytes: 0, expectedRequests: 0,
+                           hasDigest: false)
+    }
+
+    func testG0FiniteIdentityByteBudgetAbstains() throws {
+        let original = try identityFLAC()
+        try assertIdentity("flac.budget", original: original, candidate: original,
+                           verdict: .overBudget, expectedBytes: 0, expectedRequests: 0,
+                           byteBudget: original.count - 1)
+    }
+
     private func decodeFieldPCM(
         url: URL, failAtOrAfter: Int? = nil
     ) throws -> (pcm: Data, error: Int32?, eof: Bool) {
@@ -521,6 +697,12 @@ private final class MockURLProtocol: URLProtocol {
         failureBody = body
         failureAtOrAfter = atOrAfter
         failureLock.unlock()
+    }
+
+    static func observedOffsets() -> [Int] {
+        failureLock.lock()
+        defer { failureLock.unlock() }
+        return requestOffsets
     }
 
     static func rejectedOffsets() -> [Int] {
