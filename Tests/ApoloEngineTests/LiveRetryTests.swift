@@ -142,9 +142,44 @@ final class LiveRetryTests: XCTestCase {
         print("G0_LIVE_QOS plannedPairs=10 plannedTrials=20 loopReturned=1")
     }
 
+    // Balanced 2x2 factorial: each four-trial block contains every cell.
+    // Williams orders balance ordinal position and immediate carryover.
+    // Repeat all four orders three times; no success-dependent repetition.
+    func testG0CancellationQoSMatrix() {
+        let cells: [(String, DispatchQoS, DispatchQoS)] = [
+            ("DD", .default, .default),
+            ("HD", .userInitiated, .default),
+            ("DH", .default, .userInitiated),
+            ("HH", .userInitiated, .userInitiated)
+        ]
+        let orders = [[0, 1, 3, 2], [1, 2, 0, 3], [2, 3, 1, 0], [3, 0, 2, 1]]
+        for block in 0..<12 {
+            for (position, index) in orders[block % orders.count].enumerated() {
+                let (cell, readerQoS, closerQoS) = cells[index]
+                let stream = LiveHTTPStream(
+                    url: URL(string: "https://station.example/stream")!, headers: [:]
+                )
+                let token = LiveStreamCancellation()
+                token.register(stream)
+                runCancellationControl(
+                    name: "matrix.\(block + 1).\(position + 1).\(cell)",
+                    readerQoS: readerQoS,
+                    closerQoS: closerQoS,
+                    observeThreadQoS: true,
+                    read: { destination in stream.read(into: destination, count: 4) },
+                    cancel: { token.cancel() },
+                    failed: { stream.hasError }
+                )
+            }
+        }
+        print("G0_LIVE_QOS_MATRIX plannedBlocks=12 plannedTrials=48 loopReturned=1")
+    }
+
     private func runCancellationControl(
         name: String,
         readerQoS: DispatchQoS = .default,
+        closerQoS: DispatchQoS = .default,
+        observeThreadQoS: Bool = false,
         read: @escaping @Sendable (UnsafeMutablePointer<UInt8>) -> Int,
         cancel: @escaping @Sendable () -> Void,
         failed: @escaping @Sendable () -> Bool
@@ -156,8 +191,11 @@ final class LiveRetryTests: XCTestCase {
         let cancelled = expectation(description: "\(name) cancel returned")
         let results = ReadResult()
         let reader = DispatchQueue(label: "g0.reader.\(name)", qos: readerQoS)
-        let closer = DispatchQueue(label: "g0.closer.\(name)", qos: .default)
+        let closer = DispatchQueue(label: "g0.closer.\(name)", qos: closerQoS)
         reader.async {
+            if observeThreadQoS {
+                trace.recordQoS("reader", Thread.current.qualityOfService.rawValue)
+            }
             var bytes = [UInt8](repeating: 0, count: 4)
             trace.mark("reader.started")
             started.fulfill()
@@ -176,6 +214,9 @@ final class LiveRetryTests: XCTestCase {
         Thread.sleep(forTimeInterval: 0.05)
         trace.mark("cancel.enqueue")
         closer.async {
+            if observeThreadQoS {
+                trace.recordQoS("closer", Thread.current.qualityOfService.rawValue)
+            }
             trace.mark("cancel.entry")
             cancel()
             trace.mark("cancel.return")
@@ -236,6 +277,14 @@ private final class CancellationTrace: @unchecked Sendable {
     private let origin = DispatchTime.now().uptimeNanoseconds
     private let lock = NSLock()
     private var events: [String: UInt64] = [:]
+    private var observedQoS: [String: Int] = [:]
+
+    // Foundation reports thread QoS, not necessarily transient scheduler boosts.
+    func recordQoS(_ role: String, _ rawValue: Int) {
+        lock.lock()
+        observedQoS[role] = rawValue
+        lock.unlock()
+    }
 
     func mark(_ name: String) {
         let now = DispatchTime.now().uptimeNanoseconds
@@ -254,11 +303,15 @@ private final class CancellationTrace: @unchecked Sendable {
     func emit(_ name: String) {
         lock.lock()
         let snapshot = events
+        let qosSnapshot = observedQoS
         lock.unlock()
         let fields = snapshot.keys.sorted().map { key in
             let ms = (Double(snapshot[key]!) - Double(origin)) / 1_000_000
             return "\(key)Ms=\(ms)"
         }.joined(separator: " ")
-        print("G0_LIVE_CANCEL case=\(name) \(fields)")
+        let qosFields = qosSnapshot.keys.sorted().map { key in
+            "\(key)ThreadQoS=\(qosSnapshot[key]!)"
+        }.joined(separator: " ")
+        print("G0_LIVE_CANCEL case=\(name) \(fields) \(qosFields)")
     }
 }
