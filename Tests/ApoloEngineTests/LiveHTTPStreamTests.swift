@@ -639,6 +639,7 @@ final class LiveHTTPStreamTests: XCTestCase {
         // A bounded observation window, not an assertion of exact
         // avformat_find_stream_info entry inside the public engine.
         try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(trace.value("first.bytes"), G0ProbeFixture.streamInfoWAV.count)
         XCTAssertEqual(engine.state, .loading)
         XCTAssertEqual(engine.currentTrack?.url, first)
         XCTAssertEqual(engine.loadEpoch, firstEpoch)
@@ -667,6 +668,8 @@ final class LiveHTTPStreamTests: XCTestCase {
                 XCTFail("Replacement HTTP prefix was not sent")
                 return
             }
+            try await Task.sleep(for: .milliseconds(250))
+            XCTAssertEqual(trace.value("second.bytes"), G0ProbeFixture.streamInfoWAV.count)
             let firstReturned = await g0Until(seconds: 8) {
                 trace.timestamp("first.load.return") != nil
             }
