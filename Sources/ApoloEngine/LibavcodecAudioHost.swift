@@ -438,10 +438,16 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 self?.diagnostics.emit("renderer.g0WorkerGate epoch=\(plan.epoch) decoded=1")
             }
         }
+        let workerDiagnostics = diagnostics
+        let workerTrace: @Sendable (String) -> Void = { event in
+            let now = DispatchTime.now().uptimeNanoseconds
+            workerDiagnostics.emit("renderer.g0WorkerLifecycle event=\(event) ns=\(now) epoch=\(plan.epoch) serial=\(serial)")
+        }
         workerQueue.asyncAfter(deadline: .now() + plan.delay) { [weak self] in
             let prepared = Self.g0PrepareWorker(
                 plan: plan, rate: rate, boundary: boundary,
-                deadline: deadline, cancellation: cancellation, atGate: atGate
+                deadline: deadline, cancellation: cancellation, atGate: atGate,
+                trace: workerTrace
             )
             // Publication is the only ownership crossing. No subsequent
             // worker access to this decoder/PCM, even on a stale completion.
@@ -502,18 +508,26 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private static func g0PrepareWorker(
         plan: G0QueuePlan, rate: Int32, boundary: Int64,
         deadline: DispatchTime, cancellation: G0WorkerCancellation,
-        atGate: @Sendable () -> Void
+        atGate: @Sendable () -> Void,
+        trace: @Sendable (String) -> Void
     ) -> G0PreparedHandoff? {
         func allowed() -> Bool {
             !cancellation.isCancelled && DispatchTime.now() < deadline
         }
         guard allowed(), plan.url.isFileURL else { return nil }
         let fresh = AudioDecoder()
+        trace("decoder.created")
         fresh.processingSettings = .flat
         fresh.limiterEnabled = false
         fresh.trackGainDB = 0
         var transferred = false
-        defer { if !transferred { fresh.close() } }
+        defer {
+            if !transferred {
+                trace("decoder.close.begin")
+                fresh.close()
+                trace("decoder.close.return")
+            }
+        }
         do {
             let source = try OpenedSource.open(url: plan.url)
             defer { source.close() }
@@ -536,6 +550,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 if replayed == boundary {
                     let parcel = G0PreparedHandoff(decoder: fresh, first: buffer)
                     transferred = true
+                    trace("decoder.transfer")
                     return parcel
                 }
                 replayed += frames
@@ -998,7 +1013,13 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         renderer.stopRequestingMediaData()
         renderer.flush()
         synchronizer.setRate(0, time: .zero)
+#if DEBUG
+        if decoder != nil { g0Trace("reset.decoder.close.begin") }
+#endif
         decoder?.close()
+#if DEBUG
+        if decoder != nil { g0Trace("reset.decoder.close.return") }
+#endif
         decoder = nil
         started = false
         wantsToPlay = false
