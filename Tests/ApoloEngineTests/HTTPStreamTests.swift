@@ -1187,8 +1187,33 @@ final class HTTPStreamTests: XCTestCase {
     }
 
     @MainActor
+    func testG0WorkerHandoffCausalStop44100() async throws {
+        try await runG0QueueHandoff(rate: 44_100, mode: "stop", offHost: true, causalStop: true)
+    }
+
+    @MainActor
+    func testG0WorkerHandoffContendedStop44100A() async throws {
+        try await runG0QueueHandoff(rate: 44_100, mode: "stop", offHost: true, causalStop: true, contentionMs: 100)
+    }
+
+    @MainActor
+    func testG0WorkerHandoffContendedStop44100B() async throws {
+        try await runG0QueueHandoff(rate: 44_100, mode: "stop", offHost: true, causalStop: true, contentionMs: 100)
+    }
+
+    @MainActor
+    func testG0WorkerHandoffContendedStop48000A() async throws {
+        try await runG0QueueHandoff(rate: 48_000, mode: "stop", offHost: true, causalStop: true, contentionMs: 100)
+    }
+
+    @MainActor
+    func testG0WorkerHandoffContendedStop48000B() async throws {
+        try await runG0QueueHandoff(rate: 48_000, mode: "stop", offHost: true, causalStop: true, contentionMs: 100)
+    }
+
+    @MainActor
     private func runG0QueueHandoff(rate: Int, mode: String, offHost: Bool = false,
-                                   lateStop: Bool = false, causalStop: Bool = false) async throws {
+                                   lateStop: Bool = false, causalStop: Bool = false, contentionMs: Int = 0) async throws {
         let original = makeRecoveryFLAC(rate: rate, blocks: 160)
         let totalFrames = 160 * 4096
         let boundary = 2 << 20
@@ -1273,6 +1298,9 @@ final class HTTPStreamTests: XCTestCase {
             diagnostics.setHandler { [weak host] event in
                 events.append(event)
                 guard event == "renderer.g0WorkerGate epoch=401 decoded=1" else { return }
+                if contentionMs > 0 {
+                    events.append("test.g0Timeline event=contention.begin ns=\(DispatchTime.now().uptimeNanoseconds)")
+                }
                 commandQueue.async { [weak host] in
                     guard let host else { return }
                     let snapshotStart = DispatchTime.now().uptimeNanoseconds
@@ -1284,6 +1312,13 @@ final class HTTPStreamTests: XCTestCase {
                     events.append("test.g0Timeline event=causal.command.begin ns=\(start) snapshotStartNs=\(snapshotStart)")
                     host.stop()
                     events.append("test.g0Timeline event=causal.command.return ns=\(DispatchTime.now().uptimeNanoseconds)")
+                }
+                // This diagnostic is delivered on the host queue. Model a
+                // bounded host stall while an independent caller submits Stop.
+                // No worker dependency and no production blocking path.
+                if contentionMs > 0 {
+                    _ = DispatchSemaphore(value: 0).wait(timeout: .now() + .milliseconds(contentionMs))
+                    events.append("test.g0Timeline event=contention.return ns=\(DispatchTime.now().uptimeNanoseconds)")
                 }
             }
         }
@@ -1452,8 +1487,9 @@ final class HTTPStreamTests: XCTestCase {
             XCTAssertFalse(log.contains("test.finished epoch=401"))
             XCTAssertEqual(MockURLProtocol.observedOffsets(), oldOffsets)
             if causalStop {
-                func field(_ event: String, _ key: String) throws -> UInt64 {
-                    let line = try XCTUnwrap(log.first { $0.hasPrefix("renderer.g0Timeline event=\(event) ") })
+                func field(_ event: String, _ key: String,
+                           prefix: String = "renderer.g0Timeline") throws -> UInt64 {
+                    let line = try XCTUnwrap(log.first { $0.hasPrefix("\(prefix) event=\(event) ") })
                     return try XCTUnwrap(line.split(separator: " ").first { $0.hasPrefix("\(key)=") }
                         .flatMap { UInt64($0.dropFirst(key.count + 1)) })
                 }
@@ -1465,7 +1501,49 @@ final class HTTPStreamTests: XCTestCase {
                 XCTAssertLessThanOrEqual(submitted, entry)
                 XCTAssertLessThan(entry, due, "Causal Stop must enter before deadline")
                 XCTAssertNotNil(causal)
-                print("G0_CAUSAL_STOP gateNs=\(gate) submitNs=\(submitted) entryNs=\(entry) dueNs=\(due)")
+                let release = try field("gate.release", "ns", prefix: "test.g0Timeline")
+                let created = try field("decoder.created", "ns", prefix: "renderer.g0WorkerLifecycle")
+                let closeBegin = try field("decoder.close.begin", "ns", prefix: "renderer.g0WorkerLifecycle")
+                let closeReturn = try field("decoder.close.return", "ns", prefix: "renderer.g0WorkerLifecycle")
+                let returned = try field("worker.delivered", "returnedNs")
+                let delivered = try field("worker.delivered", "ns")
+                // The first reset can belong to load, so select the old
+                // decoder close after this Stop's actual host entry.
+                let resetClose = log.filter { $0.hasPrefix("renderer.g0Timeline event=reset.decoder.close.") }
+                func closeTime(_ event: String) throws -> UInt64 {
+                    let times = resetClose.filter { $0.hasPrefix("renderer.g0Timeline event=\(event) ") }
+                        .compactMap { line in
+                            line.split(separator: " ").first { $0.hasPrefix("ns=") }
+                                .flatMap { UInt64($0.dropFirst(3)) }
+                        }.filter { $0 >= entry }
+                    XCTAssertEqual(times.count, 1)
+                    return try XCTUnwrap(times.first)
+                }
+                let oldCloseBegin = try closeTime("reset.decoder.close.begin")
+                let oldCloseReturn = try closeTime("reset.decoder.close.return")
+                XCTAssertLessThanOrEqual(entry, oldCloseBegin)
+                XCTAssertLessThanOrEqual(oldCloseBegin, oldCloseReturn)
+                XCTAssertLessThan(oldCloseReturn, release)
+                XCTAssertLessThanOrEqual(created, gate)
+                XCTAssertLessThanOrEqual(release, closeBegin)
+                XCTAssertLessThanOrEqual(closeBegin, closeReturn)
+                XCTAssertLessThanOrEqual(closeReturn, returned)
+                XCTAssertLessThanOrEqual(returned, delivered)
+                for event in ["decoder.created", "decoder.close.begin", "decoder.close.return"] {
+                    XCTAssertEqual(log.filter { $0.hasPrefix("renderer.g0WorkerLifecycle event=\(event) ") }.count, 1)
+                }
+                XCTAssertFalse(log.contains { $0.hasPrefix("renderer.g0WorkerLifecycle event=decoder.transfer ") })
+                if contentionMs > 0 {
+                    let begin = try field("contention.begin", "ns", prefix: "test.g0Timeline")
+                    let end = try field("contention.return", "ns", prefix: "test.g0Timeline")
+                    XCTAssertLessThanOrEqual(begin, submitted)
+                    XCTAssertLessThan(submitted, end, "Stop must be submitted while host is held")
+                    XCTAssertLessThanOrEqual(end, entry)
+                    XCTAssertGreaterThanOrEqual(Double(end - begin) / 1_000_000, Double(contentionMs))
+                    print("G0_HOST_CONTENTION rate=\(rate) requestedMs=\(contentionMs) beginNs=\(begin) endNs=\(end) submitNs=\(submitted) entryNs=\(entry) dueNs=\(due)")
+                }
+                print("G0_CAUSAL_STOP rate=\(rate) contentionMs=\(contentionMs) gateNs=\(gate) submitNs=\(submitted) entryNs=\(entry) dueNs=\(due)")
+                print("G0_TEARDOWN rate=\(rate) contentionMs=\(contentionMs) oldCloseBeginNs=\(oldCloseBegin) oldCloseReturnNs=\(oldCloseReturn) releaseNs=\(release) workerCloseBeginNs=\(closeBegin) workerCloseReturnNs=\(closeReturn) returnedNs=\(returned) deliveredNs=\(delivered)")
             }
             print("G0_QUEUE_HANDOFF case=\(mode) rate=\(rate) oldFrames=\(after.frames) replacementFrames=\(pcm.snapshot(epoch: replacementEpoch).frames) stale=\(log.filter { $0.hasPrefix("renderer.g0HandoffStale ") }.count) cancelled=\(log.filter { $0.hasPrefix("renderer.g0HandoffCancelled ") }.count) additionalHTTP=\(MockURLProtocol.observedOffsets().count - oldOffsets.count) staleMs=\(staleMs) offHost=\(offHost ? 1 : 0) lateStop=\(lateStop ? 1 : 0) causalStop=\(causalStop ? 1 : 0)")
         }
