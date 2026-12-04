@@ -1,0 +1,149 @@
+name: G0 A2 consumer dependency-only A-B
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/g0-a2-consumer-ab.yml'
+      - 'Tests/ApoloEngineTests/A2ConsumerABTests.swift'
+permissions:
+  contents: read
+concurrency:
+  group: apolo-a2-consumer-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  paired:
+    if: github.head_ref == 'diag/g0-a2-consumer-ab-20261204' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      TEST_RUNNER_APOLO_G0_A2_CONSUMER: '1'
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: '26.6'
+      - name: Verify unchanged engine and prepare shared benign inputs
+        run: |
+          set -euo pipefail
+          test "$(git merge-base HEAD af6a4973144375f6fe39c323dbba383822cbf5a0)" = af6a4973144375f6fe39c323dbba383822cbf5a0
+          git diff --exit-code af6a4973144375f6fe39c323dbba383822cbf5a0 HEAD -- Sources Package.swift
+          xcodebuild -version
+          swift --version
+          if ! command -v ffmpeg >/dev/null; then brew install ffmpeg; fi
+          ffmpeg -version | head -1
+          work="$RUNNER_TEMP/a2-consumer"
+          dest="$work/fixtures"
+          mkdir -p "$dest"
+          for spec in vorbis-mono48:48000:1:libvorbis:ogg vorbis-stereo44:44100:2:libvorbis:ogg flac-stereo48:48000:2:flac:flac aac-stereo44:44100:2:aac:m4a; do
+            IFS=: read -r name rate channels codec ext <<< "$spec"
+            ffmpeg -nostdin -hide_banner -loglevel error -f lavfi -i "sine=frequency=440:sample_rate=$rate:duration=3" -ac "$channels" -c:a "$codec" "$dest/$name.$ext"
+          done
+          base=https://ott.dolby.com/OnDelKits/EC-3_Online_Delivery_Kit_1.6/Test_Signals
+          curl --fail --silent --show-error --proto '=https' --max-time 180 --max-filesize 50000000 "$base/elementary_streams/Audio.zip" -o "$work/ec3.zip"
+          curl --fail --silent --show-error --proto '=https' --max-time 180 --max-filesize 50000000 "$base/muxed_streams/MP4/Content_Creation/Audio.zip" -o "$work/mp4.zip"
+          python3 - "$work" <<'PY'
+          import hashlib, pathlib, sys, zipfile
+          work = pathlib.Path(sys.argv[1])
+          expected = {"ec3":"3cd7f045386b3417e29b3ed314b0c7e09b75d0555349f7ecc70dda064f6ed9b3", "mp4":"823b58ab64777b812f8bee6bc4f876746dbdf80d3c0b1e6c22dfad04f85066ad"}
+          for ext, digest in expected.items():
+              archive = work / (ext + ".zip")
+              assert hashlib.sha256(archive.read_bytes()).hexdigest() == digest
+              names = ["Audio_ID_special_6ch_640kbps_ddp_joc"]
+              if ext == "ec3": names.append("Audio_ID_2ch_128kbps_ddp")
+              with zipfile.ZipFile(archive) as z:
+                  assert len(z.infolist()) == 15 and z.testzip() is None
+                  for name in names:
+                      filename = name + "." + ext
+                      member = z.getinfo("Audio/" + filename)
+                      assert 0 < member.file_size <= 40_000_000
+                      (work / "fixtures" / filename).write_bytes(z.read(member))
+              archive.unlink()
+          files = sorted((work / "fixtures").iterdir())
+          assert len(files) == 7
+          rows = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}" for p in files]
+          pathlib.Path("a2-consumer-inputs.sha256").write_text("\n".join(rows) + "\n")
+          print("\n".join(rows))
+          PY
+      - name: Resolve and test two immutable ApoloFFmpeg pins on the same runner
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/a2-consumer"
+          ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["name"].startswith("iPhone")))')
+          overall=0
+          for arm in a1 a2; do
+            if [ "$arm" = a1 ]; then pin=0760ac161498ced0c63d6057abf52cd3432c5086; else pin=1888b40e32b236b471a87d82595c14e7a9c96287; fi
+            tree="$work/$arm"
+            git worktree add --detach "$tree" HEAD
+            mkdir -p "$tree/Tests/ApoloEngineTests/Fixtures/A2Consumer"
+            cp "$work/fixtures/"* "$tree/Tests/ApoloEngineTests/Fixtures/A2Consumer/"
+            (cd "$tree/Tests/ApoloEngineTests/Fixtures/A2Consumer"; shasum -a 256 -c "$GITHUB_WORKSPACE/a2-consumer-inputs.sha256")
+            python3 - "$tree" "$pin" <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1]) / "Package.swift"
+          s = p.read_text()
+          assert s.count('branch: "apolo-union"') == 1
+          assert s.count("Mosas123/FFmpegBuild") == 1
+          s = s.replace('branch: "apolo-union"', 'revision: "' + sys.argv[2] + '"')
+          s = s.replace("Mosas123/FFmpegBuild", "Mosas123/ApoloFFmpeg").replace('package: "FFmpegBuild"', 'package: "ApoloFFmpeg"')
+          p.write_text(s)
+          PY
+            deps="$work/packages-$arm"
+            (
+              cd "$tree"
+              git diff --exit-code HEAD -- Sources
+              xcodebuild -resolvePackageDependencies -scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID" -clonedSourcePackagesDirPath "$deps"
+              python3 - "$deps" "$pin" <<'PY'
+          import pathlib, subprocess, sys
+          root = pathlib.Path(sys.argv[1]) / "checkouts"
+          matches = [p for p in root.iterdir() if p.name.lower() == "apoloffmpeg"]
+          assert len(matches) == 1, matches
+          got = subprocess.check_output(["git", "-C", str(matches[0]), "rev-parse", "HEAD"], text=True).strip()
+          assert got == sys.argv[2], (got, sys.argv[2])
+          print("A2_CONSUMER_RESOLVED", got)
+          PY
+              xcodebuild test -scheme ApoloEngine -destination "platform=iOS Simulator,id=$ID" -derivedDataPath "$work/derived-$arm" -clonedSourcePackagesDirPath "$deps" -disableAutomaticPackageResolution -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -only-testing:ApoloEngineTests/A2ConsumerABTests
+            ) 2>&1 | tee "$work/$arm.log" || overall=1
+            python3 - "$work/$arm.log" "$GITHUB_WORKSPACE/a2-consumer-$arm.txt" <<'PY'
+          import pathlib, re, sys
+          ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+          rows = [line for raw in pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines() if (line := ansi.sub("", raw)).startswith("A2_CONSUMER ")]
+          pathlib.Path(sys.argv[2]).write_text("\n".join(sorted(rows)) + "\n")
+          print("A2_CONSUMER_ROWS", len(rows))
+          PY
+          done
+          python3 - <<'PY'
+          import pathlib
+          fixtures = {("vorbis-mono48","ogg"),("vorbis-stereo44","ogg"),("flac-stereo48","flac"),("aac-stereo44","m4a"),("Audio_ID_2ch_128kbps_ddp","ec3"),("Audio_ID_special_6ch_640kbps_ddp_joc","ec3"),("Audio_ID_special_6ch_640kbps_ddp_joc","mp4")}
+          expected = {(n,e,p) for n,e in fixtures for p in ("sequential","forward","backward","origin")}
+          arms = []
+          for arm in ("a1","a2"):
+              rows = pathlib.Path(f"a2-consumer-{arm}.txt").read_text().splitlines()
+              data = [dict(field.split("=",1) for field in row.split()[1:]) for row in rows]
+              keys = {(r["name"],r["ext"],r["phase"]) for r in data}
+              assert len(rows) == len(keys) == 28 and keys == expected
+              assert all(r["eof"] == "true" and r["error"] == "none" and int(r["frames"]) > 0 for r in data if r["phase"] == "sequential")
+              arms.append(rows)
+          assert arms[0] == arms[1], "A1/A2 observation mismatch"
+          print("A2_CONSUMER_EQUAL=28/28 sequential=7/7 seek_observations=21/21")
+          PY
+          test "$overall" = 0
+      - name: Cleanup disposable inputs and builds
+        if: always()
+        run: |
+          for arm in a1 a2; do git worktree remove --force "$RUNNER_TEMP/a2-consumer/$arm" || true; done
+          rm -rf -- "$RUNNER_TEMP/a2-consumer"
+      - name: Preserve technical observations only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: a2-consumer-technical-${{ github.run_id }}
+          path: |
+            a2-consumer-inputs.sha256
+            a2-consumer-a1.txt
+            a2-consumer-a2.txt
+          if-no-files-found: warn
+          retention-days: 14
