@@ -583,8 +583,9 @@ final class HTTPStreamTests: XCTestCase {
         let channels: Int
     }
 
-    private func decodeHandoffPCM(_ url: URL) throws -> HandoffPCM {
-        let source = try OpenedSource.open(url: url, sessionConfiguration: makeConfiguration())
+    private func decodeHandoffPCM(_ url: URL, prefetch: Bool = false) throws -> HandoffPCM {
+        let source = try OpenedSource.open(url: url, sessionConfiguration: makeConfiguration(),
+                                           g0EnablePrefetch: prefetch)
         let decoder = AudioDecoder()
         decoder.limiterEnabled = false
         defer { decoder.close(); source.close() }
@@ -2630,6 +2631,149 @@ final class HTTPStreamTests: XCTestCase {
     }
 #endif
 
+#if DEBUG
+    func testG0PrefetchLatency1200() throws {
+        try runG0PrefetchLatency(delayMs: 1200, dwellMs: 1500)
+    }
+
+    func testG0PrefetchLatency1350() throws {
+        try runG0PrefetchLatency(delayMs: 1350, dwellMs: 1500)
+    }
+
+    func testG0PrefetchLatency2687() throws {
+        try runG0PrefetchLatency(delayMs: 2687, dwellMs: 1500)
+    }
+
+    private func runG0PrefetchLatency(delayMs: Int, dwellMs: Int) throws {
+        let window = 1 << 20
+        // Distinct windows and a non-aligned final tail detect wrong offsets.
+        let payload = Data(repeating: 0x11, count: window) +
+            Data(repeating: 0x82, count: window) + Data(repeating: 0x35, count: 4097)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/prefetch-latency"))
+        for enabled in [false, true] {
+            MockURLProtocol.resetFailures()
+            defer { MockURLProtocol.resetFailures() }
+            MockURLProtocol.supportsRange = true
+            MockURLProtocol.payload = payload
+            let gate = G0FiniteRangeGate(offset: window, delayMs: delayMs)
+            MockURLProtocol.armFiniteGate(gate)
+            let stream = HTTPStream(url: url, headers: [:], configuration: makeConfiguration(),
+                                    g0EnablePrefetch: enabled)
+            let first = g0ReadWindow(stream, count: window)
+            XCTAssertEqual(first, Data(payload.prefix(window)))
+            if enabled {
+                XCTAssertTrue(stream.g0PrefetchFields().contains("launches=1 "))
+            }
+            Thread.sleep(forTimeInterval: Double(dwellMs) / 1000)
+            let before = DispatchTime.now().uptimeNanoseconds
+            let second = g0ReadWindow(stream, count: window)
+            let after = DispatchTime.now().uptimeNanoseconds
+            let tail = g0ReadWindow(stream, count: 4097)
+            XCTAssertEqual(second, payload.subdata(in: window..<(2 * window)))
+            XCTAssertEqual(tail, Data(payload.suffix(4097)))
+            XCTAssertEqual(g0ReadWindow(stream, count: 1), Data())
+            XCTAssertFalse(stream.hasError)
+            XCTAssertEqual(MockURLProtocol.observedOffsets(), [0, window, 2 * window])
+            let timeline = gate.snapshot()
+            let start = try XCTUnwrap(timeline.start)
+            let release = try XCTUnwrap(timeline.release)
+            if enabled {
+                XCTAssertLessThan(start, before, "Speculation must begin before demand")
+                XCTAssertTrue(stream.g0PrefetchFields().contains("launches=2 hits=2 fallbacks=0 discards=0"))
+                XCTAssertTrue(stream.g0PrefetchFields().contains("maxPromotedBytes=1048576 pending=0"))
+            } else {
+                XCTAssertGreaterThanOrEqual(start, before)
+            }
+            print("G0_PREFETCH_LATENCY delayMs=\(delayMs) dwellMs=\(dwellMs) candidate=\(enabled ? 1 : 0) waitMs=\(Double(after-before)/1e6) requestStartNs=\(start) responseNs=\(release) demandNs=\(before) bytes=\(payload.count) exact=1 requests=3 \(stream.g0PrefetchFields())")
+        }
+    }
+
+    func testG0PrefetchFailureDoesNotPoisonDemand() throws {
+        let window = 1 << 20
+        let payload = Data(repeating: 0x11, count: window) + Data(repeating: 0x82, count: window)
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = payload
+        MockURLProtocol.configureFailure(offset: window, remaining: 1, status: 400,
+                                          body: Data(repeating: 0xee, count: 2250))
+        defer { MockURLProtocol.resetFailures() }
+        let stream = HTTPStream(url: try XCTUnwrap(URL(string: "https://mock.local/prefetch-error")),
+                                headers: [:], configuration: makeConfiguration(), g0EnablePrefetch: true)
+        XCTAssertEqual(g0ReadWindow(stream, count: window), Data(payload.prefix(window)))
+        XCTAssertEqual(g0ReadWindow(stream, count: window), Data(payload.suffix(window)))
+        XCTAssertFalse(stream.hasError)
+        XCTAssertEqual(MockURLProtocol.observedOffsets(), [0, window, window])
+        XCTAssertEqual(MockURLProtocol.rejectedOffsets(), [window])
+        XCTAssertTrue(stream.g0PrefetchFields().contains("launches=1 hits=0 fallbacks=1 discards=0"))
+        print("G0_PREFETCH_CONTROL case=failed400 exact=1 requests=3 \(stream.g0PrefetchFields())")
+    }
+
+    func testG0PrefetchSeekDiscardsOldWindow() throws {
+        let window = 1 << 20
+        let payload = Data(repeating: 0x11, count: window) +
+            Data(repeating: 0x82, count: window) + Data(repeating: 0x35, count: window)
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = payload
+        let gate = G0FiniteRangeGate(offset: window, delayMs: 1200)
+        MockURLProtocol.armFiniteGate(gate)
+        defer { MockURLProtocol.resetFailures() }
+        let stream = HTTPStream(url: try XCTUnwrap(URL(string: "https://mock.local/prefetch-seek")),
+                                headers: [:], configuration: makeConfiguration(), g0EnablePrefetch: true)
+        XCTAssertEqual(g0ReadWindow(stream, count: window), Data(payload.prefix(window)))
+        let deadline = DispatchTime.now().uptimeNanoseconds + 1_000_000_000
+        while gate.snapshot().start == nil && DispatchTime.now().uptimeNanoseconds < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertNotNil(gate.snapshot().start)
+        XCTAssertEqual(stream.seek(offset: Int64(2 * window), whence: 0), Int64(2 * window))
+        XCTAssertEqual(g0ReadWindow(stream, count: window), Data(payload.suffix(window)))
+        XCTAssertEqual(g0ReadWindow(stream, count: 1), Data())
+        let until = DispatchTime.now().uptimeNanoseconds + 3_000_000_000
+        while gate.snapshot().attempt == nil && DispatchTime.now().uptimeNanoseconds < until {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        let result = gate.snapshot()
+        XCTAssertNotNil(result.attempt)
+        XCTAssertNotNil(result.stop)
+        XCTAssertNil(result.release)
+        XCTAssertFalse(stream.hasError)
+        XCTAssertEqual(MockURLProtocol.observedOffsets(), [0, window, 2 * window])
+        XCTAssertTrue(stream.g0PrefetchFields().contains("launches=1 hits=0 fallbacks=0 discards=1"))
+        print("G0_PREFETCH_CONTROL case=seek exact=1 requests=3 lateAttempt=\(result.attempt ?? 0) delivered=0 \(stream.g0PrefetchFields())")
+    }
+
+    func testG0PrefetchFLACPCMExact() throws {
+        let payload = makeRecoveryFLAC(rate: 48_000, blocks: 160)
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("g0-prefetch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let local = dir.appendingPathComponent("reference.flac")
+        try payload.write(to: local)
+        let reference = try decodeHandoffPCM(local)
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = payload
+        defer { MockURLProtocol.resetFailures() }
+        let url = try XCTUnwrap(URL(string: "https://mock.local/prefetch.flac"))
+        let candidate = try decodeHandoffPCM(url, prefetch: true)
+        XCTAssertEqual(reference.frames, 655_360)
+        XCTAssertEqual(candidate.frames, reference.frames)
+        XCTAssertEqual(candidate.rate, reference.rate)
+        XCTAssertEqual(candidate.channels, reference.channels)
+        XCTAssertEqual(candidate.bytes, reference.bytes)
+        print("G0_PREFETCH_CONTROL case=flac rate=48000 frames=\(candidate.frames) pcmExact=1 offsets=\(MockURLProtocol.observedOffsets())")
+    }
+
+    private func g0ReadWindow(_ stream: HTTPStream, count: Int) -> Data {
+        var buffer = [UInt8](repeating: 0, count: count)
+        let n = buffer.withUnsafeMutableBufferPointer {
+            stream.read(into: $0.baseAddress!, count: $0.count)
+        }
+        XCTAssertGreaterThanOrEqual(n, 0)
+        XCTAssertLessThanOrEqual(n, count)
+        return Data(buffer.prefix(max(0, min(n, count))))
+    }
+#endif
+
     private func makeConfiguration() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [MockURLProtocol.self]
@@ -2794,13 +2938,14 @@ private final class DiagnosticEvents: @unchecked Sendable {
 // URLProtocol.startLoading; stopLoading can independently mark cancellation.
 private final class G0FiniteRangeGate: @unchecked Sendable {
     let offset: Int
+    let delayMs: Int
     private let lock = NSLock()
     private var start: UInt64?
     private var release: UInt64?
     private var stop: UInt64?
     private var attempt: UInt64?
 
-    init(offset: Int) { self.offset = offset }
+    init(offset: Int, delayMs: Int = 3000) { self.offset = offset; self.delayMs = delayMs }
 
     func claim(_ requested: Int) -> Bool {
         lock.lock()
@@ -2978,7 +3123,7 @@ private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
             gateLock.lock()
             activeGate = gate
             gateLock.unlock()
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .seconds(3)) { [self, gate, response, body] in
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(gate.delayMs)) { [self, gate, response, body] in
                 guard gate.beginDelivery() else { return }
                 client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
                 client?.urlProtocol(self, didLoad: body)
