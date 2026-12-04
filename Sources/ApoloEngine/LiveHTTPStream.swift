@@ -64,6 +64,14 @@ final class LiveHTTPStream: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         g0EmitSessionLifecycle("invalidated", error: error)
     }
 
+    // Diagnostic snapshot: callers must discard these temporary strong references
+    // before closing the stream, keeping only weak observations.
+    func g0SessionObjects() -> (URLSession?, URLSessionDataTask?) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (session, task)
+    }
+
     func g0EnableWaitTrace(gate: DispatchSemaphore) {
         buffer.g0EnableWaitTrace(gate: gate)
     }
@@ -146,7 +154,12 @@ final class LiveHTTPStream: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         connection?.invalidateAndCancel()
     }
 
-    deinit { close() }
+    deinit {
+        close()
+        #if DEBUG
+        g0EmitSessionLifecycle("stream.deinit", error: nil)
+        #endif
+    }
 
     func urlSession(
         _ session: URLSession,
