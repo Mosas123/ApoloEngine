@@ -2595,7 +2595,7 @@ final class HTTPStreamTests: XCTestCase {
             let attemptedNs = try XCTUnwrap(state.attempt)
             XCTAssertNil(state.release, "Cancelled response must never be delivered")
             XCTAssertGreaterThanOrEqual(stopNs, command)
-            XCTAssertLessThanOrEqual(stopNs - command, 1_000_000_000)
+            XCTAssertLessThanOrEqual(Double(stopNs) - Double(command), 1_000_000_000)
             XCTAssertGreaterThan(attemptedNs, stopNs)
             XCTAssertEqual(old.frames, atCommand.frames, "No old PCM after cancel intent")
             XCTAssertEqual(old.bytes, atCommand.bytes)
@@ -2614,7 +2614,7 @@ final class HTTPStreamTests: XCTestCase {
                 $0.hasPrefix("ns=")
             }.flatMap { UInt64($0.dropFirst(3)) })
             XCTAssertGreaterThanOrEqual(effectiveNs, command)
-            XCTAssertLessThanOrEqual(effectiveNs - command, 1_000_000_000)
+            XCTAssertLessThanOrEqual(Double(effectiveNs) - Double(command), 1_000_000_000)
             print("G0_FINITE_CANCEL mode=\(mode) commandNs=\(command) stopNs=\(stopNs) effectiveNs=\(effectiveNs) delayedAttemptNs=\(attemptedNs) oldDelta=\(old.frames-atCommand.frames) delivered=0")
         }
         let report = native.snapshot()
