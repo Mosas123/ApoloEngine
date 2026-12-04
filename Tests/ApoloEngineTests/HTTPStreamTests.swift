@@ -2360,6 +2360,167 @@ final class HTTPStreamTests: XCTestCase {
         return (pcm, nil, false)
     }
 
+#if DEBUG
+    @MainActor
+    func testG0FiniteInFlightRangeNormal() async throws {
+        try await runG0FiniteInFlightRange(mode: "normal")
+    }
+
+    @MainActor
+    func testG0FiniteInFlightRangeStop() async throws {
+        try await runG0FiniteInFlightRange(mode: "stop")
+    }
+
+    @MainActor
+    func testG0FiniteInFlightRangeReplacement() async throws {
+        try await runG0FiniteInFlightRange(mode: "replace")
+    }
+
+    @MainActor
+    private func runG0FiniteInFlightRange(mode: String) async throws {
+        let rate = 48_000
+        let epoch: UInt64 = 901
+        let nextEpoch: UInt64 = 902
+        let boundary = 2 << 20
+        let original = makeRecoveryFLAC(rate: rate, blocks: 160)
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("g0-finite-inflight-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let local = dir.appendingPathComponent("original.flac")
+        let replacement = dir.appendingPathComponent("replacement.wav")
+        try original.write(to: local)
+        try makeWAV(sampleRate: rate, seconds: 0.25, variableSignal: true).write(to: replacement)
+        let reference = try decodeHandoffPCM(local)
+        let nextReference = try decodeHandoffPCM(replacement)
+        XCTAssertEqual(reference.frames, 655_360)
+        XCTAssertEqual(nextReference.frames, 12_000)
+        XCTAssertEqual(reference.rate, rate)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/inflight.flac"))
+        MockURLProtocol.resetFailures()
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        defer { MockURLProtocol.resetFailures() }
+        let events = DiagnosticEvents()
+        let pcm = G0QueuePCMRecorder(rate: Int32(rate))
+        let diagnostics = AudioDiagnostics()
+        diagnostics.setHandler { event in
+            events.append(event)
+            if event.hasPrefix("http.range ") {
+                events.append("test.range ns=\(DispatchTime.now().uptimeNanoseconds) \(event)")
+            }
+        }
+        let host = LibavcodecAudioHost(
+            onState: { state, e in
+                events.append("test.state epoch=\(e) state=\(state)")
+                events.append("test.stateTime ns=\(DispatchTime.now().uptimeNanoseconds) epoch=\(e) state=\(state)")
+            },
+            onTime: { _, _ in }, onTrackChange: { _, _ in },
+            diagnostics: diagnostics
+        )
+        let native = G0NativeResourceLedger.shared
+        guard native.begin() else { XCTFail("Overlapping native capture"); return }
+        var idle = false
+        let gate = G0FiniteRangeGate(offset: boundary)
+        defer {
+            if !idle { host.stop() }
+            diagnostics.setHandler(nil)
+            for event in events.snapshot() where event.hasPrefix("test.") ||
+                event.hasPrefix("renderer.firstPCM ") || event.hasPrefix("renderer.g0Timeline ") ||
+                event.hasPrefix("renderer.g0Handoff") {
+                print("G0_FINITE_INFLIGHT_TRACE mode=\(mode) \(event)")
+            }
+            let g = gate.snapshot()
+            print("G0_FINITE_INFLIGHT_EXIT mode=\(mode) idle=\(idle ? 1 : 0) startNs=\(g.start ?? 0) releaseNs=\(g.release ?? 0) stopLoadingNs=\(g.stop ?? 0) offsets=\(MockURLProtocol.observedOffsets()) \(native.snapshot().fields)")
+            native.end()
+        }
+        let source = try OpenedSource.open(url: url, sessionConfiguration: makeConfiguration(), diagnostics: diagnostics)
+        XCTAssertTrue(MockURLProtocol.observedOffsets().allSatisfy { $0 < boundary })
+        let nextSource: OpenedSource? = mode == "replace" ? try OpenedSource.open(url: replacement) : nil
+        // Existing DEBUG observer only: epoch zero cannot match either host epoch.
+        host.volume = 0
+        host.configure(equalizer: .flat, limiterEnabled: false, trackGainDB: 0)
+        host.g0ArmQueueHandoff(url: local, epoch: 0, delay: 0) { buffer, e in
+            pcm.append(buffer, epoch: e)
+        }
+        MockURLProtocol.armFiniteGate(gate)
+        host.load(source: source, epoch: epoch)
+        func waitUntil(_ seconds: Double, _ predicate: () -> Bool) async throws -> Bool {
+            let start = DispatchTime.now().uptimeNanoseconds
+            while !predicate() && DispatchTime.now().uptimeNanoseconds - start < UInt64(seconds * 1_000_000_000) {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            return predicate()
+        }
+        guard try await waitUntil(20, { gate.snapshot().start != nil }) else {
+            XCTFail("Incremental range not reached"); return
+        }
+        let arrived = try XCTUnwrap(gate.snapshot().start)
+        XCTAssertTrue(events.snapshot().contains { $0.hasPrefix("renderer.firstPCM epoch=901 ") })
+        let command = DispatchTime.now().uptimeNanoseconds
+        XCTAssertNil(gate.snapshot().release, "Command must be submitted while request is retained")
+        switch mode {
+        case "stop": host.stop()
+        case "replace": host.load(source: try XCTUnwrap(nextSource), epoch: nextEpoch)
+        default: break
+        }
+        let returned = DispatchTime.now().uptimeNanoseconds
+        events.append("test.command mode=\(mode) beginNs=\(command) returnNs=\(returned) requestStartNs=\(arrived)")
+        let atCommand = pcm.snapshot(epoch: epoch)
+        XCTAssertGreaterThan(atCommand.frames, 0)
+        XCTAssertLessThan(atCommand.frames, reference.frames)
+        let terminal = mode == "stop" ? "test.state epoch=901 state=idle" :
+            (mode == "replace" ? "test.state epoch=902 state=finished" : "test.state epoch=901 state=finished")
+        guard try await waitUntil(25, { events.snapshot().contains(terminal) }) else {
+            XCTFail("Missing terminal state \(terminal)"); return
+        }
+        let old = pcm.snapshot(epoch: epoch)
+        XCTAssertEqual(old.bad, 0)
+        XCTAssertTrue(reference.bytes.prefix(old.bytes.count).elementsEqual(old.bytes))
+        if mode == "normal" {
+            XCTAssertEqual(old.frames, reference.frames)
+            XCTAssertEqual(old.bytes, reference.bytes)
+        } else if mode == "replace" {
+            let next = pcm.snapshot(epoch: nextEpoch)
+            XCTAssertEqual(next.bad, 0)
+            XCTAssertEqual(next.frames, nextReference.frames)
+            XCTAssertEqual(next.bytes, nextReference.bytes)
+        }
+        if mode != "stop" {
+            host.stop()
+            let idleEvent = "test.state epoch=\(mode == "replace" ? nextEpoch : epoch) state=idle"
+            guard try await waitUntil(5, { events.snapshot().contains(idleEvent) }) else {
+                XCTFail("Cleanup did not reach idle"); return
+            }
+        }
+        idle = true
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(pcm.snapshot(epoch: epoch).frames, old.frames)
+        let log = events.snapshot()
+        XCTAssertFalse(log.contains { $0.hasPrefix("test.state ") && $0.contains("state=failed") })
+        XCTAssertFalse(log.contains { $0.hasPrefix("renderer.g0HandoffAccepted ") })
+        XCTAssertEqual(log.filter { $0 == terminal }.count, 1)
+        let state = gate.snapshot()
+        if let released = state.release {
+            XCTAssertGreaterThanOrEqual(released, command)
+        }
+        if mode == "normal" {
+            XCTAssertNotNil(state.release)
+            XCTAssertEqual(MockURLProtocol.observedOffsets().filter { $0 == boundary }.count, 1)
+        }
+        let report = native.snapshot()
+        XCTAssertEqual(report.duplicates, 0)
+        XCTAssertEqual(report.unmatched, 0)
+        for kind in G0NativeResourceLedger.Kind.allCases {
+            let count = report.count(kind)
+            XCTAssertEqual(count.acquired, count.released, "\(kind)")
+            XCTAssertTrue(count.live.isEmpty, "\(kind)")
+        }
+        // Post-submit old PCM is observational, not a claim of cancellation success.
+        print("G0_FINITE_INFLIGHT mode=\(mode) requestStartNs=\(arrived) commandNs=\(command) commandReturnNs=\(returned) releaseNs=\(state.release ?? 0) stopLoadingNs=\(state.stop ?? 0) commandSnapshotFrames=\(atCommand.frames) finalOldFrames=\(old.frames) nextFrames=\(pcm.snapshot(epoch: nextEpoch).frames) exactPrefix=1 idle=1 \(report.fields)")
+    }
+#endif
+
     private func makeConfiguration() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [MockURLProtocol.self]
@@ -2520,7 +2681,47 @@ private final class DiagnosticEvents: @unchecked Sendable {
     }
 }
 
-private final class MockURLProtocol: URLProtocol {
+// One retained finite range per test. A delayed callback does not block
+// URLProtocol.startLoading; stopLoading can independently mark cancellation.
+private final class G0FiniteRangeGate: @unchecked Sendable {
+    let offset: Int
+    private let lock = NSLock()
+    private var start: UInt64?
+    private var release: UInt64?
+    private var stop: UInt64?
+
+    init(offset: Int) { self.offset = offset }
+
+    func claim(_ requested: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard requested == offset, start == nil else { return false }
+        start = DispatchTime.now().uptimeNanoseconds
+        return true
+    }
+
+    func beginDelivery() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard stop == nil, release == nil else { return false }
+        release = DispatchTime.now().uptimeNanoseconds
+        return true
+    }
+
+    func didStop() {
+        lock.lock()
+        if stop == nil { stop = DispatchTime.now().uptimeNanoseconds }
+        lock.unlock()
+    }
+
+    func snapshot() -> (start: UInt64?, release: UInt64?, stop: UInt64?) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (start, release, stop)
+    }
+}
+
+private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var payload = Data()
     nonisolated(unsafe) static var supportsRange = true
     private static let failureLock = NSLock()
@@ -2531,6 +2732,15 @@ private final class MockURLProtocol: URLProtocol {
     nonisolated(unsafe) private static var failureAtOrAfter = false
     nonisolated(unsafe) private static var rejectedRequestOffsets: [Int] = []
     nonisolated(unsafe) private static var requestOffsets: [Int] = []
+    nonisolated(unsafe) private static var finiteGate: G0FiniteRangeGate?
+    private let gateLock = NSLock()
+    private var activeGate: G0FiniteRangeGate?
+
+    static func armFiniteGate(_ gate: G0FiniteRangeGate) {
+        failureLock.lock()
+        finiteGate = gate
+        failureLock.unlock()
+    }
 
     static func resetFailures() {
         failureLock.lock()
@@ -2541,6 +2751,7 @@ private final class MockURLProtocol: URLProtocol {
         failureAtOrAfter = false
         rejectedRequestOffsets = []
         requestOffsets = []
+        finiteGate = nil
         failureLock.unlock()
     }
 
@@ -2602,6 +2813,7 @@ private final class MockURLProtocol: URLProtocol {
         }
         let injectedStatus = Self.failureStatus
         let injectedBody = Self.failureBody
+        let candidateGate = Self.finiteGate
         Self.failureLock.unlock()
 
         if shouldFail {
@@ -2651,6 +2863,18 @@ private final class MockURLProtocol: URLProtocol {
             client?.urlProtocol(self, didFailWithError: URLError(.badURL))
             return
         }
+        if let gate = candidateGate, gate.claim(requestedOffset) {
+            gateLock.lock()
+            activeGate = gate
+            gateLock.unlock()
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .seconds(3)) { [self, gate, response, body] in
+                guard gate.beginDelivery() else { return }
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: body)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            return
+        }
         client?.urlProtocol(
             self,
             didReceive: response,
@@ -2660,7 +2884,12 @@ private final class MockURLProtocol: URLProtocol {
         client?.urlProtocolDidFinishLoading(self)
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        gateLock.lock()
+        let gate = activeGate
+        gateLock.unlock()
+        gate?.didStop()
+    }
 
     private static func parseRange(
         _ header: String,
