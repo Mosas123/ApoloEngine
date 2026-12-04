@@ -1715,6 +1715,20 @@ final class HTTPStreamTests: XCTestCase {
                             $0.contains("epoch=\(epoch) ")
                         }
                         XCTAssertEqual(signals.count, 1)
+                        let trace = events.snapshot()
+                        let wake = try XCTUnwrap(trace.first {
+                            $0.hasPrefix("renderer.g0WorkerLifecycle event=gate.wait.signaled ") &&
+                            $0.contains("epoch=\(epoch) ")
+                        })
+                        XCTAssertGreaterThanOrEqual(try ns(wake, key: "ns"), gateSignal)
+                        XCTAssertTrue(trace.contains {
+                            $0.hasPrefix("renderer.g0WorkerLifecycle event=gate.cancelledOrExpired ") &&
+                            $0.contains("epoch=\(epoch) ")
+                        })
+                        XCTAssertFalse(trace.contains {
+                            $0.hasPrefix("renderer.g0WorkerLifecycle event=gate.wait.timedOut ") &&
+                            $0.contains("epoch=\(epoch) ")
+                        }, "A gate timeout is not a successful controlled release")
                         if callbackDriven {
                             XCTAssertLessThan(gateSignal, holdEnd, "Callback must release independently of the observer hold")
                         } else {
