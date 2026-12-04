@@ -1241,6 +1241,51 @@ final class HTTPStreamTests: XCTestCase {
         try await runG0QueueHandoff(rate: 48_000, mode: "recover", offHost: true, deferPrefix: true)
     }
 
+    func testG0FiniteSessionInvalidationAfterReadAndFailure() throws {
+        let url = try XCTUnwrap(URL(string: "https://mock.local/session-lifecycle"))
+        for status in [206, 400, 503] {
+            MockURLProtocol.resetFailures()
+            defer { MockURLProtocol.resetFailures() }
+            MockURLProtocol.supportsRange = true
+            MockURLProtocol.payload = Data([1, 2, 3, 4, 5, 6, 7, 8])
+            if status != 206 {
+                MockURLProtocol.configureFailure(offset: 0, remaining: 100, status: status,
+                                                  body: Data(repeating: 0xee, count: 2250))
+            }
+            let invalidated = expectation(description: "finite \(status) session invalidated")
+            invalidated.assertForOverFulfill = true
+            let delegate = G0FiniteSessionDelegate(invalidated: invalidated)
+            var stream: HTTPStream? = HTTPStream(url: url, headers: [:],
+                                                 configuration: makeConfiguration(),
+                                                 g0SessionDelegate: delegate)
+            weak var observedStream = stream
+            var bytes = [UInt8](repeating: 0, count: 4)
+            let count = bytes.withUnsafeMutableBufferPointer {
+                stream!.read(into: $0.baseAddress!, count: $0.count)
+            }
+            XCTAssertEqual(count, status == 206 ? 4 : 0)
+            XCTAssertEqual(stream?.hasError, status != 206)
+            XCTAssertEqual(bytes, status == 206 ? [1, 2, 3, 4] : [0, 0, 0, 0])
+            let requests = status == 503 ? 3 : 1
+            XCTAssertEqual(MockURLProtocol.observedOffsets(), Array(repeating: 0, count: requests))
+            XCTAssertEqual(delegate.snapshot().count, 0)
+            let releaseNs = DispatchTime.now().uptimeNanoseconds
+            stream = nil
+            XCTAssertNil(observedStream)
+            wait(for: [invalidated], timeout: 5)
+            let result = delegate.snapshot()
+            XCTAssertEqual(result.count, 1)
+            XCTAssertNil(result.errorCode)
+            let callbackNs = try XCTUnwrap(result.ns)
+            XCTAssertGreaterThanOrEqual(callbackNs, releaseNs)
+            if callbackNs >= releaseNs {
+                XCTAssertLessThanOrEqual(callbackNs - releaseNs, 5_000_000_000)
+            }
+            XCTAssertEqual(MockURLProtocol.observedOffsets(), Array(repeating: 0, count: requests))
+            print("G0_FINITE_SESSION status=\(status) requests=\(requests) bytes=\(count) invalidations=\(result.count) releaseNs=\(releaseNs) invalidatedNs=\(callbackNs) weakAlive=\(observedStream == nil ? 0 : 1)")
+        }
+    }
+
     func testG0NativeFailedLocalOpenThenRecovery() throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("g0-failed-local-\(UUID().uuidString)", isDirectory: true)
@@ -2632,3 +2677,34 @@ private final class MockURLProtocol: URLProtocol {
         return lower..<upper
     }
 }
+
+
+#if DEBUG
+private final class G0FiniteSessionDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let invalidated: XCTestExpectation
+    private var count = 0
+    private var ns: UInt64?
+    private var errorCode: Int?
+
+    init(invalidated: XCTestExpectation) {
+        self.invalidated = invalidated
+    }
+
+    func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        count += 1
+        ns = now
+        errorCode = (error as NSError?)?.code
+        lock.unlock()
+        invalidated.fulfill()
+    }
+
+    func snapshot() -> (count: Int, ns: UInt64?, errorCode: Int?) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (count, ns, errorCode)
+    }
+}
+#endif
