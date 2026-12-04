@@ -107,6 +107,9 @@ final class OpenedSource: @unchecked Sendable {
                 throw ApoloError.openFailed(code: openCode)
             }
 
+#if DEBUG
+            G0NativeResourceLedger.shared.acquire(.format, UInt(bitPattern: context))
+#endif
             do {
                 let probeStarted = DispatchTime.now().uptimeNanoseconds
                 let info = try buildInfo(context)
@@ -126,7 +129,13 @@ final class OpenedSource: @unchecked Sendable {
                 )
             } catch {
                 var closing: UnsafeMutablePointer<AVFormatContext>? = context
+#if DEBUG
+                let g0Key = closing.map { UInt(bitPattern: $0) }
+#endif
                 avformat_close_input(&closing)
+#if DEBUG
+                if let g0Key, closing == nil { G0NativeResourceLedger.shared.release(.format, g0Key) }
+#endif
                 transport.close()
                 throw error
             }
@@ -158,6 +167,9 @@ final class OpenedSource: @unchecked Sendable {
             throw ApoloError.openFailed(code: openCode)
         }
 
+#if DEBUG
+        G0NativeResourceLedger.shared.acquire(.format, UInt(bitPattern: context))
+#endif
         do {
             let probeStarted = DispatchTime.now().uptimeNanoseconds
             let info = try buildInfo(context)
@@ -172,7 +184,13 @@ final class OpenedSource: @unchecked Sendable {
             )
         } catch {
             var closing: UnsafeMutablePointer<AVFormatContext>? = context
+#if DEBUG
+            let g0Key = closing.map { UInt(bitPattern: $0) }
+#endif
             avformat_close_input(&closing)
+#if DEBUG
+            if let g0Key, closing == nil { G0NativeResourceLedger.shared.release(.format, g0Key) }
+#endif
             throw error
         }
     }
@@ -192,7 +210,13 @@ final class OpenedSource: @unchecked Sendable {
 
     func close() {
         if formatContext != nil {
+#if DEBUG
+            let g0Key = formatContext.map { UInt(bitPattern: $0) }
+#endif
             avformat_close_input(&formatContext)
+#if DEBUG
+            if let g0Key, formatContext == nil { G0NativeResourceLedger.shared.release(.format, g0Key) }
+#endif
         }
         transport?.close()
         transport = nil

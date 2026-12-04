@@ -1241,6 +1241,96 @@ final class HTTPStreamTests: XCTestCase {
         try await runG0QueueHandoff(rate: 48_000, mode: "recover", offHost: true, deferPrefix: true)
     }
 
+    func testG0NativeOwnershipTransferAndSeek() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("g0-native-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let local = dir.appendingPathComponent("fixture.wav")
+        try makeWAV(sampleRate: 48_000, seconds: 2, variableSignal: true).write(to: local)
+        let native = G0NativeResourceLedger.shared
+        guard native.begin() else { XCTFail("Overlapping native capture"); return }
+        defer { native.end() }
+
+        func check(_ stage: String, _ kind: G0NativeResourceLedger.Kind,
+                   acquired: Int, released: Int, live: Int) {
+            let report = native.snapshot()
+            let count = report.count(kind)
+            XCTAssertEqual(count.acquired, acquired, "\(stage) \(kind) acquired")
+            XCTAssertEqual(count.released, released, "\(stage) \(kind) released")
+            XCTAssertEqual(count.live.count, live, "\(stage) \(kind) live")
+            XCTAssertEqual(report.duplicates, 0)
+            XCTAssertEqual(report.unmatched, 0)
+        }
+
+        // A source that was only probed must close without a decoder.
+        let probe = try OpenedSource.open(url: local)
+        check("probe", .format, acquired: 1, released: 0, live: 1)
+        probe.close()
+        probe.close()
+        check("probeClose", .format, acquired: 1, released: 1, live: 0)
+
+        // Adoption moves ownership, not an additional format acquisition.
+        let source = try OpenedSource.open(url: local)
+        let decoder = AudioDecoder()
+        defer { decoder.close(); source.close() }
+        try decoder.adopt(source)
+        source.close()
+        check("adopt", .format, acquired: 2, released: 1, live: 1)
+        check("adopt", .codec, acquired: 1, released: 0, live: 1)
+        XCTAssertNotNil(try decoder.readNextBuffer())
+        check("firstRead", .resampler, acquired: 1, released: 0, live: 1)
+        try decoder.seek(to: 0.5)
+        check("seek", .resampler, acquired: 1, released: 1, live: 0)
+        XCTAssertNotNil(try decoder.readNextBuffer())
+        check("readAfterSeek", .resampler, acquired: 2, released: 1, live: 1)
+        decoder.close()
+        decoder.close()
+
+        for kind in G0NativeResourceLedger.Kind.allCases {
+            let expected: Int
+            switch kind {
+            case .format, .resampler: expected = 2
+            case .codec, .packet, .frame: expected = 1
+            case .avio, .avioBuffer, .streamRetain: expected = 0
+            }
+            check("close", kind, acquired: expected, released: expected, live: 0)
+        }
+        print("G0_NATIVE_TRANSFER_SEEK \(native.snapshot().fields)")
+    }
+
+    func testG0NativeLedgerNegativeControls() {
+        let ledger = G0NativeResourceLedger()
+        ledger.acquire(.codec, 1) // disabled capture does not record anything
+        XCTAssertEqual(ledger.snapshot().count(.codec).acquired, 0)
+        XCTAssertTrue(ledger.begin())
+        XCTAssertFalse(ledger.begin())
+        ledger.acquire(.codec, 1)
+        ledger.acquire(.codec, 1)
+        ledger.acquire(.frame, 1) // namespaces are independent
+        ledger.release(.codec, 2)
+        let held = ledger.snapshot()
+        XCTAssertEqual(held.duplicates, 1)
+        XCTAssertEqual(held.unmatched, 1)
+        XCTAssertEqual(held.count(.codec).live.count, 1)
+        XCTAssertEqual(held.count(.frame).live.count, 1)
+        ledger.release(.codec, 1)
+        ledger.release(.frame, 1)
+        ledger.release(.frame, 1)
+        let done = ledger.snapshot()
+        XCTAssertEqual(done.count(.codec).acquired, 1)
+        XCTAssertEqual(done.count(.codec).released, 1)
+        XCTAssertTrue(done.count(.codec).live.isEmpty)
+        XCTAssertTrue(done.count(.frame).live.isEmpty)
+        XCTAssertEqual(done.unmatched, 2)
+        ledger.end()
+        XCTAssertTrue(ledger.begin())
+        XCTAssertEqual(ledger.snapshot().duplicates, 0)
+        XCTAssertEqual(ledger.snapshot().unmatched, 0)
+        XCTAssertEqual(ledger.snapshot().count(.codec).acquired, 0)
+        ledger.end()
+    }
+
     @MainActor
     func testG0PersistentHostEpochs44100() async throws {
         try await runG0PersistentHostEpochs(rate: 44_100)
@@ -1297,12 +1387,12 @@ final class HTTPStreamTests: XCTestCase {
             diagnostics: diagnostics
         )
         let cancelEpoch: UInt64 = 702
-        let replacementEpoch: UInt64 = 703
         // The gate notification runs on the host queue. Stop only enqueues
         // work; no synchronous wait or expensive observer work in this handler.
         diagnostics.setHandler { [weak host] event in
             events.append(event)
-            if event == "renderer.g0WorkerGate epoch=702 decoded=1" {
+            if event == "renderer.g0WorkerGate epoch=702 decoded=1" ||
+                event == "renderer.g0WorkerGate epoch=712 decoded=1" {
                 host?.stop()
             }
         }
@@ -1359,100 +1449,131 @@ final class HTTPStreamTests: XCTestCase {
             pcm.discard(epoch: epoch)
         }
 
-        sample("baseline")
-        for epoch in [UInt64(701), cancelEpoch, 704] {
-            let cancelling = epoch == cancelEpoch
-            // Preopen replacement outside the deadline-critical path.
-            let replacementSource = cancelling ? try OpenedSource.open(url: replacement) : nil
-            MockURLProtocol.resetFailures()
-            let source = try OpenedSource.open(url: url, sessionConfiguration: makeConfiguration())
-            XCTAssertTrue(MockURLProtocol.observedOffsets().allSatisfy { $0 < boundary })
-            MockURLProtocol.configureFailure(offset: boundary, remaining: 5, status: 400,
-                                              body: Data(repeating: 0xee, count: 2250), atOrAfter: true)
-            let life = LibavcodecAudioHost.G0LifetimeProbe()
-            let gate = cancelling ? DispatchSemaphore(value: 0) : nil
-            defer { gate?.signal() }
-            host.g0ArmQueueHandoff(url: local, epoch: epoch, delay: 0, offHost: true,
-                                   workerGate: gate, lifetime: life) { buffer, e in
-                pcm.append(buffer, epoch: e)
+        let native = G0NativeResourceLedger.shared
+        guard native.begin() else {
+            XCTFail("Another native ledger capture is active")
+            return
+        }
+        defer { native.end() }
+        func assertNative(_ stage: String, decoders: Int, transports: Int) {
+            let report = native.snapshot()
+            XCTAssertEqual(report.duplicates, 0)
+            XCTAssertEqual(report.unmatched, 0)
+            for kind in G0NativeResourceLedger.Kind.allCases {
+                let count = report.count(kind)
+                let isTransport = kind == .avio || kind == .avioBuffer || kind == .streamRetain
+                let expected = isTransport ? transports : decoders
+                XCTAssertEqual(count.acquired, expected, "\(stage) \(kind) acquired")
+                XCTAssertEqual(count.released, expected, "\(stage) \(kind) released")
+                XCTAssertTrue(count.live.isEmpty, "\(stage) \(kind) live handles")
             }
-            stopped = false
-            host.load(source: source, epoch: epoch)
-            let pending = try await require("renderer.g0HandoffPending epoch=\(epoch) ", seconds: 20)
-            XCTAssertTrue(pending.contains("endFrame=520192 "))
-            let offsets = MockURLProtocol.observedOffsets()
-            XCTAssertEqual(MockURLProtocol.rejectedOffsets(), [boundary])
-            if cancelling {
-                _ = try await require("renderer.g0WorkerGate epoch=\(epoch) decoded=1", seconds: 3)
-                _ = try await require("test.state epoch=\(epoch) state=idle", seconds: 2.5)
-                let due = try await require("renderer.g0Timeline event=deadline.scheduled ",
-                                            contains: "epoch=\(epoch) ", seconds: 1)
-                let stop = try await require("renderer.g0Timeline event=stop.entry ",
-                                             contains: "epoch=\(epoch) ", seconds: 1)
-                let gateDelivered = try await require("renderer.g0Timeline event=gate.delivered ",
-                                                      contains: "epoch=\(epoch) ", seconds: 1)
-                let submitted = try ns(stop, key: "submittedNs")
-                let entry = try ns(stop, key: "ns")
-                XCTAssertLessThanOrEqual(try ns(gateDelivered, key: "ns"), submitted)
-                XCTAssertLessThanOrEqual(submitted, entry)
-                XCTAssertLessThan(entry, try ns(due, key: "dueNs"))
-                XCTAssertFalse(events.snapshot().contains {
-                    $0.hasPrefix("renderer.g0HandoffStale epoch=\(epoch) ")
-                })
-                // Begin the replacement while the cancelled worker still owns
-                // its decoder. Only then release the worker and require stale.
-                host.load(source: try XCTUnwrap(replacementSource), epoch: replacementEpoch)
-                _ = try await require("renderer.firstPCM epoch=\(replacementEpoch) ", seconds: 2.5)
-                XCTAssertFalse(events.snapshot().contains {
-                    $0.hasPrefix("renderer.g0HandoffStale epoch=\(epoch) ")
-                })
-                gate?.signal()
-                _ = try await require("renderer.g0HandoffStale epoch=\(epoch) currentEpoch=\(replacementEpoch)",
-                                      seconds: 5)
-                // Old deadline must execute as a no-op with the new epoch.
-                let oldDeadline = try await require("renderer.g0Timeline event=deadline.entry ",
-                                                    contains: "planEpoch=\(epoch)", seconds: 5)
-                XCTAssertTrue(oldDeadline.contains("epoch=\(replacementEpoch) "))
-                XCTAssertTrue(oldDeadline.contains("pending=0 "))
-                _ = try await require("test.state epoch=\(replacementEpoch) state=finished", seconds: 5)
-                host.stop()
-                _ = try await require("test.state epoch=\(replacementEpoch) state=idle", seconds: 5)
-                stopped = true
-                XCTAssertEqual(MockURLProtocol.observedOffsets(), offsets)
+            print("G0_NATIVE_BALANCE rate=\(rate) stage=\(stage) \(report.fields)")
+        }
+        assertNative("baseline", decoders: 0, transports: 0)
+        sample("baseline")
+        // Two full recover/cancel/recover sequences per host. Epochs never
+        // repeat; fixtures and PCM observer are reused and records discarded.
+        for round in 0..<2 {
+            let offset = UInt64(round * 10)
+            for epoch in [UInt64(701) + offset, cancelEpoch + offset, 704 + offset] {
+                let cancelling = epoch == cancelEpoch + offset
+                let replacementEpoch = UInt64(703) + offset
+                // Preopen replacement outside the deadline-critical path.
+                let replacementSource = cancelling ? try OpenedSource.open(url: replacement) : nil
+                MockURLProtocol.resetFailures()
+                let source = try OpenedSource.open(url: url, sessionConfiguration: makeConfiguration())
+                XCTAssertTrue(MockURLProtocol.observedOffsets().allSatisfy { $0 < boundary })
+                MockURLProtocol.configureFailure(offset: boundary, remaining: 5, status: 400,
+                                                  body: Data(repeating: 0xee, count: 2250), atOrAfter: true)
+                let life = LibavcodecAudioHost.G0LifetimeProbe()
+                let gate = cancelling ? DispatchSemaphore(value: 0) : nil
+                defer { gate?.signal() }
+                host.g0ArmQueueHandoff(url: local, epoch: epoch, delay: 0, offHost: true,
+                                       workerGate: gate, lifetime: life) { buffer, e in
+                    pcm.append(buffer, epoch: e)
+                }
+                stopped = false
+                host.load(source: source, epoch: epoch)
+                let pending = try await require("renderer.g0HandoffPending epoch=\(epoch) ", seconds: 20)
+                XCTAssertTrue(pending.contains("endFrame=520192 "))
+                let offsets = MockURLProtocol.observedOffsets()
                 XCTAssertEqual(MockURLProtocol.rejectedOffsets(), [boundary])
-                finishRecord(epoch, expected: Data(reference.bytes.prefix(520_192 * 8)), frames: 520_192)
-                finishRecord(replacementEpoch, expected: replacementReference.bytes,
-                             frames: replacementReference.frames)
-                try await verifyLifetime(life, expected: 7, epoch: epoch)
-                print("G0_PERSISTENT_CYCLE rate=\(rate) epoch=\(epoch) cancelled=1 staleEpoch=\(replacementEpoch) oldFrames=520192 replacementFrames=\(replacementReference.frames) additionalHTTP=0")
-                sample("idle703")
-            } else {
-                let accepted = try await require("renderer.g0HandoffAccepted epoch=\(epoch) ", seconds: 5)
-                XCTAssertTrue(accepted.contains("boundary=520192 replayed=520192"))
-                XCTAssertTrue(accepted.contains("worker=1"))
-                let margin = try XCTUnwrap(accepted.split(separator: " ")
-                    .first { $0.hasPrefix("remainingAtEnqueue=") }
-                    .flatMap { Double($0.dropFirst("remainingAtEnqueue=".count)) })
-                XCTAssertGreaterThan(margin, 0)
-                _ = try await require("test.state epoch=\(epoch) state=finished", seconds: 12)
-                host.stop()
-                _ = try await require("test.state epoch=\(epoch) state=idle", seconds: 5)
-                stopped = true
-                XCTAssertEqual(MockURLProtocol.observedOffsets(), offsets)
-                XCTAssertEqual(MockURLProtocol.rejectedOffsets(), [boundary])
-                XCTAssertEqual(pcm.snapshot(epoch: epoch).buffers, 160)
-                finishRecord(epoch, expected: reference.bytes, frames: reference.frames)
-                try await verifyLifetime(life, expected: 15, epoch: epoch)
-                print("G0_PERSISTENT_CYCLE rate=\(rate) epoch=\(epoch) accepted=1 frames=655360 additionalHTTP=0 remaining=\(margin)")
-                sample("idle\(epoch)")
+                if cancelling {
+                    _ = try await require("renderer.g0WorkerGate epoch=\(epoch) decoded=1", seconds: 3)
+                    _ = try await require("test.state epoch=\(epoch) state=idle", seconds: 2.5)
+                    let due = try await require("renderer.g0Timeline event=deadline.scheduled ",
+                                                contains: "epoch=\(epoch) ", seconds: 1)
+                    let stop = try await require("renderer.g0Timeline event=stop.entry ",
+                                                 contains: "epoch=\(epoch) ", seconds: 1)
+                    let gateDelivered = try await require("renderer.g0Timeline event=gate.delivered ",
+                                                          contains: "epoch=\(epoch) ", seconds: 1)
+                    let submitted = try ns(stop, key: "submittedNs")
+                    let entry = try ns(stop, key: "ns")
+                    XCTAssertLessThanOrEqual(try ns(gateDelivered, key: "ns"), submitted)
+                    XCTAssertLessThanOrEqual(submitted, entry)
+                    XCTAssertLessThan(entry, try ns(due, key: "dueNs"))
+                    XCTAssertFalse(events.snapshot().contains {
+                        $0.hasPrefix("renderer.g0HandoffStale epoch=\(epoch) ")
+                    })
+                    // Begin the replacement while the cancelled worker still owns
+                    // its decoder. Only then release the worker and require stale.
+                    host.load(source: try XCTUnwrap(replacementSource), epoch: replacementEpoch)
+                    _ = try await require("renderer.firstPCM epoch=\(replacementEpoch) ", seconds: 2.5)
+                    XCTAssertFalse(events.snapshot().contains {
+                        $0.hasPrefix("renderer.g0HandoffStale epoch=\(epoch) ")
+                    })
+                    gate?.signal()
+                    _ = try await require("renderer.g0HandoffStale epoch=\(epoch) currentEpoch=\(replacementEpoch)",
+                                          seconds: 5)
+                    // Old deadline must execute as a no-op with the new epoch.
+                    let oldDeadline = try await require("renderer.g0Timeline event=deadline.entry ",
+                                                        contains: "planEpoch=\(epoch)", seconds: 5)
+                    XCTAssertTrue(oldDeadline.contains("epoch=\(replacementEpoch) "))
+                    XCTAssertTrue(oldDeadline.contains("pending=0 "))
+                    _ = try await require("test.state epoch=\(replacementEpoch) state=finished", seconds: 5)
+                    host.stop()
+                    _ = try await require("test.state epoch=\(replacementEpoch) state=idle", seconds: 5)
+                    stopped = true
+                    XCTAssertEqual(MockURLProtocol.observedOffsets(), offsets)
+                    XCTAssertEqual(MockURLProtocol.rejectedOffsets(), [boundary])
+                    finishRecord(epoch, expected: Data(reference.bytes.prefix(520_192 * 8)), frames: 520_192)
+                    finishRecord(replacementEpoch, expected: replacementReference.bytes,
+                                 frames: replacementReference.frames)
+                    try await verifyLifetime(life, expected: 7, epoch: epoch)
+                    print("G0_PERSISTENT_CYCLE rate=\(rate) epoch=\(epoch) cancelled=1 staleEpoch=\(replacementEpoch) oldFrames=520192 replacementFrames=\(replacementReference.frames) additionalHTTP=0")
+                    assertNative("idle\(replacementEpoch)", decoders: round * 7 + 5, transports: round * 3 + 2)
+                    sample("idle\(replacementEpoch)")
+                } else {
+                    let accepted = try await require("renderer.g0HandoffAccepted epoch=\(epoch) ", seconds: 5)
+                    XCTAssertTrue(accepted.contains("boundary=520192 replayed=520192"))
+                    XCTAssertTrue(accepted.contains("worker=1"))
+                    let margin = try XCTUnwrap(accepted.split(separator: " ")
+                        .first { $0.hasPrefix("remainingAtEnqueue=") }
+                        .flatMap { Double($0.dropFirst("remainingAtEnqueue=".count)) })
+                    XCTAssertGreaterThan(margin, 0)
+                    _ = try await require("test.state epoch=\(epoch) state=finished", seconds: 12)
+                    host.stop()
+                    _ = try await require("test.state epoch=\(epoch) state=idle", seconds: 5)
+                    stopped = true
+                    XCTAssertEqual(MockURLProtocol.observedOffsets(), offsets)
+                    XCTAssertEqual(MockURLProtocol.rejectedOffsets(), [boundary])
+                    XCTAssertEqual(pcm.snapshot(epoch: epoch).buffers, 160)
+                    finishRecord(epoch, expected: reference.bytes, frames: reference.frames)
+                    try await verifyLifetime(life, expected: 15, epoch: epoch)
+                    print("G0_PERSISTENT_CYCLE rate=\(rate) epoch=\(epoch) accepted=1 frames=655360 additionalHTTP=0 remaining=\(margin)")
+                    let first = epoch == 701 + offset
+                    assertNative("idle\(epoch)", decoders: round * 7 + (first ? 2 : 7),
+                                 transports: round * 3 + (first ? 1 : 3))
+                    sample("idle\(epoch)")
+                }
             }
         }
         let log = events.snapshot()
-        let expectedEpochs: [UInt64] = [701, 702, 703, 704]
+        let expectedEpochs: [UInt64] = [701, 702, 703, 704, 711, 712, 713, 714]
         for epoch in expectedEpochs {
             XCTAssertEqual(log.filter { $0.hasPrefix("renderer.firstPCM epoch=\(epoch) ") }.count, 1)
             let finished = log.filter { $0 == "test.state epoch=\(epoch) state=finished" }.count
-            XCTAssertEqual(finished, epoch == cancelEpoch ? 0 : 1)
+            XCTAssertEqual(finished, epoch == cancelEpoch || epoch == cancelEpoch + 10 ? 0 : 1)
             XCTAssertEqual(log.filter { $0 == "test.state epoch=\(epoch) state=idle" }.count, 1)
             // Discarded records must remain absent despite subsequent epochs.
             let late = pcm.snapshot(epoch: epoch)
@@ -1468,12 +1589,12 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertTrue(pcm.recordedEpochs().isEmpty, "No late or unexpected PCM epochs")
         XCTAssertFalse(log.contains { $0.hasPrefix("test.track ") || $0.contains(" state=failed") })
         XCTAssertFalse(log.contains { $0.hasPrefix("renderer.autoFlush ") })
-        XCTAssertEqual(log.filter { $0.hasPrefix("renderer.g0HandoffAccepted ") }.count, 2)
-        XCTAssertEqual(log.filter { $0.hasPrefix("renderer.g0HandoffCancelled ") }.count, 1)
-        XCTAssertEqual(log.filter { $0.hasPrefix("renderer.g0HandoffStale ") }.count, 1)
+        XCTAssertEqual(log.filter { $0.hasPrefix("renderer.g0HandoffAccepted ") }.count, 4)
+        XCTAssertEqual(log.filter { $0.hasPrefix("renderer.g0HandoffCancelled ") }.count, 2)
+        XCTAssertEqual(log.filter { $0.hasPrefix("renderer.g0HandoffStale ") }.count, 2)
         XCTAssertFalse(log.contains { $0.hasPrefix("renderer.g0HandoffRejected ") ||
                                       $0.hasPrefix("renderer.g0WorkerDeadline ") })
-        print("G0_PERSISTENT_SUMMARY rate=\(rate) epochs=4 recoveries=2 cancelled=1 stale=1 replacement=1")
+        print("G0_PERSISTENT_SUMMARY rate=\(rate) epochs=8 recoveries=4 cancelled=2 stale=2 replacement=2")
     }
 
     @MainActor
