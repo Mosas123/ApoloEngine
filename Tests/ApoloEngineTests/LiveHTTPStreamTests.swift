@@ -214,6 +214,28 @@ final class LiveHTTPStreamTests: XCTestCase {
         XCTAssertTrue(stream.hasError)
     }
 
+#if DEBUG
+    private func assertNativeLiveBalance(_ native: G0NativeResourceLedger,
+                                         stage: String, format: Int, decoder: Int) {
+        let report = native.snapshot()
+        XCTAssertEqual(report.duplicates, 0)
+        XCTAssertEqual(report.unmatched, 0)
+        for kind in G0NativeResourceLedger.Kind.allCases {
+            let expected: Int
+            switch kind {
+            case .format: expected = format
+            case .avio, .avioBuffer, .streamRetain: expected = 1
+            default: expected = decoder
+            }
+            let c = report.count(kind)
+            XCTAssertEqual(c.acquired, expected, "\(stage) \(kind) acquired")
+            XCTAssertEqual(c.released, expected, "\(stage) \(kind) released")
+            XCTAssertTrue(c.live.isEmpty, "\(stage) \(kind) live")
+        }
+        print("G0_NATIVE_LIVE stage=\(stage) \(report.fields)")
+    }
+#endif
+
     // Real FFmpeg AVIO, but deterministic URLProtocol rather than external TCP.
     // The fixture never finishes or sends a transport error on its own.
     @MainActor
@@ -229,6 +251,11 @@ final class LiveHTTPStreamTests: XCTestCase {
     @MainActor
     private func runG0StalledAVIO(prefix: Bool) {
         let name = prefix ? "prefix" : "empty"
+#if DEBUG
+        let native = G0NativeResourceLedger.shared
+        guard native.begin() else { XCTFail("Overlapping native capture"); return }
+        defer { native.end() }
+#endif
         let trace = G0LiveAVIOTrace()
         defer { trace.emit(name) }
         let response = expectation(description: "\(name) HTTP response")
@@ -311,6 +338,9 @@ final class LiveHTTPStreamTests: XCTestCase {
         XCTAssertEqual(trace.value("avioError"), -5)
         XCTAssertEqual(trace.value("streamFailed"), 0)
         XCTAssertEqual(trace.value("contextNil"), 1)
+#if DEBUG
+        assertNativeLiveBalance(native, stage: "avio.\(name)", format: 0, decoder: 0)
+#endif
         for endpoint in ["cancel.return", "read.return", "teardown.return", "wait.return"] {
             guard let elapsed = trace.seconds(from: "cancel.entry", to: endpoint) else {
                 XCTFail("Missing \(endpoint)")
@@ -404,6 +434,11 @@ final class LiveHTTPStreamTests: XCTestCase {
 
     @MainActor
     private func runG0StalledProbe(mode: String, preCancelled: Bool) throws {
+#if DEBUG
+        let native = G0NativeResourceLedger.shared
+        guard native.begin() else { XCTFail("Overlapping native capture"); return }
+        defer { native.end() }
+#endif
         let trace = G0LiveAVIOTrace()
         defer { trace.emit(mode, marker: "G0_LIVE_PROBE") }
         let fixtureReady = preCancelled ? nil : expectation(description: "\(mode) mock response sent")
@@ -500,8 +535,22 @@ final class LiveHTTPStreamTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(seconds, 0, endpoint)
             XCTAssertLessThan(seconds, 8, endpoint)
         }
-        // OpenedSource's error return occurs after its error-path transport
-        // close. This is not an independent count of allocations/deallocations.
+#if DEBUG
+        assertNativeLiveBalance(native, stage: "probe.\(mode)", format: 1, decoder: 0)
+#endif
+        // Cancellation can finish its owner before URLProtocol.stopLoading.
+        // Observe separately; do not equate this with URLSession invalidation
+        // completion. The pre-cancelled control must never issue a request.
+        if !preCancelled {
+            let start = DispatchTime.now().uptimeNanoseconds
+            while trace.timestamp("fixture.stopLoading") == nil &&
+                    DispatchTime.now().uptimeNanoseconds - start < 5_000_000_000 {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            XCTAssertEqual(trace.value("stopLoadingCount"), 1)
+        } else {
+            XCTAssertNil(trace.timestamp("fixture.stopLoading"))
+        }
     }
 
     // The two paths separate the raw libavformat result from OpenedSource's
@@ -520,6 +569,11 @@ final class LiveHTTPStreamTests: XCTestCase {
     @MainActor
     private func runG0StalledStreamInfo(direct: Bool) throws {
         let name = direct ? "direct" : "openedSource"
+#if DEBUG
+        let native = G0NativeResourceLedger.shared
+        guard native.begin() else { XCTFail("Overlapping native capture"); return }
+        defer { native.end() }
+#endif
         let trace = G0LiveAVIOTrace()
         defer { trace.emit(name, marker: "G0_LIVE_STREAMINFO") }
         let fixtureReady = expectation(description: "\(name) HTTP payload sent")
@@ -675,6 +729,10 @@ final class LiveHTTPStreamTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(seconds, 0, endpoint)
             XCTAssertLessThan(seconds, 8, endpoint)
         }
+#if DEBUG
+        // Direct FFmpeg allocation belongs to the test fixture, not Apolo.
+        assertNativeLiveBalance(native, stage: "streamInfo.\(name)", format: direct ? 0 : 1, decoder: 0)
+#endif
         // The direct pre-call marker and the integrated successful-open
         // diagnostic delimit stages, not the exact NSCondition wait entry.
     }
@@ -892,6 +950,11 @@ final class LiveHTTPStreamTests: XCTestCase {
     // Probe readiness must be observed before cancellation, not assumed.
     @MainActor
     func testG0CancelActiveLiveDecoderAfterExactPCM() async throws {
+#if DEBUG
+        let native = G0NativeResourceLedger.shared
+        guard native.begin() else { XCTFail("Overlapping native capture"); return }
+        defer { native.end() }
+#endif
         let trace = G0LiveAVIOTrace()
         defer { trace.emit("decoder", marker: "G0_LIVE_ACTIVE") }
         let station = try G0EpochLoopbackStation(
@@ -1038,6 +1101,9 @@ final class LiveHTTPStreamTests: XCTestCase {
         XCTAssertNil(trace.value("unexpectedError"))
         XCTAssertNil(trace.value("setupError"))
         XCTAssertEqual(trace.value("postCloseNil"), 1)
+#if DEBUG
+        assertNativeLiveBalance(native, stage: "active.decoder", format: 1, decoder: 1)
+#endif
         XCTAssertEqual(trace.value("requests"), 1)
         XCTAssertEqual(trace.value("first.bytes"), G0ProbeFixture.activeWAV.count)
         XCTAssertEqual(trace.value("first.chunks"), 40)
