@@ -1459,6 +1459,12 @@ final class HTTPStreamTests: XCTestCase {
         // The gate notification runs on the host queue. Stop only enqueues
         // work; no synchronous wait or expensive observer work in this handler.
         diagnostics.setHandler { [weak host] event in
+            // Timestamp receipt before appending the original event. The
+            // observer can be delayed even after this diagnostic is emitted.
+            if event.hasPrefix("renderer.firstPCM ") ||
+                event.hasPrefix("renderer.g0HandoffStale ") {
+                events.append("test.g0Persistent event=receipt ns=\(DispatchTime.now().uptimeNanoseconds) marker=\(event)")
+            }
             events.append(event)
             if event == "renderer.g0WorkerGate epoch=702 decoded=1" ||
                 event == "renderer.g0WorkerGate epoch=712 decoded=1" {
@@ -1471,7 +1477,8 @@ final class HTTPStreamTests: XCTestCase {
             diagnostics.setHandler(nil)
             for line in events.snapshot() where line.hasPrefix("renderer.g0Timeline ") ||
                 line.hasPrefix("renderer.g0Worker") || line.hasPrefix("renderer.g0Handoff") ||
-                line.hasPrefix("test.state ") || line.hasPrefix("test.track ") {
+                line.hasPrefix("test.state ") || line.hasPrefix("test.track ") ||
+                line.hasPrefix("test.g0Persistent ") {
                 print("G0_PERSISTENT_TRACE rate=\(rate) \(line)")
             }
         }
@@ -1480,11 +1487,31 @@ final class HTTPStreamTests: XCTestCase {
 
         func require(_ prefix: String, contains: String? = nil, seconds: Double) async throws -> String {
             let start = DispatchTime.now().uptimeNanoseconds
+            let limit = UInt64(seconds * 1_000_000_000)
+            let instrument = prefix.hasPrefix("renderer.firstPCM ") || prefix.hasPrefix("renderer.g0HandoffStale ")
+            if instrument {
+                events.append("test.g0Persistent event=wait.begin ns=\(start) limitNs=\(limit) marker=\(prefix)")
+            }
+            var previous = start
+            var largestGap: UInt64 = 0
             while true {
-                if let found = events.snapshot().first(where: { line in
+                let now = DispatchTime.now().uptimeNanoseconds
+                largestGap = max(largestGap, now - previous)
+                previous = now
+                let found = events.snapshot().first(where: { line in
                     line.hasPrefix(prefix) && (contains.map { marker in line.contains(marker) } ?? true)
-                }) { return found }
-                if DispatchTime.now().uptimeNanoseconds - start >= UInt64(seconds * 1_000_000_000) {
+                })
+                let checked = DispatchTime.now().uptimeNanoseconds
+                if let found {
+                    if instrument {
+                        events.append("test.g0Persistent event=wait.found ns=\(checked) elapsedNs=\(checked-start) maxPollGapNs=\(largestGap) marker=\(prefix)")
+                    }
+                    return found
+                }
+                if checked - start >= limit {
+                    if instrument {
+                        events.append("test.g0Persistent event=wait.timeout ns=\(checked) elapsedNs=\(checked-start) maxPollGapNs=\(largestGap) marker=\(prefix)")
+                    }
                     XCTFail("Missing persistent-host event: \(prefix) \(contains ?? "")")
                     throw ApoloError.playbackUnavailable
                 }
@@ -1523,7 +1550,12 @@ final class HTTPStreamTests: XCTestCase {
             XCTFail("Another native ledger capture is active")
             return
         }
-        defer { native.end() }
+        defer {
+            // Preserve the partial balance even if an earlier assertion
+            // aborts the sequence. This is not an idle-balance assertion.
+            print("G0_NATIVE_EXIT rate=\(rate) stopped=\(stopped ? 1 : 0) \(native.snapshot().fields)")
+            native.end()
+        }
         func assertNative(_ stage: String, decoders: Int, transports: Int) {
             let report = native.snapshot()
             XCTAssertEqual(report.duplicates, 0)
@@ -1556,7 +1588,13 @@ final class HTTPStreamTests: XCTestCase {
                                                   body: Data(repeating: 0xee, count: 2250), atOrAfter: true)
                 let life = LibavcodecAudioHost.G0LifetimeProbe()
                 let gate = cancelling ? DispatchSemaphore(value: 0) : nil
-                defer { gate?.signal() }
+                defer {
+                    if let gate {
+                        events.append("test.g0Persistent event=gate.cleanupSignal.begin ns=\(DispatchTime.now().uptimeNanoseconds) epoch=\(epoch)")
+                        gate.signal()
+                        events.append("test.g0Persistent event=gate.cleanupSignal.return ns=\(DispatchTime.now().uptimeNanoseconds) epoch=\(epoch)")
+                    }
+                }
                 host.g0ArmQueueHandoff(url: local, epoch: epoch, delay: 0, offHost: true,
                                        workerGate: gate, lifetime: life) { buffer, e in
                     pcm.append(buffer, epoch: e)
@@ -1586,14 +1624,38 @@ final class HTTPStreamTests: XCTestCase {
                     })
                     // Begin the replacement while the cancelled worker still owns
                     // its decoder. Only then release the worker and require stale.
+                    events.append("test.g0Persistent event=replacement.load.submit ns=\(DispatchTime.now().uptimeNanoseconds) epoch=\(replacementEpoch)")
                     host.load(source: try XCTUnwrap(replacementSource), epoch: replacementEpoch)
                     _ = try await require("renderer.firstPCM epoch=\(replacementEpoch) ", seconds: 2.5)
                     XCTAssertFalse(events.snapshot().contains {
                         $0.hasPrefix("renderer.g0HandoffStale epoch=\(epoch) ")
                     })
+                    let gateSignal = DispatchTime.now().uptimeNanoseconds
+                    events.append("test.g0Persistent event=gate.signal.begin ns=\(gateSignal) epoch=\(epoch)")
                     gate?.signal()
-                    _ = try await require("renderer.g0HandoffStale epoch=\(epoch) currentEpoch=\(replacementEpoch)",
-                                          seconds: 5)
+                    events.append("test.g0Persistent event=gate.signal.return ns=\(DispatchTime.now().uptimeNanoseconds) epoch=\(epoch)")
+                    let staleMarker = "renderer.g0HandoffStale epoch=\(epoch) currentEpoch=\(replacementEpoch)"
+                    var withinOriginalWait = true
+                    do {
+                        _ = try await require(staleMarker, seconds: 5)
+                    } catch ApoloError.playbackUnavailable {
+                        // The original 5-second wait has ALREADY failed via
+                        // XCTFail. A bounded forensic tail allows us to finish
+                        // PCM/ownership checks; it cannot turn the test green.
+                        withinOriginalWait = false
+                        _ = try await require(staleMarker, seconds: 15)
+                    }
+                    let receipt = try XCTUnwrap(events.snapshot().first {
+                        $0.hasPrefix("test.g0Persistent event=receipt ") &&
+                        $0.hasSuffix("marker=\(staleMarker)")
+                    })
+                    let staleNs = try ns(receipt, key: "ns")
+                    XCTAssertGreaterThanOrEqual(staleNs, gateSignal)
+                    if staleNs >= gateSignal {
+                        XCTAssertLessThanOrEqual(staleNs - gateSignal, 5_000_000_000,
+                                                 "Actual stale receipt exceeded the original 5-second budget")
+                    }
+                    print("G0_PERSISTENT_GATE rate=\(rate) epoch=\(epoch) signalNs=\(gateSignal) staleNs=\(staleNs) originalWait=\(withinOriginalWait ? 1 : 0)")
                     // Old deadline must execute as a no-op with the new epoch.
                     let oldDeadline = try await require("renderer.g0Timeline event=deadline.entry ",
                                                         contains: "planEpoch=\(epoch)", seconds: 5)
