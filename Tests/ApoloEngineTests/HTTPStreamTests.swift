@@ -2377,7 +2377,78 @@ final class HTTPStreamTests: XCTestCase {
     }
 
     @MainActor
-    private func runG0FiniteInFlightRange(mode: String) async throws {
+    func testG0FiniteCancellationNormal() async throws {
+        try await runG0FiniteInFlightRange(mode: "normal", candidate: true)
+    }
+
+    @MainActor
+    func testG0FiniteCancellationStop() async throws {
+        try await runG0FiniteInFlightRange(mode: "stop", candidate: true)
+    }
+
+    @MainActor
+    func testG0FiniteCancellationReplacement() async throws {
+        try await runG0FiniteInFlightRange(mode: "replace", candidate: true)
+    }
+
+    func testG0FiniteCancellationBeforeRead() {
+        let token = G0FiniteCancellation()
+        token.cancel()
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = Data([1, 2, 3, 4])
+        let stream = HTTPStream(url: URL(string: "https://mock.local/pre-cancel")!,
+                                headers: [:], configuration: makeConfiguration(),
+                                g0Cancellation: token)
+        var bytes = [UInt8](repeating: 0xee, count: 4)
+        XCTAssertEqual(bytes.withUnsafeMutableBufferPointer {
+            stream.read(into: $0.baseAddress!, count: $0.count)
+        }, 0)
+        XCTAssertEqual(bytes, [0xee, 0xee, 0xee, 0xee])
+        XCTAssertTrue(stream.hasError)
+        XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+        print("G0_FINITE_CANCEL_CONTROL case=preRead requests=\(MockURLProtocol.observedOffsets().count) error=\(stream.hasError)")
+    }
+
+    func testG0FiniteCancellationAfterCacheFill() {
+        let token = G0FiniteCancellation()
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = Data([1, 2, 3, 4, 5, 6, 7, 8])
+        let stream = HTTPStream(url: URL(string: "https://mock.local/cached-cancel")!,
+                                headers: [:], configuration: makeConfiguration(),
+                                g0Cancellation: token)
+        var bytes = [UInt8](repeating: 0xee, count: 4)
+        XCTAssertEqual(bytes.withUnsafeMutableBufferPointer {
+            stream.read(into: $0.baseAddress!, count: $0.count)
+        }, 4)
+        XCTAssertEqual(bytes, [1, 2, 3, 4])
+        token.cancel()
+        token.cancel()
+        bytes = [UInt8](repeating: 0xee, count: 4)
+        XCTAssertEqual(bytes.withUnsafeMutableBufferPointer {
+            stream.read(into: $0.baseAddress!, count: $0.count)
+        }, 0)
+        XCTAssertEqual(bytes, [0xee, 0xee, 0xee, 0xee])
+        XCTAssertTrue(stream.hasError)
+        XCTAssertEqual(MockURLProtocol.observedOffsets(), [0])
+        print("G0_FINITE_CANCEL_CONTROL case=cached requests=\(MockURLProtocol.observedOffsets().count) error=\(stream.hasError)")
+    }
+
+    func testG0FiniteCancellationBeforeTaskRegistration() {
+        let token = G0FiniteCancellation()
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = Data([1, 2, 3, 4])
+        let session = URLSession(configuration: makeConfiguration())
+        defer { session.invalidateAndCancel() }
+        let task = session.dataTask(with: URL(string: "https://mock.local/pre-register")!)
+        token.cancel()
+        XCTAssertFalse(token.start(task))
+        XCTAssertTrue(token.isCancelled)
+        XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+        print("G0_FINITE_CANCEL_CONTROL case=preRegister accepted=0 requests=\(MockURLProtocol.observedOffsets().count)")
+    }
+
+    @MainActor
+    private func runG0FiniteInFlightRange(mode: String, candidate: Bool = false) async throws {
         let rate = 48_000
         let epoch: UInt64 = 901
         let nextEpoch: UInt64 = 902
@@ -2422,19 +2493,21 @@ final class HTTPStreamTests: XCTestCase {
         guard native.begin() else { XCTFail("Overlapping native capture"); return }
         var idle = false
         let gate = G0FiniteRangeGate(offset: boundary)
+        let token = candidate ? G0FiniteCancellation() : nil
         defer {
-            if !idle { host.stop() }
+            if !idle { token?.cancel(); host.stop() }
             diagnostics.setHandler(nil)
             for event in events.snapshot() where event.hasPrefix("test.") ||
                 event.hasPrefix("renderer.firstPCM ") || event.hasPrefix("renderer.g0Timeline ") ||
-                event.hasPrefix("renderer.g0Handoff") {
-                print("G0_FINITE_INFLIGHT_TRACE mode=\(mode) \(event)")
+                event.hasPrefix("renderer.g0Handoff") || event.hasPrefix("renderer.g0FiniteCancelled ") {
+                print("G0_FINITE_INFLIGHT_TRACE mode=\(mode) candidate=\(candidate ? 1 : 0) \(event)")
             }
             let g = gate.snapshot()
-            print("G0_FINITE_INFLIGHT_EXIT mode=\(mode) idle=\(idle ? 1 : 0) startNs=\(g.start ?? 0) releaseNs=\(g.release ?? 0) stopLoadingNs=\(g.stop ?? 0) offsets=\(MockURLProtocol.observedOffsets()) \(native.snapshot().fields)")
+            print("G0_FINITE_INFLIGHT_EXIT mode=\(mode) candidate=\(candidate ? 1 : 0) idle=\(idle ? 1 : 0) startNs=\(g.start ?? 0) releaseNs=\(g.release ?? 0) stopLoadingNs=\(g.stop ?? 0) offsets=\(MockURLProtocol.observedOffsets()) \(native.snapshot().fields)")
             native.end()
         }
-        let source = try OpenedSource.open(url: url, sessionConfiguration: makeConfiguration(), diagnostics: diagnostics)
+        let source = try OpenedSource.open(url: url, sessionConfiguration: makeConfiguration(),
+                                           diagnostics: diagnostics, g0FiniteCancellation: token)
         XCTAssertTrue(MockURLProtocol.observedOffsets().allSatisfy { $0 < boundary })
         let nextSource: OpenedSource? = mode == "replace" ? try OpenedSource.open(url: replacement) : nil
         // Existing DEBUG observer only: epoch zero cannot match either host epoch.
@@ -2443,6 +2516,7 @@ final class HTTPStreamTests: XCTestCase {
         host.g0ArmQueueHandoff(url: local, epoch: 0, delay: 0) { buffer, e in
             pcm.append(buffer, epoch: e)
         }
+        if let token { host.g0ObserveFiniteCancellation(token, epoch: epoch) }
         MockURLProtocol.armFiniteGate(gate)
         host.load(source: source, epoch: epoch)
         func waitUntil(_ seconds: Double, _ predicate: () -> Bool) async throws -> Bool {
@@ -2457,8 +2531,10 @@ final class HTTPStreamTests: XCTestCase {
         }
         let arrived = try XCTUnwrap(gate.snapshot().start)
         XCTAssertTrue(events.snapshot().contains { $0.hasPrefix("renderer.firstPCM epoch=901 ") })
+        let beforeCancel = candidate ? pcm.snapshot(epoch: epoch) : nil
         let command = DispatchTime.now().uptimeNanoseconds
         XCTAssertNil(gate.snapshot().release, "Command must be submitted while request is retained")
+        if mode != "normal" { token?.cancel() }
         switch mode {
         case "stop": host.stop()
         case "replace": host.load(source: try XCTUnwrap(nextSource), epoch: nextEpoch)
@@ -2466,7 +2542,7 @@ final class HTTPStreamTests: XCTestCase {
         }
         let returned = DispatchTime.now().uptimeNanoseconds
         events.append("test.command mode=\(mode) beginNs=\(command) returnNs=\(returned) requestStartNs=\(arrived)")
-        let atCommand = pcm.snapshot(epoch: epoch)
+        let atCommand = beforeCancel ?? pcm.snapshot(epoch: epoch)
         XCTAssertGreaterThan(atCommand.frames, 0)
         XCTAssertLessThan(atCommand.frames, reference.frames)
         let terminal = mode == "stop" ? "test.state epoch=901 state=idle" :
@@ -2495,6 +2571,12 @@ final class HTTPStreamTests: XCTestCase {
         }
         idle = true
         try await Task.sleep(for: .milliseconds(100))
+        if candidate && mode != "normal" {
+            // Require the original delayed delivery callback to run and be
+            // rejected, rather than declaring success merely on early idle.
+            let attempted = try await waitUntil(5, { gate.snapshot().attempt != nil })
+            XCTAssertTrue(attempted, "Delayed delivery must actually be attempted")
+        }
         XCTAssertEqual(pcm.snapshot(epoch: epoch).frames, old.frames)
         let log = events.snapshot()
         XCTAssertFalse(log.contains { $0.hasPrefix("test.state ") && $0.contains("state=failed") })
@@ -2508,6 +2590,33 @@ final class HTTPStreamTests: XCTestCase {
             XCTAssertNotNil(state.release)
             XCTAssertEqual(MockURLProtocol.observedOffsets().filter { $0 == boundary }.count, 1)
         }
+        if candidate && mode != "normal" {
+            let stopNs = try XCTUnwrap(state.stop)
+            let attemptedNs = try XCTUnwrap(state.attempt)
+            XCTAssertNil(state.release, "Cancelled response must never be delivered")
+            XCTAssertGreaterThanOrEqual(stopNs, command)
+            XCTAssertLessThanOrEqual(stopNs - command, 1_000_000_000)
+            XCTAssertGreaterThan(attemptedNs, stopNs)
+            XCTAssertEqual(old.frames, atCommand.frames, "No old PCM after cancel intent")
+            XCTAssertEqual(old.bytes, atCommand.bytes)
+            XCTAssertEqual(MockURLProtocol.observedOffsets(), [0, 1 << 20, boundary])
+            XCTAssertEqual(log.filter {
+                $0.hasPrefix("test.range ") &&
+                $0.contains("start=2097152 status=networkError errorCode=-999 bytes=0 attempt=1 ")
+            }.count, 1)
+            XCTAssertTrue(log.contains("renderer.g0FiniteCancelled epoch=901"))
+            XCTAssertFalse(log.contains("test.state epoch=901 state=finished"))
+            let target = mode == "stop" ? "epoch=901 state=idle" : "epoch=902 state=loading"
+            let entry = try XCTUnwrap(log.first {
+                $0.hasPrefix("test.stateTime ") && $0.hasSuffix(target)
+            })
+            let effectiveNs = try XCTUnwrap(entry.split(separator: " ").first {
+                $0.hasPrefix("ns=")
+            }.flatMap { UInt64($0.dropFirst(3)) })
+            XCTAssertGreaterThanOrEqual(effectiveNs, command)
+            XCTAssertLessThanOrEqual(effectiveNs - command, 1_000_000_000)
+            print("G0_FINITE_CANCEL mode=\(mode) commandNs=\(command) stopNs=\(stopNs) effectiveNs=\(effectiveNs) delayedAttemptNs=\(attemptedNs) oldDelta=\(old.frames-atCommand.frames) delivered=0")
+        }
         let report = native.snapshot()
         XCTAssertEqual(report.duplicates, 0)
         XCTAssertEqual(report.unmatched, 0)
@@ -2517,7 +2626,7 @@ final class HTTPStreamTests: XCTestCase {
             XCTAssertTrue(count.live.isEmpty, "\(kind)")
         }
         // Post-submit old PCM is observational, not a claim of cancellation success.
-        print("G0_FINITE_INFLIGHT mode=\(mode) requestStartNs=\(arrived) commandNs=\(command) commandReturnNs=\(returned) releaseNs=\(state.release ?? 0) stopLoadingNs=\(state.stop ?? 0) commandSnapshotFrames=\(atCommand.frames) finalOldFrames=\(old.frames) nextFrames=\(pcm.snapshot(epoch: nextEpoch).frames) exactPrefix=1 idle=1 \(report.fields)")
+        print("G0_FINITE_INFLIGHT mode=\(mode) candidate=\(candidate ? 1 : 0) requestStartNs=\(arrived) commandNs=\(command) commandReturnNs=\(returned) releaseNs=\(state.release ?? 0) stopLoadingNs=\(state.stop ?? 0) commandSnapshotFrames=\(atCommand.frames) finalOldFrames=\(old.frames) nextFrames=\(pcm.snapshot(epoch: nextEpoch).frames) exactPrefix=1 idle=1 \(report.fields)")
     }
 #endif
 
@@ -2689,6 +2798,7 @@ private final class G0FiniteRangeGate: @unchecked Sendable {
     private var start: UInt64?
     private var release: UInt64?
     private var stop: UInt64?
+    private var attempt: UInt64?
 
     init(offset: Int) { self.offset = offset }
 
@@ -2703,8 +2813,9 @@ private final class G0FiniteRangeGate: @unchecked Sendable {
     func beginDelivery() -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        attempt = DispatchTime.now().uptimeNanoseconds
         guard stop == nil, release == nil else { return false }
-        release = DispatchTime.now().uptimeNanoseconds
+        release = attempt
         return true
     }
 
@@ -2714,10 +2825,10 @@ private final class G0FiniteRangeGate: @unchecked Sendable {
         lock.unlock()
     }
 
-    func snapshot() -> (start: UInt64?, release: UInt64?, stop: UInt64?) {
+    func snapshot() -> (start: UInt64?, release: UInt64?, stop: UInt64?, attempt: UInt64?) {
         lock.lock()
         defer { lock.unlock() }
-        return (start, release, stop)
+        return (start, release, stop, attempt)
     }
 }
 
