@@ -45,6 +45,25 @@ final class LiveHTTPStream: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     var hasError: Bool { buffer.hasFailed }
 
     #if DEBUG
+    private var g0SessionLifecycleHandler: (@Sendable (String, Int?) -> Void)?
+
+    func g0ObserveSessionLifecycle(_ handler: @escaping @Sendable (String, Int?) -> Void) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        g0SessionLifecycleHandler = handler
+    }
+
+    private func g0EmitSessionLifecycle(_ event: String, error: Error?) {
+        stateLock.lock()
+        let handler = g0SessionLifecycleHandler
+        stateLock.unlock()
+        handler?(event, (error as NSError?)?.code)
+    }
+
+    func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
+        g0EmitSessionLifecycle("invalidated", error: error)
+    }
+
     func g0EnableWaitTrace(gate: DispatchSemaphore) {
         buffer.g0EnableWaitTrace(gate: gate)
     }
@@ -207,6 +226,9 @@ final class LiveHTTPStream: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
+        #if DEBUG
+        g0EmitSessionLifecycle("task.complete", error: error)
+        #endif
         stateLock.lock()
         let errorCode = (error as NSError?)?.code
         let errorDomain = (error as NSError?)?.domain
