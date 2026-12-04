@@ -69,6 +69,27 @@ final class G0NativeResourceLedger: @unchecked Sendable {
         counts[kind] = c
     }
 
+    // avformat_open_input may update the caller's pointer. Preserve the
+    // ownership count if a successful open returns a different address.
+    func rekey(_ kind: Kind, from old: UInt, to new: UInt) {
+        guard old != new else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard enabled else { return }
+        var c = counts[kind] ?? Count()
+        guard c.live.contains(old) else {
+            unmatched += 1
+            return
+        }
+        guard !c.live.contains(new) else {
+            duplicates += 1
+            return
+        }
+        c.live.remove(old)
+        c.live.insert(new)
+        counts[kind] = c
+    }
+
     func release(_ kind: Kind, _ key: UInt) {
         lock.lock()
         defer { lock.unlock() }
