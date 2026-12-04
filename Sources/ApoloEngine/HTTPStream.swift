@@ -18,6 +18,7 @@ final class HTTPStream: @unchecked Sendable {
 
 #if DEBUG
     private let g0Cancellation: G0FiniteCancellation?
+    private let g0Prefetch: G0FinitePrefetch?
 #endif
 
     private var totalSize: Int64?
@@ -33,7 +34,8 @@ final class HTTPStream: @unchecked Sendable {
         configuration: URLSessionConfiguration = .default,
         diagnostics: AudioDiagnostics? = nil,
         g0SessionDelegate: URLSessionDelegate? = nil,
-        g0Cancellation: G0FiniteCancellation? = nil
+        g0Cancellation: G0FiniteCancellation? = nil,
+        g0EnablePrefetch: Bool = false
     ) {
         self.url = url
         self.headers = headers
@@ -42,6 +44,9 @@ final class HTTPStream: @unchecked Sendable {
         configuration.timeoutIntervalForResource = 600
         #if DEBUG
         self.g0Cancellation = g0Cancellation
+        // Separate G0 experiments; the single-task cancellation token is
+        // not yet composed with speculation.
+        self.g0Prefetch = g0EnablePrefetch && g0Cancellation == nil ? G0FinitePrefetch() : nil
         if let g0SessionDelegate {
             // Opt-in observation of Foundation invalidation for isolated tests.
             session = URLSession(configuration: configuration, delegate: g0SessionDelegate, delegateQueue: nil)
@@ -54,6 +59,9 @@ final class HTTPStream: @unchecked Sendable {
     }
 
     deinit {
+#if DEBUG
+        g0Prefetch?.discard()
+#endif
         session.invalidateAndCancel()
     }
 
@@ -152,6 +160,9 @@ final class HTTPStream: @unchecked Sendable {
         if let totalSize, target > totalSize {
             return -1
         }
+#if DEBUG
+        if target != position { g0Prefetch?.discard() }
+#endif
         position = target
         return target
     }
@@ -199,7 +210,33 @@ final class HTTPStream: @unchecked Sendable {
     // have been copied to the decoder. Never retry authorization failures.
     private static let maxTransientRetries = 2
 
+#if DEBUG
+    // Only called on the serial AVIO owner. Completion writes solely to
+    // its own speculative slot, never to HTTPStream's cache or loadError.
+    func g0PrefetchFields() -> String {
+        g0Prefetch?.fields ?? "disabled=1"
+    }
+
+    private func g0ScheduleNext(start: Int64, total: Int64) {
+        guard let prefetch = g0Prefetch, start < total else { return }
+        let length = min(Int64(chunkSize), total - start)
+        prefetch.start(session: session, request: makeRangeRequest(from: start),
+                       offset: start, length: length, total: total)
+    }
+#endif
+
     private func fetch(from start: Int64) -> Bool {
+#if DEBUG
+        if let prefetch = g0Prefetch, let data = prefetch.take(offset: start) {
+            lock.lock()
+            let total = totalSize
+            cacheStart = start
+            cache = data
+            lock.unlock()
+            if let total { g0ScheduleNext(start: start + Int64(data.count), total: total) }
+            return true
+        }
+#endif
         for attempt in 0...Self.maxTransientRetries {
             if attempt > 0 {
                 // This is FFmpeg's synchronous AVIO worker, not the main actor.
@@ -271,6 +308,12 @@ final class HTTPStream: @unchecked Sendable {
                     cacheStart = range.start
                     cache = data
                     lock.unlock()
+#if DEBUG
+                    // Only a known-total, validated 206 can seed a window.
+                    if let total = range.total {
+                        g0ScheduleNext(start: range.end + 1, total: total)
+                    }
+#endif
                     return true
 
                 case 200:
@@ -314,9 +357,7 @@ final class HTTPStream: @unchecked Sendable {
         }
     }
 
-    private func requestRange(
-        from start: Int64
-    ) -> Result<(HTTPURLResponse, Data), Error> {
+    private func makeRangeRequest(from start: Int64) -> URLRequest {
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         for (key, value) in headers {
@@ -327,6 +368,13 @@ final class HTTPStream: @unchecked Sendable {
             forHTTPHeaderField: "Range"
         )
 
+        return request
+    }
+
+    private func requestRange(
+        from start: Int64
+    ) -> Result<(HTTPURLResponse, Data), Error> {
+        let request = makeRangeRequest(from: start)
         let result = FetchResult()
         let semaphore = DispatchSemaphore(value: 0)
         let task = session.dataTask(with: request) { data, response, error in
@@ -441,6 +489,110 @@ final class G0FiniteCancellation: @unchecked Sendable {
 
     func endActive() { lock.unlock() }
 }
+
+#if DEBUG
+/// One logical speculative window. Serial AVIO owner controls the slot;
+/// a completion only writes its own lock-protected result. The Foundation
+/// completion body is NOT a hard network/RSS limit; only accepted retained
+/// range data is bounded. Speculative errors do not poison demand reads.
+private final class G0FinitePrefetch {
+    private final class Slot: @unchecked Sendable {
+        let offset: Int64
+        let length: Int64
+        let total: Int64
+        let ready = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
+        private var invalid = false
+        private var bytes: Data?
+        var task: URLSessionDataTask?
+
+        init(offset: Int64, length: Int64, total: Int64) {
+            self.offset = offset
+            self.length = length
+            self.total = total
+        }
+
+        func complete(data: Data?, response: URLResponse?, error: Error?) {
+            lock.lock()
+            if !invalid, error == nil, let http = response as? HTTPURLResponse,
+               http.statusCode == 206, let data,
+               let range = HTTPStream.parseContentRange(http.value(forHTTPHeaderField: "Content-Range")),
+               range.start == offset, range.end == offset + length - 1,
+               range.total == total, Int64(data.count) == length {
+                bytes = data
+            }
+            lock.unlock()
+            ready.signal()
+        }
+
+        func takeBytes() -> Data? {
+            lock.lock()
+            defer { lock.unlock() }
+            let value = bytes
+            bytes = nil
+            invalid = true
+            return value
+        }
+
+        func cancel() {
+            lock.lock()
+            invalid = true
+            bytes = nil
+            lock.unlock()
+            task?.cancel()
+        }
+    }
+
+    private var slot: Slot?
+    private var launches = 0
+    private var hits = 0
+    private var fallbacks = 0
+    private var discards = 0
+    private var maxPromotedBytes = 0
+
+    func start(session: URLSession, request: URLRequest, offset: Int64,
+               length: Int64, total: Int64) {
+        guard slot == nil, length > 0, length <= 1 << 20 else { return }
+        let next = Slot(offset: offset, length: length, total: total)
+        let task = session.dataTask(with: request) { [weak next] data, response, error in
+            next?.complete(data: data, response: response, error: error)
+        }
+        next.task = task
+        slot = next
+        launches += 1
+        task.resume()
+    }
+
+    func take(offset: Int64) -> Data? {
+        guard let current = slot else { return nil }
+        guard current.offset == offset else {
+            discard()
+            return nil
+        }
+        slot = nil
+        guard current.ready.wait(timeout: .now() + 5) == .success,
+              let bytes = current.takeBytes() else {
+            current.cancel()
+            fallbacks += 1
+            return nil
+        }
+        hits += 1
+        maxPromotedBytes = max(maxPromotedBytes, bytes.count)
+        return bytes
+    }
+
+    func discard() {
+        guard let current = slot else { return }
+        slot = nil
+        discards += 1
+        current.cancel()
+    }
+
+    var fields: String {
+        "launches=\(launches) hits=\(hits) fallbacks=\(fallbacks) discards=\(discards) maxPromotedBytes=\(maxPromotedBytes) pending=\(slot == nil ? 0 : 1)"
+    }
+}
+#endif
 
 private final class FetchResult: @unchecked Sendable {
     private let lock = NSLock()
