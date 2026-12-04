@@ -1410,10 +1410,20 @@ final class HTTPStreamTests: XCTestCase {
         try await runG0PersistentHostEpochs(rate: 48_000)
     }
 
+    @MainActor
+    func testG0PersistentGateContrast44100() async throws {
+        try await runG0PersistentHostEpochs(rate: 44_100, observerDelayMs: 400)
+    }
+
+    @MainActor
+    func testG0PersistentGateContrast48000() async throws {
+        try await runG0PersistentHostEpochs(rate: 48_000, observerDelayMs: 400)
+    }
+
     // One renderer/host per test: recover, cancel a gated worker, load a
     // replacement before that worker returns, then recover again.
     @MainActor
-    private func runG0PersistentHostEpochs(rate: Int) async throws {
+    private func runG0PersistentHostEpochs(rate: Int, observerDelayMs: Int = 0) async throws {
         let original = makeRecoveryFLAC(rate: rate, blocks: 160)
         let boundary = 2 << 20
         let url = try XCTUnwrap(URL(string: "https://mock.local/persistent-original.flac"))
@@ -1456,6 +1466,12 @@ final class HTTPStreamTests: XCTestCase {
             diagnostics: diagnostics
         )
         let cancelEpoch: UInt64 = 702
+        // Counterbalance arm order across rates. Original tests still run
+        // two unmodified polling rounds. Contrast tests use one independent
+        // callback gate and one polling gate with the same observer delay.
+        let callbackEpoch: UInt64 = rate == 44_100 ? 712 : 702
+        let callbackGate = observerDelayMs > 0 ? DispatchSemaphore(value: 0) : nil
+        let callbackMarker = "renderer.firstPCM epoch=\(callbackEpoch + 1) "
         // The gate notification runs on the host queue. Stop only enqueues
         // work; no synchronous wait or expensive observer work in this handler.
         diagnostics.setHandler { [weak host] event in
@@ -1469,6 +1485,13 @@ final class HTTPStreamTests: XCTestCase {
             if event == "renderer.g0WorkerGate epoch=702 decoded=1" ||
                 event == "renderer.g0WorkerGate epoch=712 decoded=1" {
                 host?.stop()
+            }
+            if let callbackGate, event.hasPrefix(callbackMarker) {
+                // Runs on the host diagnostic callback, not MainActor.
+                // No sleep, decoding, comparison or synchronous queue hop.
+                events.append("test.g0Persistent event=gate.signal.begin ns=\(DispatchTime.now().uptimeNanoseconds) epoch=\(callbackEpoch) mode=callback")
+                callbackGate.signal()
+                events.append("test.g0Persistent event=gate.signal.return ns=\(DispatchTime.now().uptimeNanoseconds) epoch=\(callbackEpoch) mode=callback")
             }
         }
         var stopped = true
@@ -1587,7 +1610,8 @@ final class HTTPStreamTests: XCTestCase {
                 MockURLProtocol.configureFailure(offset: boundary, remaining: 5, status: 400,
                                                   body: Data(repeating: 0xee, count: 2250), atOrAfter: true)
                 let life = LibavcodecAudioHost.G0LifetimeProbe()
-                let gate = cancelling ? DispatchSemaphore(value: 0) : nil
+                let callbackDriven = cancelling && callbackGate != nil && epoch == callbackEpoch
+                let gate = cancelling ? (callbackDriven ? callbackGate : DispatchSemaphore(value: 0)) : nil
                 defer {
                     if let gate {
                         events.append("test.g0Persistent event=gate.cleanupSignal.begin ns=\(DispatchTime.now().uptimeNanoseconds) epoch=\(epoch)")
@@ -1627,13 +1651,35 @@ final class HTTPStreamTests: XCTestCase {
                     events.append("test.g0Persistent event=replacement.load.submit ns=\(DispatchTime.now().uptimeNanoseconds) epoch=\(replacementEpoch)")
                     host.load(source: try XCTUnwrap(replacementSource), epoch: replacementEpoch)
                     _ = try await require("renderer.firstPCM epoch=\(replacementEpoch) ", seconds: 2.5)
-                    XCTAssertFalse(events.snapshot().contains {
-                        $0.hasPrefix("renderer.g0HandoffStale epoch=\(epoch) ")
-                    })
-                    let gateSignal = DispatchTime.now().uptimeNanoseconds
-                    events.append("test.g0Persistent event=gate.signal.begin ns=\(gateSignal) epoch=\(epoch)")
-                    gate?.signal()
-                    events.append("test.g0Persistent event=gate.signal.return ns=\(DispatchTime.now().uptimeNanoseconds) epoch=\(epoch)")
+                    if !callbackDriven {
+                        XCTAssertFalse(events.snapshot().contains {
+                            $0.hasPrefix("renderer.g0HandoffStale epoch=\(epoch) ")
+                        })
+                    }
+                    let holdBegin = DispatchTime.now().uptimeNanoseconds
+                    if observerDelayMs > 0 {
+                        events.append("test.g0Persistent event=observer.hold.begin ns=\(holdBegin) epoch=\(epoch)")
+                        // Delay only this test task, not the host or worker.
+                        try await Task.sleep(for: .milliseconds(observerDelayMs))
+                        events.append("test.g0Persistent event=observer.hold.return ns=\(DispatchTime.now().uptimeNanoseconds) epoch=\(epoch)")
+                    }
+                    let holdEnd = DispatchTime.now().uptimeNanoseconds
+                    let gateSignal: UInt64
+                    if callbackDriven {
+                        let mark = try await require("test.g0Persistent event=gate.signal.begin ",
+                                                     contains: "epoch=\(epoch) mode=callback", seconds: 1)
+                        gateSignal = try ns(mark, key: "ns")
+                    } else {
+                        if observerDelayMs > 0 {
+                            XCTAssertFalse(events.snapshot().contains {
+                                $0.hasPrefix("renderer.g0HandoffStale epoch=\(epoch) ")
+                            }, "Polling arm must not release during the intentional observer hold")
+                        }
+                        gateSignal = DispatchTime.now().uptimeNanoseconds
+                        events.append("test.g0Persistent event=gate.signal.begin ns=\(gateSignal) epoch=\(epoch) mode=poll")
+                        gate?.signal()
+                        events.append("test.g0Persistent event=gate.signal.return ns=\(DispatchTime.now().uptimeNanoseconds) epoch=\(epoch) mode=poll")
+                    }
                     let staleMarker = "renderer.g0HandoffStale epoch=\(epoch) currentEpoch=\(replacementEpoch)"
                     var withinOriginalWait = true
                     do {
@@ -1656,6 +1702,27 @@ final class HTTPStreamTests: XCTestCase {
                                                  "Actual stale receipt exceeded the original 5-second budget")
                     }
                     print("G0_PERSISTENT_GATE rate=\(rate) epoch=\(epoch) signalNs=\(gateSignal) staleNs=\(staleNs) originalWait=\(withinOriginalWait ? 1 : 0)")
+                    if observerDelayMs > 0 {
+                        let firstReceipt = try XCTUnwrap(events.snapshot().first {
+                            $0.hasPrefix("test.g0Persistent event=receipt ") &&
+                            $0.contains("marker=renderer.firstPCM epoch=\(replacementEpoch) ")
+                        })
+                        let firstNs = try ns(firstReceipt, key: "ns")
+                        XCTAssertGreaterThanOrEqual(gateSignal, firstNs)
+                        XCTAssertGreaterThanOrEqual(holdEnd - holdBegin, UInt64(observerDelayMs) * 1_000_000)
+                        let signals = events.snapshot().filter {
+                            $0.hasPrefix("test.g0Persistent event=gate.signal.begin ") &&
+                            $0.contains("epoch=\(epoch) ")
+                        }
+                        XCTAssertEqual(signals.count, 1)
+                        if callbackDriven {
+                            XCTAssertLessThan(gateSignal, holdEnd, "Callback must release independently of the observer hold")
+                        } else {
+                            XCTAssertGreaterThanOrEqual(gateSignal, holdEnd)
+                        }
+                        let mode = callbackDriven ? "callback" : "poll"
+                        print("G0_GATE_CONTRAST rate=\(rate) epoch=\(epoch) mode=\(mode) holdRequestedMs=\(observerDelayMs) firstNs=\(firstNs) holdBeginNs=\(holdBegin) holdEndNs=\(holdEnd) signalNs=\(gateSignal) staleNs=\(staleNs) staleBeforeHoldEnd=\(staleNs < holdEnd ? 1 : 0) originalWait=\(withinOriginalWait ? 1 : 0)")
+                    }
                     // Old deadline must execute as a no-op with the new epoch.
                     let oldDeadline = try await require("renderer.g0Timeline event=deadline.entry ",
                                                         contains: "planEpoch=\(epoch)", seconds: 5)
@@ -1725,7 +1792,7 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertEqual(log.filter { $0.hasPrefix("renderer.g0HandoffStale ") }.count, 2)
         XCTAssertFalse(log.contains { $0.hasPrefix("renderer.g0HandoffRejected ") ||
                                       $0.hasPrefix("renderer.g0WorkerDeadline ") })
-        print("G0_PERSISTENT_SUMMARY rate=\(rate) epochs=8 recoveries=4 cancelled=2 stale=2 replacement=2")
+        print("G0_PERSISTENT_SUMMARY rate=\(rate) epochs=8 recoveries=4 cancelled=2 stale=2 replacement=2 observerDelayMs=\(observerDelayMs)")
     }
 
     @MainActor
