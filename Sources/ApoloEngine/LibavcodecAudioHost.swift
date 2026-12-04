@@ -611,7 +611,14 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 // Test gate only, after actual decoding and before publication.
                 if index == 0, let gate = plan.workerGate {
                     atGate()
-                    guard gate.wait(timeout: .now() + 3) == .success, allowed() else { return nil }
+                    let gateDeadline = DispatchTime.now() + 3
+                    trace("gate.wait.begin")
+                    let gateResult = gate.wait(timeout: gateDeadline)
+                    trace(gateResult == .success ? "gate.wait.signaled" : "gate.wait.timedOut")
+                    guard gateResult == .success else { return nil }
+                    let mayContinue = allowed()
+                    trace(mayContinue ? "gate.allowed" : "gate.cancelledOrExpired")
+                    guard mayContinue else { return nil }
                 }
                 if replayed == boundary {
                     trace("replay.boundary")
