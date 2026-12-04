@@ -35,6 +35,12 @@ final class LiveHTTPTransport: AudioTransport, @unchecked Sendable {
         }
         context.pointee.seekable = 0
         avio = context
+#if DEBUG
+        let key = UInt(bitPattern: context)
+        G0NativeResourceLedger.shared.acquire(.avio, key)
+        G0NativeResourceLedger.shared.acquire(.avioBuffer, key)
+        G0NativeResourceLedger.shared.acquire(.streamRetain, key)
+#endif
         self.stream = stream
         stream.start()
     }
@@ -47,11 +53,25 @@ final class LiveHTTPTransport: AudioTransport, @unchecked Sendable {
         let buffer = avio.pointee.buffer
         let opaque = avio.pointee.opaque
         var pointer: UnsafeMutablePointer<AVIOContext>? = avio
+        #if DEBUG
+        let g0Key = UInt(bitPattern: avio)
+        #endif
         avio_context_free(&pointer)
+#if DEBUG
+        if pointer == nil { G0NativeResourceLedger.shared.release(.avio, g0Key) }
+#endif
         self.avio = nil
-        if let buffer { av_free(buffer) }
+        if let buffer {
+            av_free(buffer)
+#if DEBUG
+            G0NativeResourceLedger.shared.release(.avioBuffer, g0Key)
+#endif
+        }
         if let opaque {
             Unmanaged<LiveHTTPStream>.fromOpaque(opaque).release()
+#if DEBUG
+            G0NativeResourceLedger.shared.release(.streamRetain, g0Key)
+#endif
         }
         stream = nil
     }
