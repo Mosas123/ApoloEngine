@@ -1241,6 +1241,64 @@ final class HTTPStreamTests: XCTestCase {
         try await runG0QueueHandoff(rate: 48_000, mode: "recover", offHost: true, deferPrefix: true)
     }
 
+    func testG0NativeOwnershipTransferAndSeek() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("g0-native-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let local = dir.appendingPathComponent("fixture.wav")
+        try makeWAV(sampleRate: 48_000, seconds: 2, variableSignal: true).write(to: local)
+        let native = G0NativeResourceLedger.shared
+        guard native.begin() else { XCTFail("Overlapping native capture"); return }
+        defer { native.end() }
+
+        func check(_ stage: String, _ kind: G0NativeResourceLedger.Kind,
+                   acquired: Int, released: Int, live: Int) {
+            let report = native.snapshot()
+            let count = report.count(kind)
+            XCTAssertEqual(count.acquired, acquired, "\(stage) \(kind) acquired")
+            XCTAssertEqual(count.released, released, "\(stage) \(kind) released")
+            XCTAssertEqual(count.live.count, live, "\(stage) \(kind) live")
+            XCTAssertEqual(report.duplicates, 0)
+            XCTAssertEqual(report.unmatched, 0)
+        }
+
+        // A source that was only probed must close without a decoder.
+        let probe = try OpenedSource.open(url: local)
+        check("probe", .format, acquired: 1, released: 0, live: 1)
+        probe.close()
+        probe.close()
+        check("probeClose", .format, acquired: 1, released: 1, live: 0)
+
+        // Adoption moves ownership, not an additional format acquisition.
+        let source = try OpenedSource.open(url: local)
+        let decoder = AudioDecoder()
+        defer { decoder.close(); source.close() }
+        try decoder.adopt(source)
+        source.close()
+        check("adopt", .format, acquired: 2, released: 1, live: 1)
+        check("adopt", .codec, acquired: 1, released: 0, live: 1)
+        XCTAssertNotNil(try decoder.readNextBuffer())
+        check("firstRead", .resampler, acquired: 1, released: 0, live: 1)
+        try decoder.seek(to: 0.5)
+        check("seek", .resampler, acquired: 1, released: 1, live: 0)
+        XCTAssertNotNil(try decoder.readNextBuffer())
+        check("readAfterSeek", .resampler, acquired: 2, released: 1, live: 1)
+        decoder.close()
+        decoder.close()
+
+        for kind in G0NativeResourceLedger.Kind.allCases {
+            let expected: Int
+            switch kind {
+            case .format, .resampler: expected = 2
+            case .codec, .packet, .frame: expected = 1
+            case .avio, .avioBuffer, .streamRetain: expected = 0
+            }
+            check("close", kind, acquired: expected, released: expected, live: 0)
+        }
+        print("G0_NATIVE_TRANSFER_SEEK \(native.snapshot().fields)")
+    }
+
     func testG0NativeLedgerNegativeControls() {
         let ledger = G0NativeResourceLedger()
         ledger.acquire(.codec, 1) // disabled capture does not record anything
@@ -1403,7 +1461,8 @@ final class HTTPStreamTests: XCTestCase {
             XCTAssertEqual(report.unmatched, 0)
             for kind in G0NativeResourceLedger.Kind.allCases {
                 let count = report.count(kind)
-                let expected = [.avio, .avioBuffer, .streamRetain].contains(kind) ? transports : decoders
+                let isTransport = kind == .avio || kind == .avioBuffer || kind == .streamRetain
+                let expected = isTransport ? transports : decoders
                 XCTAssertEqual(count.acquired, expected, "\(stage) \(kind) acquired")
                 XCTAssertEqual(count.released, expected, "\(stage) \(kind) released")
                 XCTAssertTrue(count.live.isEmpty, "\(stage) \(kind) live handles")
