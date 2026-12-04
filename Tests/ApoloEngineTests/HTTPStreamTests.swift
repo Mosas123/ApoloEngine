@@ -1420,10 +1420,21 @@ final class HTTPStreamTests: XCTestCase {
         try await runG0PersistentHostEpochs(rate: 48_000, observerDelayMs: 400)
     }
 
+    @MainActor
+    func testG0PersistentGatePreloadHold44100() async throws {
+        try await runG0PersistentHostEpochs(rate: 44_100, observerDelayMs: 400, holdBeforeLoad: true)
+    }
+
+    @MainActor
+    func testG0PersistentGatePreloadHold48000() async throws {
+        try await runG0PersistentHostEpochs(rate: 48_000, observerDelayMs: 400, holdBeforeLoad: true)
+    }
+
     // One renderer/host per test: recover, cancel a gated worker, load a
     // replacement before that worker returns, then recover again.
     @MainActor
-    private func runG0PersistentHostEpochs(rate: Int, observerDelayMs: Int = 0) async throws {
+    private func runG0PersistentHostEpochs(rate: Int, observerDelayMs: Int = 0,
+                                           holdBeforeLoad: Bool = false) async throws {
         let original = makeRecoveryFLAC(rate: rate, blocks: 160)
         let boundary = 2 << 20
         let url = try XCTUnwrap(URL(string: "https://mock.local/persistent-original.flac"))
@@ -1648,22 +1659,36 @@ final class HTTPStreamTests: XCTestCase {
                     })
                     // Begin the replacement while the cancelled worker still owns
                     // its decoder. Only then release the worker and require stale.
-                    events.append("test.g0Persistent event=replacement.load.submit ns=\(DispatchTime.now().uptimeNanoseconds) epoch=\(replacementEpoch)")
+                    var holdBegin: UInt64 = 0
+                    var holdEnd: UInt64 = 0
+                    if holdBeforeLoad {
+                        holdBegin = DispatchTime.now().uptimeNanoseconds
+                        events.append("test.g0Persistent event=observer.hold.begin ns=\(holdBegin) epoch=\(epoch) position=preload")
+                    }
+                    let loadSubmit = DispatchTime.now().uptimeNanoseconds
+                    events.append("test.g0Persistent event=replacement.load.submit ns=\(loadSubmit) epoch=\(replacementEpoch)")
                     host.load(source: try XCTUnwrap(replacementSource), epoch: replacementEpoch)
+                    if holdBeforeLoad {
+                        // No polling between submission and resumption.
+                        try await Task.sleep(for: .milliseconds(observerDelayMs))
+                        holdEnd = DispatchTime.now().uptimeNanoseconds
+                        events.append("test.g0Persistent event=observer.hold.return ns=\(holdEnd) epoch=\(epoch) position=preload")
+                    }
                     _ = try await require("renderer.firstPCM epoch=\(replacementEpoch) ", seconds: 2.5)
                     if !callbackDriven {
                         XCTAssertFalse(events.snapshot().contains {
                             $0.hasPrefix("renderer.g0HandoffStale epoch=\(epoch) ")
                         })
                     }
-                    let holdBegin = DispatchTime.now().uptimeNanoseconds
-                    if observerDelayMs > 0 {
-                        events.append("test.g0Persistent event=observer.hold.begin ns=\(holdBegin) epoch=\(epoch)")
-                        // Delay only this test task, not the host or worker.
-                        try await Task.sleep(for: .milliseconds(observerDelayMs))
-                        events.append("test.g0Persistent event=observer.hold.return ns=\(DispatchTime.now().uptimeNanoseconds) epoch=\(epoch)")
+                    if !holdBeforeLoad {
+                        holdBegin = DispatchTime.now().uptimeNanoseconds
+                        if observerDelayMs > 0 {
+                            events.append("test.g0Persistent event=observer.hold.begin ns=\(holdBegin) epoch=\(epoch)")
+                            try await Task.sleep(for: .milliseconds(observerDelayMs))
+                            events.append("test.g0Persistent event=observer.hold.return ns=\(DispatchTime.now().uptimeNanoseconds) epoch=\(epoch)")
+                        }
+                        holdEnd = DispatchTime.now().uptimeNanoseconds
                     }
-                    let holdEnd = DispatchTime.now().uptimeNanoseconds
                     let gateSignal: UInt64
                     if callbackDriven {
                         let mark = try await require("test.g0Persistent event=gate.signal.begin ",
@@ -1735,6 +1760,20 @@ final class HTTPStreamTests: XCTestCase {
                             XCTAssertGreaterThanOrEqual(gateSignal, holdEnd)
                         }
                         let mode = callbackDriven ? "callback" : "poll"
+                        if holdBeforeLoad {
+                            XCTAssertLessThanOrEqual(holdBegin, loadSubmit)
+                            XCTAssertGreaterThanOrEqual(firstNs, loadSubmit)
+                            if firstNs >= loadSubmit {
+                                XCTAssertLessThanOrEqual(firstNs - loadSubmit, 2_500_000_000)
+                            }
+                            XCTAssertLessThan(firstNs, holdEnd, "First PCM must arrive during the no-poll window")
+                            if callbackDriven {
+                                XCTAssertLessThan(staleNs, holdEnd, "Stale delivery must complete during the no-poll window")
+                            } else {
+                                XCTAssertGreaterThanOrEqual(staleNs, holdEnd)
+                            }
+                            print("G0_PRELOAD_HOLD rate=\(rate) epoch=\(epoch) mode=\(mode) loadSubmitNs=\(loadSubmit) firstNs=\(firstNs) holdBeginNs=\(holdBegin) holdEndNs=\(holdEnd) signalNs=\(gateSignal) staleNs=\(staleNs)")
+                        }
                         print("G0_GATE_CONTRAST rate=\(rate) epoch=\(epoch) mode=\(mode) holdRequestedMs=\(observerDelayMs) firstNs=\(firstNs) holdBeginNs=\(holdBegin) holdEndNs=\(holdEnd) signalNs=\(gateSignal) staleNs=\(staleNs) staleBeforeHoldEnd=\(staleNs < holdEnd ? 1 : 0) originalWait=\(withinOriginalWait ? 1 : 0)")
                     }
                     // Old deadline must execute as a no-op with the new epoch.
@@ -1806,7 +1845,7 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertEqual(log.filter { $0.hasPrefix("renderer.g0HandoffStale ") }.count, 2)
         XCTAssertFalse(log.contains { $0.hasPrefix("renderer.g0HandoffRejected ") ||
                                       $0.hasPrefix("renderer.g0WorkerDeadline ") })
-        print("G0_PERSISTENT_SUMMARY rate=\(rate) epochs=8 recoveries=4 cancelled=2 stale=2 replacement=2 observerDelayMs=\(observerDelayMs)")
+        print("G0_PERSISTENT_SUMMARY rate=\(rate) epochs=8 recoveries=4 cancelled=2 stale=2 replacement=2 observerDelayMs=\(observerDelayMs) holdBeforeLoad=\(holdBeforeLoad ? 1 : 0)")
     }
 
     @MainActor
