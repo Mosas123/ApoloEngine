@@ -47,6 +47,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     // hardware presentation acknowledgement. Never used to drive playback.
     private var g0LastPCMEnd: CMTime = .invalid
     private var g0LastPCMRate: Int32 = 0
+    private var g0FiniteReadCancellation: (epoch: UInt64, token: G0FiniteCancellation)?
 
     // Opt-in laboratory only. The caller supplies a previously verified
     // local fixture. No provider discovery or public API is wired here.
@@ -299,6 +300,27 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     }
 
 #if DEBUG
+    // Explicit laboratory opt-in. The caller requests transport cancellation
+    // off-queue before submitting Stop/replacement. The decoder is still
+    // exclusively owned and torn down by this host queue.
+    func g0ObserveFiniteCancellation(_ token: G0FiniteCancellation, epoch: UInt64) {
+        queue.async { [weak self] in
+            self?.g0FiniteReadCancellation = (epoch, token)
+        }
+    }
+
+    private func g0SuppressCancelledFiniteRead() -> Bool {
+        guard let intent = g0FiniteReadCancellation,
+              intent.epoch == currentPlaybackEpoch,
+              intent.token.isCancelled else { return false }
+        requesting = false
+        renderer.stopRequestingMediaData()
+        diagnostics.emit("renderer.g0FiniteCancelled epoch=\(currentPlaybackEpoch)")
+        // The caller's queued control owns reset/close. No error/EOF/PCM
+        // is published for this cancelled read.
+        return true
+    }
+
     func g0ArmQueueHandoff(
         url: URL, epoch: UInt64, delay: TimeInterval,
         offHost: Bool = false, workerGate: DispatchSemaphore? = nil,
@@ -859,6 +881,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             return
         }
 
+#if DEBUG
+        if g0SuppressCancelledFiniteRead() { return }
+#endif
         let buffer: CMSampleBuffer?
         let readStarted = DispatchTime.now().uptimeNanoseconds
         let beforeClock = synchronizer.currentTime().seconds
@@ -866,6 +891,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         do {
             buffer = try decoder.readNextBuffer()
         } catch {
+#if DEBUG
+            if g0SuppressCancelledFiniteRead() { return }
+#endif
             diagnostics.record(
                 .decoderRead,
                 milliseconds: AudioDiagnostics.elapsedMs(since: readStarted)
@@ -903,6 +931,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             return
         }
 
+#if DEBUG
+        if g0SuppressCancelledFiniteRead() { return }
+#endif
         let readMs = AudioDiagnostics.elapsedMs(since: readStarted)
         diagnostics.record(.decoderRead, milliseconds: readMs)
         if readMs >= 120, !isLive {
