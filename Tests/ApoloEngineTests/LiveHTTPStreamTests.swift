@@ -236,6 +236,98 @@ final class LiveHTTPStreamTests: XCTestCase {
     }
 #endif
 
+    #if DEBUG
+    @MainActor
+    func testG0LiveSessionInvalidationAfterStalledTask() throws {
+        let trace = G0LiveAVIOTrace()
+        defer { trace.emit("stalled", marker: "G0_LIVE_SESSION") }
+        let path = "/session/\(UUID().uuidString)"
+        let url = try XCTUnwrap(URL(string: "https://g0-probe.mock\(path)"))
+        let ready = expectation(description: "stalled response")
+        let invalidated = expectation(description: "live session invalidated")
+        invalidated.assertForOverFulfill = true
+        let fixture = G0ProbeFixture(trace: trace, ready: { ready.fulfill() }, payload: Data())
+        G0StalledProbeURLProtocol.registry.insert(fixture, path: path)
+        defer { G0StalledProbeURLProtocol.registry.remove(path: path) }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [G0StalledProbeURLProtocol.self]
+        var stream: LiveHTTPStream? = LiveHTTPStream(url: url, headers: [:], configuration: config)
+        weak var observedStream = stream
+        stream?.g0ObserveSessionLifecycle { event, error in
+            trace.increment(event + ".count")
+            trace.mark(event)
+            trace.record(event + ".error", error ?? 0)
+            if event == "invalidated" { invalidated.fulfill() }
+        }
+        defer { stream?.close() }
+        stream?.start()
+        wait(for: [ready], timeout: 5)
+        XCTAssertEqual(trace.value("requestCount"), 1)
+        XCTAssertNil(trace.timestamp("task.complete"))
+        XCTAssertNil(trace.timestamp("invalidated"))
+        trace.mark("close.entry")
+        stream?.close()
+        stream?.close()
+        trace.mark("close.return")
+        stream = nil
+        wait(for: [invalidated], timeout: 5)
+        let start = DispatchTime.now().uptimeNanoseconds
+        while (observedStream != nil || trace.timestamp("fixture.stopLoading") == nil) &&
+                DispatchTime.now().uptimeNanoseconds - start < 5_000_000_000 {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        trace.mark("observation.return")
+        trace.record("weakAlive", observedStream == nil ? 0 : 1)
+        XCTAssertNil(observedStream)
+        XCTAssertEqual(trace.value("task.complete.count"), 1)
+        XCTAssertEqual(trace.value("task.complete.error"), NSURLErrorCancelled)
+        XCTAssertEqual(trace.value("invalidated.count"), 1)
+        XCTAssertEqual(trace.value("invalidated.error"), 0)
+        XCTAssertEqual(trace.value("stopLoadingCount"), 1)
+        XCTAssertEqual(trace.value("requestCount"), 1)
+        let close = try XCTUnwrap(trace.timestamp("close.entry"))
+        let complete = try XCTUnwrap(trace.timestamp("task.complete"))
+        let invalid = try XCTUnwrap(trace.timestamp("invalidated"))
+        XCTAssertLessThanOrEqual(close, complete)
+        XCTAssertLessThanOrEqual(complete, invalid)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(trace.seconds(from: "close.entry", to: "invalidated")), 5)
+    }
+
+    func testG0LiveSessionPreclosedDoesNotStart() throws {
+        let trace = G0LiveAVIOTrace()
+        defer { trace.emit("preclosed", marker: "G0_LIVE_SESSION") }
+        let path = "/session-preclosed/\(UUID().uuidString)"
+        let url = try XCTUnwrap(URL(string: "https://g0-probe.mock\(path)"))
+        let fixture = G0ProbeFixture(trace: trace, ready: {}, payload: Data())
+        G0StalledProbeURLProtocol.registry.insert(fixture, path: path)
+        defer { G0StalledProbeURLProtocol.registry.remove(path: path) }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [G0StalledProbeURLProtocol.self]
+        var stream: LiveHTTPStream? = LiveHTTPStream(url: url, headers: [:], configuration: config)
+        weak var observedStream = stream
+        stream?.g0ObserveSessionLifecycle { event, error in
+            trace.increment(event + ".count")
+            trace.mark(event)
+        }
+        stream?.close()
+        stream?.start()
+        stream?.close()
+        stream = nil
+        XCTAssertNil(observedStream)
+        // A bounded negative-control observation, not a global assertion
+        // about all Foundation activity.
+        Thread.sleep(forTimeInterval: 0.1)
+        XCTAssertNil(trace.timestamp("fixture.sent"))
+        XCTAssertNil(trace.timestamp("task.complete"))
+        XCTAssertNil(trace.timestamp("invalidated"))
+        XCTAssertEqual(trace.value("requestCount") ?? 0, 0)
+        trace.record("weakAlive", observedStream == nil ? 0 : 1)
+        trace.record("requests", trace.value("requestCount") ?? 0)
+        trace.record("completions", trace.value("task.complete.count") ?? 0)
+        trace.record("invalidations", trace.value("invalidated.count") ?? 0)
+    }
+    #endif
+
     // Real FFmpeg AVIO, but deterministic URLProtocol rather than external TCP.
     // The fixture never finishes or sends a transport error on its own.
     @MainActor

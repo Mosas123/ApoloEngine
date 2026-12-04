@@ -27,14 +27,24 @@ final class HTTPStream: @unchecked Sendable {
         url: URL,
         headers: [String: String],
         configuration: URLSessionConfiguration = .default,
-        diagnostics: AudioDiagnostics? = nil
+        diagnostics: AudioDiagnostics? = nil,
+        g0SessionDelegate: URLSessionDelegate? = nil
     ) {
         self.url = url
         self.headers = headers
         self.diagnostics = diagnostics
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 600
+        #if DEBUG
+        if let g0SessionDelegate {
+            // Opt-in observation of Foundation invalidation for isolated tests.
+            session = URLSession(configuration: configuration, delegate: g0SessionDelegate, delegateQueue: nil)
+        } else {
+            session = URLSession(configuration: configuration)
+        }
+        #else
         session = URLSession(configuration: configuration)
+        #endif
     }
 
     deinit {
