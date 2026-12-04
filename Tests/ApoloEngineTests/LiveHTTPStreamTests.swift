@@ -294,6 +294,71 @@ final class LiveHTTPStreamTests: XCTestCase {
     }
 
     @MainActor
+    func testG0LiveSessionInvalidationWithSynchronousDeinitObserver() throws {
+        let trace = G0LiveAVIOTrace()
+        defer { trace.emit("sync-deinit-only", marker: "G0_LIVE_RETENTION") }
+        let path = "/session-sync-deinit/\(UUID().uuidString)"
+        let url = try XCTUnwrap(URL(string: "https://g0-probe.mock\(path)"))
+        let ready = expectation(description: "stalled response")
+        let invalidated = expectation(description: "live session invalidated")
+        invalidated.assertForOverFulfill = true
+        let fixture = G0ProbeFixture(trace: trace, ready: { ready.fulfill() }, payload: Data())
+        G0StalledProbeURLProtocol.registry.insert(fixture, path: path)
+        defer { G0StalledProbeURLProtocol.registry.remove(path: path) }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [G0StalledProbeURLProtocol.self]
+        var stream: LiveHTTPStream? = LiveHTTPStream(url: url, headers: [:], configuration: config)
+        weak var observedStream = stream
+        stream?.g0ObserveSessionLifecycle { event, error in
+            trace.increment(event + ".count")
+            trace.mark(event)
+            trace.record(event + ".error", error ?? 0)
+            if event == "invalidated" { invalidated.fulfill() }
+        }
+        defer { stream?.close() }
+        stream?.start()
+        wait(for: [ready], timeout: 5)
+        XCTAssertEqual(trace.value("requestCount"), 1)
+        XCTAssertNil(trace.timestamp("task.complete"))
+        XCTAssertNil(trace.timestamp("invalidated"))
+        trace.mark("close.entry")
+        stream?.close()
+        stream?.close()
+        trace.mark("close.return")
+        stream = nil
+        wait(for: [invalidated], timeout: 5)
+        let start = DispatchTime.now().uptimeNanoseconds
+        trace.mark("observation.begin")
+        // Keep the synchronous wait, close/drop scope and sleep interval.
+        // Only the loop predicate changes: never promote the weak reference here.
+        while (trace.timestamp("stream.deinit") == nil || trace.timestamp("fixture.stopLoading") == nil) &&
+                DispatchTime.now().uptimeNanoseconds - start < 5_000_000_000 {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        trace.mark("observation.return")
+        trace.record("weakAlive", observedStream == nil ? 0 : 1)
+        XCTAssertNil(observedStream)
+        XCTAssertEqual(trace.value("stream.deinit.count"), 1)
+        XCTAssertEqual(trace.value("task.complete.count"), 1)
+        XCTAssertEqual(trace.value("task.complete.error"), NSURLErrorCancelled)
+        XCTAssertEqual(trace.value("invalidated.count"), 1)
+        XCTAssertEqual(trace.value("invalidated.error"), 0)
+        XCTAssertEqual(trace.value("stopLoadingCount"), 1)
+        XCTAssertEqual(trace.value("requestCount"), 1)
+        let close = try XCTUnwrap(trace.timestamp("close.entry"))
+        let complete = try XCTUnwrap(trace.timestamp("task.complete"))
+        let invalid = try XCTUnwrap(trace.timestamp("invalidated"))
+        XCTAssertLessThanOrEqual(close, complete)
+        XCTAssertLessThanOrEqual(complete, invalid)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(trace.seconds(from: "close.entry", to: "invalidated")), 5)
+        let destroyed = try XCTUnwrap(trace.timestamp("stream.deinit"))
+        XCTAssertGreaterThanOrEqual(destroyed, close)
+        if destroyed >= start {
+            XCTAssertLessThanOrEqual(destroyed - start, 5_000_000_000)
+        }
+    }
+
+    @MainActor
     func testG0LiveSessionInvalidationWithoutBlockingObserver() async throws {
         let trace = G0LiveAVIOTrace()
         defer { trace.emit("async", marker: "G0_LIVE_RETENTION") }
