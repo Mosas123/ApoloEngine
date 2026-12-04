@@ -86,6 +86,10 @@ final class OpenedSource: @unchecked Sendable {
                 av_dict_free(&options)
                 throw ApoloError.unsupportedFormat
             }
+#if DEBUG
+            let g0AllocatedKey = UInt(bitPattern: allocated)
+            G0NativeResourceLedger.shared.acquire(.format, g0AllocatedKey)
+#endif
             allocated.pointee.pb = transport.context
 
             var context: UnsafeMutablePointer<AVFormatContext>? = allocated
@@ -103,12 +107,20 @@ final class OpenedSource: @unchecked Sendable {
                 if context != nil {
                     avformat_close_input(&context)
                 }
+#if DEBUG
+                // avformat_open_input owns/frees the supplied context on
+                // error; the existing fallback close above handles non-nil.
+                // Observe the returned nil slot, not internal frees.
+                if context == nil {
+                    G0NativeResourceLedger.shared.release(.format, g0AllocatedKey)
+                }
+#endif
                 transport.close()
                 throw ApoloError.openFailed(code: openCode)
             }
 
 #if DEBUG
-            G0NativeResourceLedger.shared.acquire(.format, UInt(bitPattern: context))
+            G0NativeResourceLedger.shared.rekey(.format, from: g0AllocatedKey, to: UInt(bitPattern: context))
 #endif
             do {
                 let probeStarted = DispatchTime.now().uptimeNanoseconds

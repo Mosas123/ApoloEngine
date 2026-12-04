@@ -1241,6 +1241,72 @@ final class HTTPStreamTests: XCTestCase {
         try await runG0QueueHandoff(rate: 48_000, mode: "recover", offHost: true, deferPrefix: true)
     }
 
+    func testG0NativeFailedLocalOpenThenRecovery() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("g0-failed-local-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let missing = dir.appendingPathComponent("missing.wav")
+        let invalid = dir.appendingPathComponent("invalid.bin")
+        let valid = dir.appendingPathComponent("valid.wav")
+        try Data(repeating: 0, count: 256).write(to: invalid)
+        try makeWAV(sampleRate: 48_000, seconds: 2, variableSignal: true).write(to: valid)
+        let native = G0NativeResourceLedger.shared
+        guard native.begin() else { XCTFail("Overlapping native capture"); return }
+        defer { native.end() }
+        for (name, url) in [("missing", missing), ("invalid", invalid)] {
+            XCTAssertThrowsError(try OpenedSource.open(url: url))
+            assertNativeOpenBalance(native, stage: name, format: 0, transports: 0)
+        }
+        let source = try OpenedSource.open(url: valid)
+        source.close()
+        assertNativeOpenBalance(native, stage: "localRecovery", format: 1, transports: 0)
+    }
+
+    func testG0NativeFailedFiniteOpenThenRecovery() throws {
+        let native = G0NativeResourceLedger.shared
+        guard native.begin() else { XCTFail("Overlapping native capture"); return }
+        defer { native.end(); MockURLProtocol.resetFailures() }
+        MockURLProtocol.supportsRange = true
+        let url = try XCTUnwrap(URL(string: "https://mock.local/failed-open.wav"))
+        let valid = makeWAV(sampleRate: 48_000, seconds: 2, variableSignal: true)
+        for (index, status) in [401, 403, 404, 410, 503].enumerated() {
+            MockURLProtocol.resetFailures()
+            MockURLProtocol.payload = valid
+            MockURLProtocol.configureFailure(offset: 0, remaining: 100, status: status, atOrAfter: true)
+            XCTAssertThrowsError(try OpenedSource.open(url: url, sessionConfiguration: makeConfiguration()))
+            XCTAssertFalse(MockURLProtocol.rejectedOffsets().isEmpty)
+            XCTAssertEqual(MockURLProtocol.observedOffsets(), MockURLProtocol.rejectedOffsets())
+            assertNativeOpenBalance(native, stage: "finite\(status)", format: index + 1, transports: index + 1)
+        }
+        MockURLProtocol.resetFailures()
+        MockURLProtocol.payload = valid
+        let source = try OpenedSource.open(url: url, sessionConfiguration: makeConfiguration())
+        source.close()
+        XCTAssertTrue(MockURLProtocol.rejectedOffsets().isEmpty)
+        assertNativeOpenBalance(native, stage: "finiteRecovery", format: 6, transports: 6)
+    }
+
+    private func assertNativeOpenBalance(_ native: G0NativeResourceLedger, stage: String,
+                                         format: Int, transports: Int) {
+        let report = native.snapshot()
+        XCTAssertEqual(report.duplicates, 0)
+        XCTAssertEqual(report.unmatched, 0)
+        for kind in G0NativeResourceLedger.Kind.allCases {
+            let expected: Int
+            switch kind {
+            case .format: expected = format
+            case .avio, .avioBuffer, .streamRetain: expected = transports
+            default: expected = 0
+            }
+            let count = report.count(kind)
+            XCTAssertEqual(count.acquired, expected, "\(stage) \(kind) acquired")
+            XCTAssertEqual(count.released, expected, "\(stage) \(kind) released")
+            XCTAssertTrue(count.live.isEmpty, "\(stage) \(kind) live")
+        }
+        print("G0_NATIVE_OPEN stage=\(stage) \(report.fields)")
+    }
+
     func testG0NativeOwnershipTransferAndSeek() throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("g0-native-\(UUID().uuidString)", isDirectory: true)
@@ -1308,6 +1374,9 @@ final class HTTPStreamTests: XCTestCase {
         ledger.acquire(.codec, 1)
         ledger.acquire(.codec, 1)
         ledger.acquire(.frame, 1) // namespaces are independent
+        ledger.rekey(.frame, from: 1, to: 3)
+        XCTAssertEqual(ledger.snapshot().count(.frame).live, Set([UInt(3)]))
+        XCTAssertEqual(ledger.snapshot().count(.frame).acquired, 1)
         ledger.release(.codec, 2)
         let held = ledger.snapshot()
         XCTAssertEqual(held.duplicates, 1)
@@ -1315,8 +1384,8 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertEqual(held.count(.codec).live.count, 1)
         XCTAssertEqual(held.count(.frame).live.count, 1)
         ledger.release(.codec, 1)
-        ledger.release(.frame, 1)
-        ledger.release(.frame, 1)
+        ledger.release(.frame, 3)
+        ledger.release(.frame, 3)
         let done = ledger.snapshot()
         XCTAssertEqual(done.count(.codec).acquired, 1)
         XCTAssertEqual(done.count(.codec).released, 1)
