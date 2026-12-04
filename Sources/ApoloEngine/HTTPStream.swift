@@ -16,6 +16,10 @@ final class HTTPStream: @unchecked Sendable {
     private let chunkSize = 1 << 20
     private let lock = NSLock()
 
+#if DEBUG
+    private let g0Cancellation: G0FiniteCancellation?
+#endif
+
     private var totalSize: Int64?
     private var cache = Data()
     private var cacheStart: Int64 = 0
@@ -28,7 +32,8 @@ final class HTTPStream: @unchecked Sendable {
         headers: [String: String],
         configuration: URLSessionConfiguration = .default,
         diagnostics: AudioDiagnostics? = nil,
-        g0SessionDelegate: URLSessionDelegate? = nil
+        g0SessionDelegate: URLSessionDelegate? = nil,
+        g0Cancellation: G0FiniteCancellation? = nil
     ) {
         self.url = url
         self.headers = headers
@@ -36,6 +41,7 @@ final class HTTPStream: @unchecked Sendable {
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 600
         #if DEBUG
+        self.g0Cancellation = g0Cancellation
         if let g0SessionDelegate {
             // Opt-in observation of Foundation invalidation for isolated tests.
             session = URLSession(configuration: configuration, delegate: g0SessionDelegate, delegateQueue: nil)
@@ -67,6 +73,16 @@ final class HTTPStream: @unchecked Sendable {
 
         guard ensureData(at: start, needed: count) else { return 0 }
 
+#if DEBUG
+        // Linearize the byte copy against cancellation, not against AVIO
+        // ownership. Never hold the token across network waits.
+        let token = g0Cancellation
+        if let token, !token.beginActive() {
+            fail(URLError(.cancelled))
+            return 0
+        }
+        defer { token?.endActive() }
+#endif
         lock.lock()
         defer { lock.unlock() }
 
@@ -141,6 +157,12 @@ final class HTTPStream: @unchecked Sendable {
     }
 
     private func ensureData(at start: Int64, needed: Int) -> Bool {
+#if DEBUG
+        if g0Cancellation?.isCancelled == true {
+            fail(URLError(.cancelled))
+            return false
+        }
+#endif
         lock.lock()
         if loadError != nil {
             lock.unlock()
@@ -184,6 +206,12 @@ final class HTTPStream: @unchecked Sendable {
                 Thread.sleep(forTimeInterval: Double(attempt) * 0.15)
             }
 
+#if DEBUG
+            if g0Cancellation?.isCancelled == true {
+                fail(URLError(.cancelled))
+                return false
+            }
+#endif
             let requestStarted = DispatchTime.now().uptimeNanoseconds
             let response = requestRange(from: start)
             diagnostics?.record(
@@ -210,6 +238,16 @@ final class HTTPStream: @unchecked Sendable {
                         + "bytes=\(data.count) attempt=\(attempt + 1) "
                         + "ms=\(AudioDiagnostics.elapsedMs(since: requestStarted))"
                 )
+#if DEBUG
+                // A completed response may race intent cancellation. Do
+                // not publish a range after cancellation linearizes.
+                let token = g0Cancellation
+                if let token, !token.beginActive() {
+                    fail(URLError(.cancelled))
+                    return false
+                }
+                defer { token?.endActive() }
+#endif
                 switch http.statusCode {
                 case 206:
                     guard let range = Self.parseContentRange(
@@ -295,7 +333,16 @@ final class HTTPStream: @unchecked Sendable {
             result.set(data: data, response: response, error: error)
             semaphore.signal()
         }
+#if DEBUG
+        if let token = g0Cancellation {
+            guard token.start(task) else { return .failure(URLError(.cancelled)) }
+        } else {
+            task.resume()
+        }
+        defer { g0Cancellation?.finish(task) }
+#else
         task.resume()
+#endif
 
         if semaphore.wait(timeout: .now() + 60) == .timedOut {
             task.cancel()
@@ -337,6 +384,62 @@ final class HTTPStream: @unchecked Sendable {
               start >= 0, end >= start else { return nil }
         return (start, end, Int64(halves[1]))
     }
+}
+
+/// Laboratory token. The type is present in the internal initializer
+/// signature; only DEBUG builds retain/use it. One source, one serial reader.
+/// No AVIO, decoder, host or stream ownership crosses this boundary.
+final class G0FiniteCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var active: URLSessionDataTask?
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let task = active
+        active = nil
+        lock.unlock()
+        task?.cancel()
+    }
+
+    func start(_ task: URLSessionDataTask) -> Bool {
+        lock.lock()
+        guard !cancelled, active == nil else {
+            lock.unlock()
+            task.cancel()
+            return false
+        }
+        active = task
+        task.resume()
+        lock.unlock()
+        return true
+    }
+
+    func finish(_ task: URLSessionDataTask) {
+        lock.lock()
+        if active === task { active = nil }
+        lock.unlock()
+    }
+
+    // For synchronous cache publication/byte copy only. Never call user
+    // callbacks or wait for network completion while this lock is held.
+    func beginActive() -> Bool {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            return false
+        }
+        return true
+    }
+
+    func endActive() { lock.unlock() }
 }
 
 private final class FetchResult: @unchecked Sendable {

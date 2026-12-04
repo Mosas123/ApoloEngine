@@ -33,7 +33,8 @@ final class OpenedSource: @unchecked Sendable {
         isLive: Bool = false,
         onICYTitle: (@Sendable (String) -> Void)? = nil,
         liveCancellation: LiveStreamCancellation? = nil,
-        diagnostics: AudioDiagnostics? = nil
+        diagnostics: AudioDiagnostics? = nil,
+        g0FiniteCancellation: G0FiniteCancellation? = nil
     ) throws -> OpenedSource {
         var options: OpaquePointer?
         // Music headers resolve well within this; the defaults (5 MB / 5 s)
@@ -73,7 +74,8 @@ final class OpenedSource: @unchecked Sendable {
                     url: url,
                     headers: httpHeaders,
                     configuration: sessionConfiguration,
-                    diagnostics: diagnostics
+                    diagnostics: diagnostics,
+                    g0Cancellation: g0FiniteCancellation
                 )
                 guard let file = HTTPTransport(stream: fileStream) else {
                     av_dict_free(&options)
