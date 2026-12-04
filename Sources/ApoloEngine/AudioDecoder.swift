@@ -131,6 +131,9 @@ final class AudioDecoder {
             throw ApoloError.unsupportedFormat
         }
         codecContext = context
+#if DEBUG
+        G0NativeResourceLedger.shared.acquire(.codec, UInt(bitPattern: context))
+#endif
 
         guard avcodec_parameters_to_context(context, codecpar) >= 0,
               avcodec_open2(context, codec, nil) >= 0
@@ -357,7 +360,13 @@ final class AudioDecoder {
         // the biquad/limiter's previous-signal history. Recreate both with the
         // next decoded frame to prevent old audio leaking across the seek.
         if resampler != nil {
+#if DEBUG
+            let g0Key = resampler.map { UInt(bitPattern: $0) }
+#endif
             swr_free(&resampler)
+#if DEBUG
+            if let g0Key, resampler == nil { G0NativeResourceLedger.shared.release(.resampler, g0Key) }
+#endif
         }
         processingChain = nil
         reachedEnd = false
@@ -373,20 +382,50 @@ final class AudioDecoder {
     func close() {
         seekTargetTicks = nil
         if packet != nil {
+#if DEBUG
+            let g0Key = packet.map { UInt(bitPattern: $0) }
+#endif
             av_packet_free(&packet)
+#if DEBUG
+            if let g0Key, packet == nil { G0NativeResourceLedger.shared.release(.packet, g0Key) }
+#endif
         }
         if frame != nil {
+#if DEBUG
+            let g0Key = frame.map { UInt(bitPattern: $0) }
+#endif
             av_frame_free(&frame)
+#if DEBUG
+            if let g0Key, frame == nil { G0NativeResourceLedger.shared.release(.frame, g0Key) }
+#endif
         }
         readyBuffers.removeAll()
         if resampler != nil {
+#if DEBUG
+            let g0Key = resampler.map { UInt(bitPattern: $0) }
+#endif
             swr_free(&resampler)
+#if DEBUG
+            if let g0Key, resampler == nil { G0NativeResourceLedger.shared.release(.resampler, g0Key) }
+#endif
         }
         if codecContext != nil {
+#if DEBUG
+            let g0Key = codecContext.map { UInt(bitPattern: $0) }
+#endif
             avcodec_free_context(&codecContext)
+#if DEBUG
+            if let g0Key, codecContext == nil { G0NativeResourceLedger.shared.release(.codec, g0Key) }
+#endif
         }
         if formatContext != nil {
+#if DEBUG
+            let g0Key = formatContext.map { UInt(bitPattern: $0) }
+#endif
             avformat_close_input(&formatContext)
+#if DEBUG
+            if let g0Key, formatContext == nil { G0NativeResourceLedger.shared.release(.format, g0Key) }
+#endif
         }
         transport?.close()
         transport = nil
@@ -444,16 +483,31 @@ final class AudioDecoder {
             nil
         )
         guard result >= 0, let resampler else { return false }
+#if DEBUG
+        G0NativeResourceLedger.shared.acquire(.resampler, UInt(bitPattern: resampler))
+#endif
 
         guard swr_init(resampler) >= 0 else {
+#if DEBUG
+            let g0Key = self.resampler.map { UInt(bitPattern: $0) }
+#endif
             swr_free(&self.resampler)
+#if DEBUG
+            if let g0Key, self.resampler == nil { G0NativeResourceLedger.shared.release(.resampler, g0Key) }
+#endif
             return false
         }
 
         do {
             try createFormatDescription()
         } catch {
+#if DEBUG
+            let g0Key = self.resampler.map { UInt(bitPattern: $0) }
+#endif
             swr_free(&self.resampler)
+#if DEBUG
+            if let g0Key, self.resampler == nil { G0NativeResourceLedger.shared.release(.resampler, g0Key) }
+#endif
             return false
         }
 
@@ -473,12 +527,18 @@ final class AudioDecoder {
             return packet
         }
         packet = av_packet_alloc()
+#if DEBUG
+        if let packet { G0NativeResourceLedger.shared.acquire(.packet, UInt(bitPattern: packet)) }
+#endif
         return packet
     }
 
     private func ensureFrame() -> UnsafeMutablePointer<AVFrame>? {
         if let frame { return frame }
         frame = av_frame_alloc()
+#if DEBUG
+        if let frame { G0NativeResourceLedger.shared.acquire(.frame, UInt(bitPattern: frame)) }
+#endif
         return frame
     }
 
