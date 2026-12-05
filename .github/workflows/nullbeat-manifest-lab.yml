@@ -25,7 +25,7 @@ jobs:
               print("MANIFEST_CONFIG_INVALID")
               raise SystemExit(1)
           opener = urllib.request.build_opener(NoRedirect())
-          import re, hashlib
+          import re, hashlib, ipaddress, socket
           class MediaRedirect(urllib.request.HTTPRedirectHandler):
               max_redirections=3
               max_repeats=2
@@ -59,6 +59,11 @@ jobs:
                           status=r.code
                           if status in (301,302,303,307,308):
                               dest=urllib.parse.urlsplit(urllib.parse.urljoin(u,r.headers.get("Location","")))
+                              host=dest.hostname or ""
+                              # Only publish recognized public CDN suffixes, never arbitrary host labels.
+                              suffixes=("cloudfront.net","r2.cloudflarestorage.com","b-cdn.net","bunnycdn.com","amazonaws.com","backblazeb2.com","digitaloceanspaces.com","torbox.app","torbox.net","torboxcdn.com")
+                              family=next((x for x in suffixes if host==x or host.endswith("."+x)),"unclassified")
+                              print("CDN_FAMILY",track,family)
                               print("REDIRECT_FLAGS",track,json.dumps({"https":dest.scheme=="https","sameHost":dest.hostname==v.hostname,"torboxDomain":bool(dest.hostname and (dest.hostname=="torbox.app" or dest.hostname.endswith(".torbox.app"))),"query":bool(dest.query),"userinfo":bool(dest.username or dest.password)}))
                           cr=r.headers.get("Content-Range","")
                           match=re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)",cr)
@@ -69,6 +74,8 @@ jobs:
                           print("RANGE",track,label,start,end,"HTTP",status,"CR",parsed,"TYPE",kind,"SAMPLED",len(data),"MS",round((time.monotonic()-t)*1000),"ERROR_HASH",hashlib.sha256(data).hexdigest() if status>=400 else "-")
                           return parsed[2] if status==206 and parsed and parsed[0]==start else None
                   total=probe(0,0,"size")
+                  # Discovery only: do not follow unverified external destinations.
+                  continue
                   if total is None:
                       print("SKIP_NO_TOTAL",track)
                       failures+=1
