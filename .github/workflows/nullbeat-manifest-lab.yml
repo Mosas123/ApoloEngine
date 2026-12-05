@@ -7,11 +7,11 @@ permissions: {}
 jobs:
   manifest:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
     env:
       NULLBEAT_MANIFEST: ${{ secrets.NULLBEAT_MANIFEST }}
     steps:
-      - name: Inspect resolver schema without exposing credentials
+      - name: Probe authorized byte ranges without retaining audio
         shell: bash
         run: |
           python3 - <<'PY'
@@ -25,37 +25,50 @@ jobs:
               print("MANIFEST_CONFIG_INVALID")
               raise SystemExit(1)
           opener = urllib.request.build_opener(NoRedirect())
-          for track in ("455598286","383058130"):
-              start=time.monotonic()
+          import re, hashlib
+          failures=0
+          for track, offsets in (("455598286",[15728640,15437512]),("383058130",[13598720,13614306,9575867,4194304])):
               try:
                   endpoint=url.rsplit("/",1)[0]+"/stream/"+track+"?atmos=false&quality=lossless"
                   with opener.open(urllib.request.Request(endpoint,headers={"Accept":"application/json","User-Agent":"ApoloEngine-Lab/1"}),timeout=15) as r:
                       raw=r.read(262145)
-                      print("TRACK",track,"HTTP",r.status,"BYTES",len(raw),"MS",round((time.monotonic()-start)*1000))
-                  if len(raw)>262144:
-                      raise ValueError()
+                  if len(raw)>262144: raise ValueError()
                   m=json.loads(raw)
-                  if not isinstance(m,dict):
+                  u=m["url"]
+                  v=urllib.parse.urlsplit(u)
+                  if v.scheme!="https" or not v.hostname or not (v.hostname=="torbox.app" or v.hostname.endswith(".torbox.app")) or v.username or v.password or v.port not in (None,443) or m.get("encrypted") is True:
                       raise ValueError()
-                  allowed=("url","quality","codec","container","sampleRate","bitDepth","size","bitrate","format","encrypted","expiresAt","expiresInSeconds","headers","behaviorHints","proxyHeaders","manifest")
-                  print("FIELDS",track,json.dumps({k:type(m[k]).__name__ for k in allowed if k in m}),"OTHER",sum(k not in allowed for k in m))
-                  expiry=m.get("expiresAt")
-                  print("EXPIRY_STATE",track,"absent" if "expiresAt" not in m else type(expiry).__name__)
-                  print("FORMAT_FLAGS",track,json.dumps({"flac":str(m.get("codec","")).lower()=="flac","lossless":str(m.get("quality","")).lower()=="lossless","encrypted":m.get("encrypted") is True}))
-                  u=m.get("url")
-                  if isinstance(u,str):
-                      v=urllib.parse.urlsplit(u)
-                      print("URL_FLAGS",track,json.dumps({"https":v.scheme=="https","query":bool(v.query),"sameHost":v.hostname==p.hostname,"torboxDomain":bool(v.hostname and (v.hostname=="torbox.app" or v.hostname.endswith(".torbox.app")))}))
-                  now=time.time()
-                  if type(expiry) is int:
-                      unit="seconds" if 1000000000<=expiry<10000000000 else "milliseconds" if 1000000000000<=expiry<10000000000000 else "unknown"
-                      remaining=round(expiry/(1000 if unit=="milliseconds" else 1)-now) if unit!="unknown" else None
-                      print("EXPIRY",track,"UNIT_CANDIDATE",unit,"REMAINING_SECONDS",remaining)
-                  else:
-                      print("EXPIRY",track,"MISSING_OR_INVALID")
-                  print("DIRECT_URL_PRESENT",track,isinstance(m.get("url"),str))
-              except urllib.error.HTTPError as e:
-                  print("TRACK_HTTP_ERROR",track,e.code)
+                  total=None
+                  def probe(start,end,label):
+                      t=time.monotonic()
+                      try:
+                          r=opener.open(urllib.request.Request(u,headers={"Range":f"bytes={start}-{end}","Accept-Encoding":"identity","User-Agent":"ApoloEngine-Lab/1","Cache-Control":"no-cache"}),timeout=10)
+                      except urllib.error.HTTPError as e:
+                          r=e
+                      with r:
+                          status=r.code
+                          cr=r.headers.get("Content-Range","")
+                          match=re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)",cr)
+                          parsed=tuple(map(int,match.groups())) if match else None
+                          ct=r.headers.get("Content-Type","").split(";")[0].lower()
+                          kind=ct if ct in ("audio/flac","audio/x-flac","application/octet-stream","text/html","application/json","text/plain") else "other"
+                          data=r.read(4096) if status>=400 else r.read(1)
+                          print("RANGE",track,label,start,end,"HTTP",status,"CR",parsed,"TYPE",kind,"SAMPLED",len(data),"MS",round((time.monotonic()-t)*1000),"ERROR_HASH",hashlib.sha256(data).hexdigest() if status>=400 else "-")
+                          return parsed[2] if status==206 and parsed and parsed[0]==start else None
+                  total=probe(0,0,"size")
+                  if total is None:
+                      print("SKIP_NO_TOTAL",track)
+                      failures+=1
+                      continue
+                  for start in offsets:
+                      if start>=total:
+                          print("SKIP_OUTSIDE",track,start,total)
+                          continue
+                      end=start+1048575
+                      probe(start,end,"original")
+                      probe(start,min(end,total-1),"clamped")
               except Exception as e:
                   print("TRACK_ERROR",track,type(e).__name__)
+                  failures+=1
+          print("TRANSPORT_COMPLETE","setup_failures",failures)
           PY
