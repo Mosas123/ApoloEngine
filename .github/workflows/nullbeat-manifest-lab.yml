@@ -26,6 +26,16 @@ jobs:
               raise SystemExit(1)
           opener = urllib.request.build_opener(NoRedirect())
           import re, hashlib
+          class MediaRedirect(urllib.request.HTTPRedirectHandler):
+              max_redirections=3
+              max_repeats=2
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  d=urllib.parse.urlsplit(newurl)
+                  if d.scheme!="https" or not d.hostname or not (d.hostname=="torbox.app" or d.hostname.endswith(".torbox.app")) or d.username or d.password or d.port not in (None,443):
+                      return None
+                  print("REDIRECT_ALLOWED",code,"range_preserved",bool(req.get_header("Range")))
+                  return urllib.request.Request(newurl,headers={"Range":req.get_header("Range"),"Accept-Encoding":"identity","User-Agent":"ApoloEngine-Lab/1","Cache-Control":"no-cache"})
+          media_opener=urllib.request.build_opener(MediaRedirect())
           failures=0
           for track, offsets in (("455598286",[15728640,15437512]),("383058130",[13598720,13614306,9575867,4194304])):
               try:
@@ -42,11 +52,14 @@ jobs:
                   def probe(start,end,label):
                       t=time.monotonic()
                       try:
-                          r=opener.open(urllib.request.Request(u,headers={"Range":f"bytes={start}-{end}","Accept-Encoding":"identity","User-Agent":"ApoloEngine-Lab/1","Cache-Control":"no-cache"}),timeout=10)
+                          r=media_opener.open(urllib.request.Request(u,headers={"Range":f"bytes={start}-{end}","Accept-Encoding":"identity","User-Agent":"ApoloEngine-Lab/1","Cache-Control":"no-cache"}),timeout=10)
                       except urllib.error.HTTPError as e:
                           r=e
                       with r:
                           status=r.code
+                          if status in (301,302,303,307,308):
+                              dest=urllib.parse.urlsplit(urllib.parse.urljoin(u,r.headers.get("Location","")))
+                              print("REDIRECT_FLAGS",track,json.dumps({"https":dest.scheme=="https","sameHost":dest.hostname==v.hostname,"torboxDomain":bool(dest.hostname and (dest.hostname=="torbox.app" or dest.hostname.endswith(".torbox.app"))),"query":bool(dest.query),"userinfo":bool(dest.username or dest.password)}))
                           cr=r.headers.get("Content-Range","")
                           match=re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)",cr)
                           parsed=tuple(map(int,match.groups())) if match else None
