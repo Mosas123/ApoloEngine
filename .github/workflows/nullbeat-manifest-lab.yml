@@ -1,4 +1,4 @@
-name: Nullbeat isolated manifest probe
+name: Nullbeat isolated resolution probe
 on:
   push:
     branches: ['lab/nullbeat-manifest-20261205']
@@ -25,42 +25,38 @@ jobs:
               print("MANIFEST_CONFIG_INVALID")
               raise SystemExit(1)
           opener = urllib.request.build_opener(NoRedirect())
-          start = time.monotonic()
+          start=time.monotonic()
           try:
-              with opener.open(urllib.request.Request(url, headers={"Accept":"application/json","User-Agent":"ApoloEngine-Lab/1"}), timeout=20) as r:
-                  raw = r.read(262145)
-                  print("HTTP_STATUS", r.status, "BYTES", len(raw), "MS", round((time.monotonic()-start)*1000))
+              endpoint=url.rsplit("/",1)[0]+"/stream/track/455598286.json"
+              with opener.open(urllib.request.Request(endpoint,headers={"Accept":"application/json","User-Agent":"ApoloEngine-Lab/1"}),timeout=60) as r:
+                  raw=r.read(262145)
+                  print("RESOLUTION_HTTP",r.status,"BYTES",len(raw),"MS",round((time.monotonic()-start)*1000))
               if len(raw)>262144:
                   raise ValueError()
               m=json.loads(raw)
               if not isinstance(m,dict):
                   raise ValueError()
-              print("MANIFEST_FIELDS", json.dumps({k:k in m for k in ["id","name","version","resources","types","catalogs","behaviorHints"]}))
-              resources=m.get("resources",[])
-              known=["catalog","meta","stream","subtitles","search"]
-              names=[x if isinstance(x,str) else x.get("name") if isinstance(x,dict) else None for x in resources] if isinstance(resources,list) else []
-              print("RESOURCE_FLAGS",json.dumps({k:k in names for k in known}))
-              types=m.get("types",[])
-              print("TYPE_FLAGS",json.dumps({k:k in types for k in ["music","track","album","artist","song"]}) if isinstance(types,list) else "{}")
-              print("MANIFEST_PROBE_PASS")
-              base=url.rsplit("/",1)[0]
-              probe=base+"/stream/track/apolo-lab-invalid-id.json"
-              t=time.monotonic()
-              try:
-                  with opener.open(urllib.request.Request(probe,headers={"Accept":"application/json","User-Agent":"ApoloEngine-Lab/1"}),timeout=20) as response:
-                      data=response.read(262145)
-                      print("RESOLVER_CONTROL_STATUS",response.status,"BYTES",len(data),"MS",round((time.monotonic()-t)*1000))
-                  if len(data)>262144:
-                      raise ValueError()
-                  result=json.loads(data)
-                  print("RESOLVER_CONTROL_SCHEMA",json.dumps({k:k in result for k in ["streams","error","message","retryAfter"]}) if isinstance(result,dict) else "{}")
-              except urllib.error.HTTPError as error:
-                  print("RESOLVER_CONTROL_HTTP",error.code,"RETRY_AFTER_PRESENT",bool(error.headers.get("Retry-After")))
-              print("RESOLVER_NEGATIVE_CONTROL_COMPLETE")
+              streams=m.get("streams",[])
+              print("RESOLUTION_SCHEMA",json.dumps({k:k in m for k in ["streams","error","message","retryAfter"]}))
+              if not isinstance(streams,list):
+                  raise ValueError()
+              print("STREAM_COUNT",len(streams))
+              for s in streams[:20]:
+                  if not isinstance(s,dict):
+                      continue
+                  hints=s.get("behaviorHints",{})
+                  hints=hints if isinstance(hints,dict) else {}
+                  print("STREAM_FLAGS",json.dumps({k:k in s for k in ["url","externalUrl","name","title","description","expiresAt","expiresInSeconds","headers","behaviorHints","codec","container","quality","infoHash"]}))
+                  print("HINT_FLAGS",json.dumps({k:k in hints for k in ["proxyHeaders","notWebReady","filename","videoSize","bingeGroup"]}))
+                  u=s.get("url")
+                  if isinstance(u,str):
+                      v=urllib.parse.urlsplit(u)
+                      print("URL_FLAGS",json.dumps({"https":v.scheme=="https","query":bool(v.query),"sameHost":v.hostname==p.hostname}))
+              print("RESOLUTION_INSPECTION_COMPLETE")
           except urllib.error.HTTPError as e:
-              print("MANIFEST_HTTP_ERROR",e.code)
+              print("RESOLUTION_HTTP_ERROR",e.code,"RETRY_AFTER_PRESENT",bool(e.headers.get("Retry-After")))
               raise SystemExit(1)
           except Exception as e:
-              print("MANIFEST_PROBE_ERROR",type(e).__name__)
+              print("RESOLUTION_ERROR",type(e).__name__)
               raise SystemExit(1)
           PY
