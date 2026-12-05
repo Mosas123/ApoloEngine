@@ -31,7 +31,7 @@ jobs:
               max_repeats=2
               def redirect_request(self,req,fp,code,msg,headers,newurl):
                   d=urllib.parse.urlsplit(newurl)
-                  if d.scheme!="https" or not d.hostname or not (d.hostname=="torbox.app" or d.hostname.endswith(".torbox.app")) or d.username or d.password or d.port not in (None,443):
+                  if d.scheme!="https" or not d.hostname or not (d.hostname=="torbox.app" or d.hostname.endswith(".torbox.app") or d.hostname=="tb-cdn.io" or d.hostname.endswith(".tb-cdn.io")) or d.username or d.password or d.port not in (None,443):
                       return None
                   print("REDIRECT_ALLOWED",code,"range_preserved",bool(req.get_header("Range")))
                   return urllib.request.Request(newurl,headers={"Range":req.get_header("Range"),"Accept-Encoding":"identity","User-Agent":"ApoloEngine-Lab/1","Cache-Control":"no-cache"})
@@ -77,8 +77,6 @@ jobs:
                           print("RANGE",track,label,start,end,"HTTP",status,"CR",parsed,"TYPE",kind,"SAMPLED",len(data),"MS",round((time.monotonic()-t)*1000),"ERROR_HASH",hashlib.sha256(data).hexdigest() if status>=400 else "-")
                           return parsed[2] if status==206 and parsed and parsed[0]==start else None
                   total=probe(0,0,"size")
-                  # Discovery only: do not follow unverified external destinations.
-                  continue
                   if total is None:
                       print("SKIP_NO_TOTAL",track)
                       failures+=1
