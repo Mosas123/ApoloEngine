@@ -1,0 +1,137 @@
+name: E6 HTTP range bounds and recovery laboratory
+
+on:
+  push:
+    branches: [lab/e6-http-integration-20261205]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apolo-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: HTTP range ${{ matrix.arm }}
+    runs-on: macos-26
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [candidate]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify exact current base and candidate scope
+        env:
+          LAB_ARM: ${{ matrix.arm }}
+        run: |
+          set -euo pipefail
+          BASE=af6a4973144375f6fe39c323dbba383822cbf5a0
+          SRC=Sources/ApoloEngine/HTTPStream.swift
+          TEST=Tests/ApoloEngineTests/HTTPStreamTests.swift
+          git merge-base --is-ancestor "$BASE" HEAD
+          git diff --exit-code "$BASE" HEAD -- Sources Tests Package.swift ":(exclude)$SRC" ":(exclude)$TEST"
+          test "$(git hash-object Package.swift)" = 784223bdce017ef9767d2716cfe96f8129c67231
+          test "$(git rev-parse "$BASE:$SRC")" = 43aafb70e839b2ed6300896252133a6a1da2cfee
+          mkdir -p lab-report
+          git diff "$BASE" HEAD -- "$SRC" "$TEST" > lab-report/candidate.diff
+          if [ "$LAB_ARM" = baseline ]; then
+            git show "$BASE:$SRC" > "$SRC"
+            test "$(git hash-object "$SRC")" = 43aafb70e839b2ed6300896252133a6a1da2cfee
+            python3 -c 'from pathlib import Path; p=Path("Tests/ApoloEngineTests/HTTPStreamTests.swift"); s=p.read_text(); assert s.count("private let expectsBoundedRange = true")==1; p.write_text(s.replace("private let expectsBoundedRange = true","private let expectsBoundedRange = false"))'
+          fi
+          printf 'arm=%s\nhead=%s\nsource=%s\ntests=%s\nmanifest=%s\n' "$LAB_ARM" "$(git rev-parse HEAD)" "$(git hash-object "$SRC")" "$(git hash-object "$TEST")" "$(git hash-object Package.swift)" | tee lab-report/pins.txt
+
+      - name: Set up Xcode
+        uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: latest-stable
+
+      - name: Show toolchain
+        run: |
+          swift --version
+          xcodebuild -version
+
+      - name: Cache SwiftPM clones
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm/repositories
+          key: swiftpm-repos-${{ hashFiles('Package.swift') }}
+          restore-keys: swiftpm-repos-
+
+      - name: Resolve dependencies
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies \
+            -scheme ApoloEngine \
+            -destination 'generic/platform=iOS Simulator' \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/a2-full-packages"
+          python3 - "$RUNNER_TEMP/a2-full-packages" <<'PY'
+          import pathlib, subprocess, sys
+          root = pathlib.Path(sys.argv[1]) / 'checkouts'
+          matches = [p for p in root.iterdir() if p.name.lower() == 'ffmpegbuild']
+          assert len(matches) == 1
+          got = subprocess.check_output(['git','-C',str(matches[0]),'rev-parse','HEAD'], text=True).strip()
+          assert got == 'c12701ebf9b51fab0940948dd630c22f041fcfe9', got
+          print('FFMPEG_BUILD_RESOLVED=' + got)
+          PY
+
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -scheme ApoloEngine \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath .build/DerivedData \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/a2-full-packages" \
+            -disableAutomaticPackageResolution \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 120 \
+            -maximum-test-execution-time-allowance 300
+
+      - name: Pick a simulator
+        id: sim
+        run: |
+          NAME=$(xcrun simctl list devices available \
+            | sed -n 's/^[[:space:]]*\(iPhone[^()]*\) (.*/\1/p' \
+            | head -1 \
+            | sed 's/[[:space:]]*$//')
+          test -n "$NAME"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "Testing on: $NAME"
+
+      - name: Test
+        env:
+          LAB_ARM: ${{ matrix.arm }}
+        run: |
+          set -euo pipefail
+          args=(-scheme ApoloEngine)
+          if [ "$LAB_ARM" = baseline ]; then args+=("-only-testing:ApoloEngineTests/HTTPStreamTests"); fi
+          xcodebuild test -parallel-testing-enabled NO -resultBundlePath "$PWD/lab-report/tests.xcresult" "${args[@]}" \
+            -destination "platform=iOS Simulator,name=${{ steps.sim.outputs.name }}" \
+            -derivedDataPath .build/DerivedData \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/a2-full-packages" \
+            -disableAutomaticPackageResolution \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 120 \
+            -maximum-test-execution-time-allowance 300 2>&1 | tee lab-report/test.log
+      - name: Preserve laboratory results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e6-http-range-${{ matrix.arm }}
+          path: lab-report/
+          if-no-files-found: error
