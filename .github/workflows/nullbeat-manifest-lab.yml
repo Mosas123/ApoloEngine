@@ -37,7 +37,7 @@ jobs:
                   return urllib.request.Request(newurl,headers={"Range":req.get_header("Range"),"Accept-Encoding":"identity","User-Agent":"ApoloEngine-Lab/1","Cache-Control":"no-cache"})
           media_opener=urllib.request.build_opener(MediaRedirect())
           failures=0
-          for track, offsets in (("455598286",[15728640,15437512]),("383058130",[13598720,13614306,9575867,4194304])):
+          for track, offsets in (("383058130",[13614306,13598720,4194304]),):
               try:
                   endpoint=url.rsplit("/",1)[0]+"/stream/"+track+"?atmos=false&quality=lossless"
                   with opener.open(urllib.request.Request(endpoint,headers={"Accept":"application/json","User-Agent":"ApoloEngine-Lab/1"}),timeout=15) as r:
@@ -49,6 +49,8 @@ jobs:
                   if v.scheme!="https" or not v.hostname or not (v.hostname=="torbox.app" or v.hostname.endswith(".torbox.app")) or v.username or v.password or v.port not in (None,443) or m.get("encrypted") is True:
                       raise ValueError()
                   total=None
+                  identities={}
+                  counts={"valid206":0,"http400":0,"other":0}
                   def probe(start,end,label):
                       t=time.monotonic()
                       try:
@@ -73,9 +75,14 @@ jobs:
                           parsed=tuple(map(int,match.groups())) if match else None
                           ct=r.headers.get("Content-Type","").split(";")[0].lower()
                           kind=ct if ct in ("audio/flac","audio/x-flac","application/octet-stream","text/html","application/json","text/plain") else "other"
-                          data=r.read(4096) if status>=400 else r.read(1)
+                          final=r.geturl()
+                          identity=identities.setdefault(final,len(identities)+1)
+                          data=r.read(4096) if status>=400 else r.read(1048577) if status==206 else b""
+                          valid=status==206 and parsed is not None and parsed[0]==start and parsed[1]==min(end,parsed[2]-1) and len(data)==parsed[1]-parsed[0]+1 and (total is None or total==parsed[2])
+                          counts["valid206" if valid else "http400" if status==400 else "other"]+=1
+                          print("VALIDATION",track,label,"URL_ID",identity,"VALID206",valid,"BODY_BYTES",len(data))
                           print("RANGE",track,label,start,end,"HTTP",status,"CR",parsed,"TYPE",kind,"SAMPLED",len(data),"MS",round((time.monotonic()-t)*1000),"ERROR_HASH",hashlib.sha256(data).hexdigest() if status>=400 else "-")
-                          return parsed[2] if status==206 and parsed and parsed[0]==start else None
+                          return parsed[2] if valid else None
                   total=probe(0,0,"size")
                   if total is None:
                       print("SKIP_NO_TOTAL",track)
@@ -86,8 +93,12 @@ jobs:
                           print("SKIP_OUTSIDE",track,start,total)
                           continue
                       end=start+1048575
-                      probe(start,end,"original")
-                      probe(start,min(end,total-1),"clamped")
+                      for cycle in range(2):
+                          variants=[("original",end),("clamped",min(end,total-1))]
+                          if cycle%2: variants.reverse()
+                          for label,stop in variants:
+                              probe(start,stop,f"{label}-{cycle}")
+                  print("COUNTS",track,json.dumps(counts),"FINAL_URL_IDENTITIES",len(identities))
               except Exception as e:
                   print("TRACK_ERROR",track,type(e).__name__)
                   failures+=1
