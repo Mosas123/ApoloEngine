@@ -43,6 +43,20 @@ jobs:
               types=m.get("types",[])
               print("TYPE_FLAGS",json.dumps({k:k in types for k in ["music","track","album","artist","song"]}) if isinstance(types,list) else "{}")
               print("MANIFEST_PROBE_PASS")
+              base=url.rsplit("/",1)[0]
+              probe=base+"/stream/track/apolo-lab-invalid-id.json"
+              t=time.monotonic()
+              try:
+                  with opener.open(urllib.request.Request(probe,headers={"Accept":"application/json","User-Agent":"ApoloEngine-Lab/1"}),timeout=20) as response:
+                      data=response.read(262145)
+                      print("RESOLVER_CONTROL_STATUS",response.status,"BYTES",len(data),"MS",round((time.monotonic()-t)*1000))
+                  if len(data)>262144:
+                      raise ValueError()
+                  result=json.loads(data)
+                  print("RESOLVER_CONTROL_SCHEMA",json.dumps({k:k in result for k in ["streams","error","message","retryAfter"]}) if isinstance(result,dict) else "{}")
+              except urllib.error.HTTPError as error:
+                  print("RESOLVER_CONTROL_HTTP",error.code,"RETRY_AFTER_PRESENT",bool(error.headers.get("Retry-After")))
+              print("RESOLVER_NEGATIVE_CONTROL_COMPLETE")
           except urllib.error.HTTPError as e:
               print("MANIFEST_HTTP_ERROR",e.code)
               raise SystemExit(1)
