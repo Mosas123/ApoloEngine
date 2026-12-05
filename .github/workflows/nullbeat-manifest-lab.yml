@@ -64,6 +64,9 @@ jobs:
                               suffixes=("cloudfront.net","r2.cloudflarestorage.com","b-cdn.net","bunnycdn.com","amazonaws.com","backblazeb2.com","digitaloceanspaces.com","torbox.app","torbox.net","torboxcdn.com")
                               family=next((x for x in suffixes if host==x or host.endswith("."+x)),"unclassified")
                               print("CDN_FAMILY",track,family)
+                              if re.fullmatch(r"[a-z0-9.-]{1,253}",host) and "." in host:
+                                  # Publish only final two DNS labels; never URL, path, query or subdomain.
+                                  print("DEST_SUFFIX",track,".".join(host.split(".")[-2:]))
                               print("REDIRECT_FLAGS",track,json.dumps({"https":dest.scheme=="https","sameHost":dest.hostname==v.hostname,"torboxDomain":bool(dest.hostname and (dest.hostname=="torbox.app" or dest.hostname.endswith(".torbox.app"))),"query":bool(dest.query),"userinfo":bool(dest.username or dest.password)}))
                           cr=r.headers.get("Content-Range","")
                           match=re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)",cr)
