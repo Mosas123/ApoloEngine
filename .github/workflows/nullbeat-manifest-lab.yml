@@ -11,7 +11,7 @@ jobs:
     env:
       NULLBEAT_MANIFEST: ${{ secrets.NULLBEAT_MANIFEST }}
     steps:
-      - name: Inspect manifest without exposing credentials
+      - name: Inspect resolver schema without exposing credentials
         shell: bash
         run: |
           python3 - <<'PY'
@@ -27,7 +27,7 @@ jobs:
           opener = urllib.request.build_opener(NoRedirect())
           start=time.monotonic()
           try:
-              endpoint=url.rsplit("/",1)[0]+"/stream/track/455598286.json"
+              endpoint=url.rsplit("/",1)[0]+"/stream/track/383058130.json"
               with opener.open(urllib.request.Request(endpoint,headers={"Accept":"application/json","User-Agent":"ApoloEngine-Lab/1"}),timeout=60) as r:
                   raw=r.read(262145)
                   print("RESOLUTION_HTTP",r.status,"BYTES",len(raw),"MS",round((time.monotonic()-start)*1000))
@@ -36,6 +36,20 @@ jobs:
               m=json.loads(raw)
               if not isinstance(m,dict):
                   raise ValueError()
+              allowed = ["streams","stream","url","streamUrl","audioUrl","data","result","track","name","title","description","quality","qualityTier","mimeType","codec","container","bitrate","bitDepth","sampleRate","sampleRateHz","expiresAt","expiresInSeconds","headers","behaviorHints","error","message","retryAfter","encrypted","isEncrypted","type","id"]
+              def inspect(obj, depth=0):
+                  if depth>3:
+                      return
+                  if isinstance(obj,dict):
+                      print("SCHEMA",depth,json.dumps({k:type(obj[k]).__name__ for k in allowed if k in obj}),"UNKNOWN_KEYS",sum(k not in allowed for k in obj))
+                      for k in allowed:
+                          if k in obj and k not in ("headers","behaviorHints"):
+                              inspect(obj[k],depth+1)
+                  elif isinstance(obj,list):
+                      print("ARRAY",depth,len(obj))
+                      for item in obj[:3]:
+                          inspect(item,depth+1)
+              inspect(m)
               streams=m.get("streams",[])
               print("RESOLUTION_SCHEMA",json.dumps({k:k in m for k in ["streams","error","message","retryAfter"]}))
               if not isinstance(streams,list):
