@@ -1,0 +1,52 @@
+name: Nullbeat isolated manifest probe
+on:
+  push:
+    branches: ['lab/nullbeat-manifest-20261205']
+    paths: ['.github/workflows/nullbeat-manifest-lab.yml']
+permissions: {}
+jobs:
+  manifest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      NULLBEAT_MANIFEST: ${{ secrets.NULLBEAT_MANIFEST }}
+    steps:
+      - name: Inspect manifest without exposing credentials
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, urllib.request, urllib.parse, json, time
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          url = os.environ.get("NULLBEAT_MANIFEST", "")
+          p = urllib.parse.urlsplit(url)
+          if p.scheme != "https" or p.hostname != "nullbeat.thevolecitor.qzz.io" or p.username or p.password or p.port not in (None,443) or not p.path.endswith("/manifest.json"):
+              print("MANIFEST_CONFIG_INVALID")
+              raise SystemExit(1)
+          opener = urllib.request.build_opener(NoRedirect())
+          start = time.monotonic()
+          try:
+              with opener.open(urllib.request.Request(url, headers={"Accept":"application/json","User-Agent":"ApoloEngine-Lab/1"}), timeout=20) as r:
+                  raw = r.read(262145)
+                  print("HTTP_STATUS", r.status, "BYTES", len(raw), "MS", round((time.monotonic()-start)*1000))
+              if len(raw)>262144:
+                  raise ValueError()
+              m=json.loads(raw)
+              if not isinstance(m,dict):
+                  raise ValueError()
+              print("MANIFEST_FIELDS", json.dumps({k:k in m for k in ["id","name","version","resources","types","catalogs","behaviorHints"]}))
+              resources=m.get("resources",[])
+              known=["catalog","meta","stream","subtitles","search"]
+              names=[x if isinstance(x,str) else x.get("name") if isinstance(x,dict) else None for x in resources] if isinstance(resources,list) else []
+              print("RESOURCE_FLAGS",json.dumps({k:k in names for k in known}))
+              types=m.get("types",[])
+              print("TYPE_FLAGS",json.dumps({k:k in types for k in ["music","track","album","artist","song"]}) if isinstance(types,list) else "{}")
+              print("MANIFEST_PROBE_PASS")
+          except urllib.error.HTTPError as e:
+              print("MANIFEST_HTTP_ERROR",e.code)
+              raise SystemExit(1)
+          except Exception as e:
+              print("MANIFEST_PROBE_ERROR",type(e).__name__)
+              raise SystemExit(1)
+          PY
