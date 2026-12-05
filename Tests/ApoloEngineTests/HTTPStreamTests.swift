@@ -1,9 +1,11 @@
 import CoreMedia
+import AetherLibavformat
 import Foundation
 import XCTest
 @testable import ApoloEngine
 
 final class HTTPStreamTests: XCTestCase {
+    private let expectsTailFix = true
     override func setUp() {
         super.setUp()
         MockURLProtocol.resetFailures()
@@ -225,6 +227,182 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertFalse(logged.contains("PRIVATE_TOKEN"))
         XCTAssertFalse(logged.contains("PRIVATE_AUTH"))
         XCTAssertFalse(logged.contains("mock.local"))
+    }
+
+
+    // The two arms use identical assertions except for the explicit expected
+    // baseline observation. This is a synthetic byte fixture, not user audio.
+    func testLabExactTailAtObservedOffsets() throws {
+        let lastStart = 24_117_248
+        let rejectedStart = 24_379_392
+        let total = 24_404_220
+        let pattern = Data((0..<256).map { UInt8($0) })
+        var payload = Data(capacity: total)
+        for _ in 0..<(total / 256) { payload.append(pattern) }
+        payload.append(pattern.prefix(total % 256))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = payload
+        MockURLProtocol.configureFailure(offset: rejectedStart, remaining: 5, status: 400)
+        let stream = HTTPStream(url: URL(string: "https://mock.local/tail")!,
+                                headers: [:], configuration: makeConfiguration())
+        XCTAssertEqual(stream.seek(offset: Int64(lastStart), whence: 0), Int64(lastStart))
+        var one = [UInt8](repeating: 0, count: 1)
+        XCTAssertEqual(one.withUnsafeMutableBufferPointer {
+            stream.read(into: $0.baseAddress!, count: 1)
+        }, 1)
+        XCTAssertEqual(one[0], payload[lastStart])
+        XCTAssertEqual(stream.seek(offset: Int64(rejectedStart), whence: 0), Int64(rejectedStart))
+        let transport = try XCTUnwrap(HTTPTransport(stream: stream))
+        defer { transport.close() }
+        let context = try XCTUnwrap(transport.context)
+        let callback = try XCTUnwrap(context.pointee.read_packet)
+        let opaque = try XCTUnwrap(context.pointee.opaque)
+        var bytes = [UInt8](repeating: 0xA5, count: 32_768)
+        let n = bytes.withUnsafeMutableBufferPointer {
+            callback(opaque, $0.baseAddress!, Int32($0.count))
+        }
+        if expectsTailFix {
+            XCTAssertEqual(n, 24_828)
+            XCTAssertEqual(Data(bytes.prefix(24_828)), payload.subdata(in: rejectedStart..<total))
+            XCTAssertTrue(bytes.dropFirst(24_828).allSatisfy { $0 == 0xA5 })
+            XCTAssertEqual(stream.seek(offset: 0, whence: 1), Int64(total))
+            XCTAssertEqual(bytes.withUnsafeMutableBufferPointer {
+                callback(opaque, $0.baseAddress!, Int32($0.count))
+            }, -541_478_725)
+            XCTAssertFalse(stream.hasError)
+            XCTAssertEqual(MockURLProtocol.requests(at: rejectedStart), 0)
+        } else {
+            XCTAssertEqual(n, -5)
+            XCTAssertTrue(stream.hasError)
+            XCTAssertEqual(stream.seek(offset: 0, whence: 1), Int64(rejectedStart))
+            XCTAssertEqual(MockURLProtocol.requests(at: rejectedStart), 1)
+        }
+        XCTAssertEqual(MockURLProtocol.requests(at: lastStart), 1)
+        print("HTTP_TAIL_LAB exactTail fixed=\(expectsTailFix) bytes=\(n) redundant=\(MockURLProtocol.requests(at: rejectedStart)) error=\(stream.hasError)")
+    }
+
+    func testLabInteriorBoundaryShortReadPreservesBytes() {
+        let boundary = 1 << 20
+        let payload = Data(repeating: 0x42, count: boundary) + Data((0..<80).map { UInt8($0) })
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = payload
+        let stream = HTTPStream(url: URL(string: "https://mock.local/interior")!,
+                                headers: [:], configuration: makeConfiguration())
+        var one = [UInt8](repeating: 0, count: 1)
+        XCTAssertEqual(one.withUnsafeMutableBufferPointer { stream.read(into: $0.baseAddress!, count: 1) }, 1)
+        let start = boundary - 17
+        XCTAssertEqual(stream.seek(offset: Int64(start), whence: 0), Int64(start))
+        var received = Data()
+        for _ in 0..<4 {
+            let remaining = 64 - received.count
+            if remaining == 0 { break }
+            var bytes = [UInt8](repeating: 0, count: remaining)
+            let n = bytes.withUnsafeMutableBufferPointer {
+                stream.read(into: $0.baseAddress!, count: remaining)
+            }
+            XCTAssertGreaterThan(n, 0)
+            guard n > 0, n <= remaining else { break }
+            if received.isEmpty { XCTAssertEqual(n, expectsTailFix ? 17 : 64) }
+            received.append(contentsOf: bytes.prefix(n))
+        }
+        XCTAssertEqual(received, payload.subdata(in: start..<(start + 64)))
+        XCTAssertEqual(stream.seek(offset: 0, whence: 1), Int64(start + 64))
+        XCTAssertEqual(MockURLProtocol.requests(at: start), expectsTailFix ? 0 : 1)
+        XCTAssertEqual(MockURLProtocol.requests(at: boundary), expectsTailFix ? 1 : 0)
+        XCTAssertFalse(stream.hasError)
+    }
+
+    func testLabRealRefusalIsStillEIO() throws {
+        let boundary = 1 << 20
+        for status in [400, 401, 403, 404, 410, 416, 503] {
+            MockURLProtocol.resetFailures()
+            MockURLProtocol.supportsRange = true
+            MockURLProtocol.payload = Data(repeating: 0x52, count: boundary + 128)
+            MockURLProtocol.configureFailure(offset: boundary, remaining: 5, status: status)
+            let stream = HTTPStream(url: URL(string: "https://mock.local/refusal")!,
+                                    headers: [:], configuration: makeConfiguration())
+            let transport = try XCTUnwrap(HTTPTransport(stream: stream))
+            defer { transport.close() }
+            let context = try XCTUnwrap(transport.context)
+            let callback = try XCTUnwrap(context.pointee.read_packet)
+            let opaque = try XCTUnwrap(context.pointee.opaque)
+            var bytes = [UInt8](repeating: 0, count: 32)
+            XCTAssertEqual(bytes.withUnsafeMutableBufferPointer {
+                callback(opaque, $0.baseAddress!, Int32($0.count))
+            }, 32)
+            XCTAssertEqual(stream.seek(offset: Int64(boundary), whence: 0), Int64(boundary))
+            XCTAssertEqual(bytes.withUnsafeMutableBufferPointer {
+                callback(opaque, $0.baseAddress!, Int32($0.count))
+            }, -5)
+            XCTAssertTrue(stream.hasError)
+            XCTAssertEqual(stream.seek(offset: 0, whence: 1), Int64(boundary))
+            XCTAssertEqual(MockURLProtocol.requests(at: boundary), status == 503 ? 3 : 1)
+        }
+    }
+
+    func testLabSmallFileAndKnownEOF() {
+        let payload = Data([4, 8, 15, 16, 23, 42])
+        for supportsRange in [true, false] {
+            MockURLProtocol.resetFailures()
+            MockURLProtocol.supportsRange = supportsRange
+            MockURLProtocol.payload = payload
+            let stream = HTTPStream(url: URL(string: "https://mock.local/small")!,
+                                    headers: [:], configuration: makeConfiguration())
+            var bytes = [UInt8](repeating: 0, count: 32)
+            XCTAssertEqual(bytes.withUnsafeMutableBufferPointer {
+                stream.read(into: $0.baseAddress!, count: $0.count)
+            }, payload.count)
+            XCTAssertEqual(Data(bytes.prefix(payload.count)), payload)
+            XCTAssertEqual(bytes.withUnsafeMutableBufferPointer {
+                stream.read(into: $0.baseAddress!, count: $0.count)
+            }, 0)
+            XCTAssertFalse(stream.hasError)
+            XCTAssertEqual(MockURLProtocol.requests(at: 0), 1)
+            XCTAssertEqual(MockURLProtocol.requests(at: payload.count), 0)
+            XCTAssertEqual(stream.seek(offset: -2, whence: 2), 4)
+            XCTAssertEqual(bytes.withUnsafeMutableBufferPointer {
+                stream.read(into: $0.baseAddress!, count: $0.count)
+            }, 2)
+            XCTAssertEqual(Array(bytes.prefix(2)), [23, 42])
+            XCTAssertEqual(stream.seek(offset: 1, whence: 2), -1)
+            XCTAssertEqual(MockURLProtocol.requests(at: 4), supportsRange && !expectsTailFix ? 1 : 0)
+        }
+    }
+
+    func testLabFLACLocalRemotePCMEquality() throws {
+        let fixture = try XCTUnwrap(Bundle.module.url(forResource: "tone", withExtension: "flac", subdirectory: "Fixtures"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = try Data(contentsOf: fixture)
+        func decode(_ source: OpenedSource) throws -> (Int, Data) {
+            let decoder = AudioDecoder()
+            try decoder.adopt(source)
+            defer { decoder.close() }
+            var samples = 0
+            var pcm = Data()
+            var buffers = 0
+            while let buffer = try decoder.readNextBuffer() {
+                buffers += 1
+                if buffers > 2_000 { XCTFail("missing EOF"); break }
+                samples += CMSampleBufferGetNumSamples(buffer)
+                let block = try XCTUnwrap(CMSampleBufferGetDataBuffer(buffer))
+                let length = CMBlockBufferGetDataLength(block)
+                var bytes = Data(count: length)
+                let status = bytes.withUnsafeMutableBytes {
+                    CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: $0.baseAddress!)
+                }
+                XCTAssertEqual(status, 0)
+                pcm.append(bytes)
+            }
+            return (samples, pcm)
+        }
+        let local = try decode(OpenedSource.open(url: fixture))
+        let remote = try decode(OpenedSource.open(url: URL(string: "https://mock.local/tone.flac")!,
+                                                 sessionConfiguration: makeConfiguration()))
+        XCTAssertGreaterThan(local.0, 0)
+        XCTAssertFalse(local.1.isEmpty)
+        XCTAssertEqual(local.0, remote.0)
+        XCTAssertEqual(local.1, remote.1)
+        print("HTTP_TAIL_LAB flac samples=\(remote.0) pcmBytes=\(remote.1.count) equal=\(local.1 == remote.1)")
     }
 
     private func makeConfiguration() -> URLSessionConfiguration {

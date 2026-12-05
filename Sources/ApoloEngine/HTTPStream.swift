@@ -141,8 +141,11 @@ final class HTTPStream: @unchecked Sendable {
             lock.unlock()
             return ok
         }
+        // AVIO permits short reads. Consume the valid cached suffix before
+        // asking the server for more bytes, especially at a partial final range.
+        // Never turn a transport error into EOF; the loadError guard above wins.
         if start >= cacheStart,
-           start + Int64(needed) <= cacheStart + Int64(cache.count) {
+           start - cacheStart < Int64(cache.count) {
             lock.unlock()
             return true
         }
