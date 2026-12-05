@@ -115,10 +115,9 @@ jobs:
           LAB_ARM: ${{ matrix.arm }}
         run: |
           set -euo pipefail
-          args=()
+          args=(-scheme ApoloEngine)
           if [ "$LAB_ARM" = baseline ]; then args+=("-only-testing:ApoloEngineTests/HTTPStreamTests"); fi
           xcodebuild test -parallel-testing-enabled NO -resultBundlePath "$PWD/lab-report/tests.xcresult" "${args[@]}" \
-            -scheme ApoloEngine \
             -destination "platform=iOS Simulator,name=${{ steps.sim.outputs.name }}" \
             -derivedDataPath .build/DerivedData \
             -clonedSourcePackagesDirPath "$RUNNER_TEMP/a2-full-packages" \
