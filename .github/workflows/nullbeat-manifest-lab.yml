@@ -29,7 +29,7 @@ jobs:
               start=time.monotonic()
               try:
                   endpoint=url.rsplit("/",1)[0]+"/stream/"+track+"?atmos=false&quality=lossless"
-                  with opener.open(urllib.request.Request(endpoint,headers={"Accept":"application/json","User-Agent":"ApoloEngine-Lab/1"}),timeout=45) as r:
+                  with opener.open(urllib.request.Request(endpoint,headers={"Accept":"application/json","User-Agent":"ApoloEngine-Lab/1"}),timeout=15) as r:
                       raw=r.read(262145)
                       print("TRACK",track,"HTTP",r.status,"BYTES",len(raw),"MS",round((time.monotonic()-start)*1000))
                   if len(raw)>262144:
@@ -37,7 +37,15 @@ jobs:
                   m=json.loads(raw)
                   if not isinstance(m,dict):
                       raise ValueError()
+                  allowed=("url","quality","codec","container","sampleRate","bitDepth","size","bitrate","format","encrypted","expiresAt","expiresInSeconds","headers","behaviorHints","proxyHeaders","manifest")
+                  print("FIELDS",track,json.dumps({k:type(m[k]).__name__ for k in allowed if k in m}),"OTHER",sum(k not in allowed for k in m))
                   expiry=m.get("expiresAt")
+                  print("EXPIRY_STATE",track,"absent" if "expiresAt" not in m else type(expiry).__name__)
+                  print("FORMAT_FLAGS",track,json.dumps({"flac":str(m.get("codec","")).lower()=="flac","lossless":str(m.get("quality","")).lower()=="lossless","encrypted":m.get("encrypted") is True}))
+                  u=m.get("url")
+                  if isinstance(u,str):
+                      v=urllib.parse.urlsplit(u)
+                      print("URL_FLAGS",track,json.dumps({"https":v.scheme=="https","query":bool(v.query),"sameHost":v.hostname==p.hostname,"torboxDomain":bool(v.hostname and (v.hostname=="torbox.app" or v.hostname.endswith(".torbox.app")))}))
                   now=time.time()
                   if type(expiry) is int:
                       unit="seconds" if 1000000000<=expiry<10000000000 else "milliseconds" if 1000000000000<=expiry<10000000000000 else "unknown"
