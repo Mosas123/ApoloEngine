@@ -25,52 +25,29 @@ jobs:
               print("MANIFEST_CONFIG_INVALID")
               raise SystemExit(1)
           opener = urllib.request.build_opener(NoRedirect())
-          start=time.monotonic()
-          try:
-              endpoint=url.rsplit("/",1)[0]+"/stream/track/383058130.json"
-              with opener.open(urllib.request.Request(endpoint,headers={"Accept":"application/json","User-Agent":"ApoloEngine-Lab/1"}),timeout=60) as r:
-                  raw=r.read(262145)
-                  print("RESOLUTION_HTTP",r.status,"BYTES",len(raw),"MS",round((time.monotonic()-start)*1000))
-              if len(raw)>262144:
-                  raise ValueError()
-              m=json.loads(raw)
-              if not isinstance(m,dict):
-                  raise ValueError()
-              allowed = ["streams","stream","url","streamUrl","audioUrl","data","result","track","name","title","description","quality","qualityTier","mimeType","codec","container","bitrate","bitDepth","sampleRate","sampleRateHz","expiresAt","expiresInSeconds","headers","behaviorHints","error","message","retryAfter","encrypted","isEncrypted","type","id"]
-              def inspect(obj, depth=0):
-                  if depth>3:
-                      return
-                  if isinstance(obj,dict):
-                      print("SCHEMA",depth,json.dumps({k:type(obj[k]).__name__ for k in allowed if k in obj}),"UNKNOWN_KEYS",sum(k not in allowed for k in obj))
-                      for k in allowed:
-                          if k in obj and k not in ("headers","behaviorHints"):
-                              inspect(obj[k],depth+1)
-                  elif isinstance(obj,list):
-                      print("ARRAY",depth,len(obj))
-                      for item in obj[:3]:
-                          inspect(item,depth+1)
-              inspect(m)
-              streams=m.get("streams",[])
-              print("RESOLUTION_SCHEMA",json.dumps({k:k in m for k in ["streams","error","message","retryAfter"]}))
-              if not isinstance(streams,list):
-                  raise ValueError()
-              print("STREAM_COUNT",len(streams))
-              for s in streams[:20]:
-                  if not isinstance(s,dict):
-                      continue
-                  hints=s.get("behaviorHints",{})
-                  hints=hints if isinstance(hints,dict) else {}
-                  print("STREAM_FLAGS",json.dumps({k:k in s for k in ["url","externalUrl","name","title","description","expiresAt","expiresInSeconds","headers","behaviorHints","codec","container","quality","infoHash"]}))
-                  print("HINT_FLAGS",json.dumps({k:k in hints for k in ["proxyHeaders","notWebReady","filename","videoSize","bingeGroup"]}))
-                  u=s.get("url")
-                  if isinstance(u,str):
-                      v=urllib.parse.urlsplit(u)
-                      print("URL_FLAGS",json.dumps({"https":v.scheme=="https","query":bool(v.query),"sameHost":v.hostname==p.hostname}))
-              print("RESOLUTION_INSPECTION_COMPLETE")
-          except urllib.error.HTTPError as e:
-              print("RESOLUTION_HTTP_ERROR",e.code,"RETRY_AFTER_PRESENT",bool(e.headers.get("Retry-After")))
-              raise SystemExit(1)
-          except Exception as e:
-              print("RESOLUTION_ERROR",type(e).__name__)
-              raise SystemExit(1)
+          for track in ("455598286","383058130"):
+              start=time.monotonic()
+              try:
+                  endpoint=url.rsplit("/",1)[0]+"/stream/"+track+"?atmos=false&quality=lossless"
+                  with opener.open(urllib.request.Request(endpoint,headers={"Accept":"application/json","User-Agent":"ApoloEngine-Lab/1"}),timeout=45) as r:
+                      raw=r.read(262145)
+                      print("TRACK",track,"HTTP",r.status,"BYTES",len(raw),"MS",round((time.monotonic()-start)*1000))
+                  if len(raw)>262144:
+                      raise ValueError()
+                  m=json.loads(raw)
+                  if not isinstance(m,dict):
+                      raise ValueError()
+                  expiry=m.get("expiresAt")
+                  now=time.time()
+                  if type(expiry) is int:
+                      unit="seconds" if 1000000000<=expiry<10000000000 else "milliseconds" if 1000000000000<=expiry<10000000000000 else "unknown"
+                      remaining=round(expiry/(1000 if unit=="milliseconds" else 1)-now) if unit!="unknown" else None
+                      print("EXPIRY",track,"UNIT_CANDIDATE",unit,"REMAINING_SECONDS",remaining)
+                  else:
+                      print("EXPIRY",track,"MISSING_OR_INVALID")
+                  print("DIRECT_URL_PRESENT",track,isinstance(m.get("url"),str))
+              except urllib.error.HTTPError as e:
+                  print("TRACK_HTTP_ERROR",track,e.code)
+              except Exception as e:
+                  print("TRACK_ERROR",track,type(e).__name__)
           PY
