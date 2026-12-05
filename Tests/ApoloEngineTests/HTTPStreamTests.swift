@@ -6,6 +6,7 @@ import XCTest
 
 final class HTTPStreamTests: XCTestCase {
     private let expectsTailFix = true
+    private let expectsBoundedRange = true
     override func setUp() {
         super.setUp()
         MockURLProtocol.resetFailures()
@@ -405,6 +406,93 @@ final class HTTPStreamTests: XCTestCase {
         print("HTTP_TAIL_LAB flac samples=\(remote.0) pcmBytes=\(remote.1.count) equal=\(local.1 == remote.1)")
     }
 
+    // A strict simulated server accepts the initial request, but rejects a
+    // later Range extending beyond the already advertised resource size.
+    func testLabKnownSizeClampsFinalRequest() throws {
+        let boundary = 1 << 20
+        let tail = Data((0..<129).map { UInt8($0) })
+        let payload = Data(repeating: 0x41, count: boundary) + tail
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = payload
+        MockURLProtocol.rejectOvershoot = true
+        let captured = DiagnosticEvents()
+        let diagnostics = AudioDiagnostics()
+        diagnostics.setHandler { [captured] message in captured.append(message) }
+        let stream = HTTPStream(url: URL(string: "https://mock.local/strict?token=PRIVATE_TOKEN")!,
+                                headers: ["Authorization": "Bearer PRIVATE_AUTH"],
+                                configuration: makeConfiguration(), diagnostics: diagnostics)
+        var bytes = [UInt8](repeating: 0xA5, count: 256)
+        XCTAssertEqual(bytes.withUnsafeMutableBufferPointer {
+            stream.read(into: $0.baseAddress!, count: $0.count)
+        }, 256)
+        XCTAssertEqual(stream.seek(offset: Int64(boundary), whence: 0), Int64(boundary))
+        let n = bytes.withUnsafeMutableBufferPointer {
+            stream.read(into: $0.baseAddress!, count: $0.count)
+        }
+        if expectsBoundedRange {
+            XCTAssertEqual(n, tail.count)
+            XCTAssertEqual(Data(bytes.prefix(tail.count)), tail)
+            XCTAssertEqual(stream.seek(offset: 0, whence: 1), Int64(payload.count))
+            XCTAssertEqual(bytes.withUnsafeMutableBufferPointer {
+                stream.read(into: $0.baseAddress!, count: $0.count)
+            }, 0)
+            XCTAssertFalse(stream.hasError)
+            XCTAssertEqual(MockURLProtocol.ends(at: boundary), [payload.count - 1])
+            let log = captured.snapshot().joined(separator: "\n")
+            XCTAssertTrue(log.contains("http.range.bounds start=\(boundary) end=\(payload.count - 1) knownTotal=\(payload.count)"))
+            XCTAssertTrue(log.contains("responseEnd=\(payload.count - 1) responseTotal=\(payload.count) status=206"))
+            for secret in ["PRIVATE_TOKEN", "PRIVATE_AUTH", "mock.local"] { XCTAssertFalse(log.contains(secret)) }
+        } else {
+            XCTAssertEqual(n, 0)
+            XCTAssertTrue(stream.hasError)
+            XCTAssertEqual(stream.seek(offset: 0, whence: 1), Int64(boundary))
+            XCTAssertEqual(MockURLProtocol.ends(at: boundary), [boundary * 2 - 1])
+        }
+        XCTAssertEqual(MockURLProtocol.requests(at: boundary), 1)
+        print("HTTP_RANGE_LAB strict fixed=\(expectsBoundedRange) bytes=\(n) error=\(stream.hasError)")
+    }
+
+    // A genuine 400 must remain an error. A new source instance may resume
+    // at the exact rejected byte when the resolver supplies a usable source.
+    // This fixture does not model Apollo's source identity or time seek.
+    func testLabMidstream400ThenFreshSourceExactResume() {
+        let boundary = 16 * (1 << 20)
+        let tail = Data((0..<251).map { UInt8($0) })
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = Data(repeating: 0x63, count: boundary) + tail
+        MockURLProtocol.configureFailure(offset: boundary, remaining: 1, status: 400)
+        let first = HTTPStream(url: URL(string: "https://mock.local/first")!,
+                               headers: [:], configuration: makeConfiguration())
+        var bytes = [UInt8](repeating: 0xA5, count: 512)
+        XCTAssertEqual(bytes.withUnsafeMutableBufferPointer { first.read(into: $0.baseAddress!, count: $0.count) }, 512)
+        XCTAssertEqual(first.seek(offset: Int64(boundary), whence: 0), Int64(boundary))
+        XCTAssertEqual(bytes.withUnsafeMutableBufferPointer { first.read(into: $0.baseAddress!, count: $0.count) }, 0)
+        XCTAssertTrue(first.hasError)
+        XCTAssertEqual(first.seek(offset: 0, whence: 1), Int64(boundary))
+        XCTAssertEqual(bytes.withUnsafeMutableBufferPointer { first.read(into: $0.baseAddress!, count: $0.count) }, 0)
+        XCTAssertEqual(MockURLProtocol.requests(at: boundary), 1)
+        let fresh = HTTPStream(url: URL(string: "https://mock.local/fresh")!,
+                               headers: [:], configuration: makeConfiguration())
+        XCTAssertEqual(fresh.seek(offset: 0, whence: 0x10000), Int64(boundary + tail.count))
+        XCTAssertEqual(fresh.seek(offset: Int64(boundary), whence: 0), Int64(boundary))
+        XCTAssertEqual(bytes.withUnsafeMutableBufferPointer { fresh.read(into: $0.baseAddress!, count: $0.count) }, tail.count)
+        XCTAssertEqual(Data(bytes.prefix(tail.count)), tail)
+        XCTAssertEqual(fresh.seek(offset: 0, whence: 1), Int64(boundary + tail.count))
+        XCTAssertEqual(bytes.withUnsafeMutableBufferPointer { fresh.read(into: $0.baseAddress!, count: $0.count) }, 0)
+        XCTAssertFalse(fresh.hasError)
+        XCTAssertEqual(MockURLProtocol.requests(at: boundary), 2)
+        print("HTTP_RANGE_LAB freshSource resumed=\(tail.count) oldError=\(first.hasError) newError=\(fresh.hasError)")
+    }
+
+    func testLabContentRangeGrammar() {
+        XCTAssertEqual(HTTPStream.parseContentRange("bytes 0-3/4")?.total, 4)
+        XCTAssertEqual(HTTPStream.parseContentRange("bytes 0-3/*")?.end, 3)
+        XCTAssertNil(HTTPStream.parseContentRange("bytes 3-2/4"))
+        for value in ["items 0-3/4", "bytes 0-3/garbage", "bytes 0-3/-1", "bytes 0-3/3"] {
+            XCTAssertEqual(HTTPStream.parseContentRange(value) == nil, expectsBoundedRange, value)
+        }
+    }
+
     private func makeConfiguration() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [MockURLProtocol.self]
@@ -472,11 +560,13 @@ private final class DiagnosticEvents: @unchecked Sendable {
 private final class MockURLProtocol: URLProtocol {
     nonisolated(unsafe) static var payload = Data()
     nonisolated(unsafe) static var supportsRange = true
+    nonisolated(unsafe) static var rejectOvershoot = false
     private static let failureLock = NSLock()
     nonisolated(unsafe) private static var failureOffset: Int?
     nonisolated(unsafe) private static var failuresRemaining = 0
     nonisolated(unsafe) private static var failureStatus: Int?
     nonisolated(unsafe) private static var requestOffsets: [Int] = []
+    nonisolated(unsafe) private static var requestEnds: [(Int, Int)] = []
 
     static func resetFailures() {
         failureLock.lock()
@@ -484,6 +574,8 @@ private final class MockURLProtocol: URLProtocol {
         failuresRemaining = 0
         failureStatus = nil
         requestOffsets = []
+        requestEnds = []
+        rejectOvershoot = false
         failureLock.unlock()
     }
 
@@ -499,6 +591,12 @@ private final class MockURLProtocol: URLProtocol {
         failureLock.lock()
         defer { failureLock.unlock() }
         return requestOffsets.filter { $0 == offset }.count
+    }
+
+    static func ends(at offset: Int) -> [Int] {
+        failureLock.lock()
+        defer { failureLock.unlock() }
+        return requestEnds.filter { $0.0 == offset }.map { $0.1 }
     }
 
     override class func canInit(with request: URLRequest) -> Bool {
@@ -519,14 +617,22 @@ private final class MockURLProtocol: URLProtocol {
         let requestedOffset = request.value(forHTTPHeaderField: "Range")
             .flatMap { Self.parseRange($0, total: full.count) }?
             .lowerBound ?? 0
+        let rawEnd = request.value(forHTTPHeaderField: "Range")?.split(separator: "-").last.flatMap { Int($0) } ?? -1
         Self.failureLock.lock()
         Self.requestOffsets.append(requestedOffset)
+        Self.requestEnds.append((requestedOffset, rawEnd))
         let shouldFail = Self.failureOffset == requestedOffset
             && Self.failuresRemaining > 0
         if shouldFail { Self.failuresRemaining -= 1 }
         let injectedStatus = Self.failureStatus
         Self.failureLock.unlock()
 
+        if Self.rejectOvershoot && rawEnd >= full.count {
+            let response = HTTPURLResponse(url: url, statusCode: 400, httpVersion: "HTTP/1.1", headerFields: [:])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
         if shouldFail {
             if let injectedStatus {
                 let response = HTTPURLResponse(

@@ -171,6 +171,15 @@ final class HTTPStream: @unchecked Sendable {
     private static let maxTransientRetries = 2
 
     private func fetch(from start: Int64) -> Bool {
+        lock.lock()
+        let knownSize = totalSize
+        lock.unlock()
+        let (unboundedEnd, overflow) = start.addingReportingOverflow(Int64(chunkSize) - 1)
+        guard start >= 0, !overflow, knownSize.map({ start < $0 }) ?? true else {
+            fail(URLError(.badServerResponse))
+            return false
+        }
+        let end = knownSize.map { min(unboundedEnd, $0 - 1) } ?? unboundedEnd
         for attempt in 0...Self.maxTransientRetries {
             if attempt > 0 {
                 // This is FFmpeg's synchronous AVIO worker, not the main actor.
@@ -178,7 +187,7 @@ final class HTTPStream: @unchecked Sendable {
             }
 
             let requestStarted = DispatchTime.now().uptimeNanoseconds
-            switch requestRange(from: start) {
+            switch requestRange(from: start, through: end) {
             case .failure(let error):
                 diagnostics?.emit(
                     "http.range start=\(start) status=networkError "
@@ -198,13 +207,17 @@ final class HTTPStream: @unchecked Sendable {
                         + "bytes=\(data.count) attempt=\(attempt + 1) "
                         + "ms=\(AudioDiagnostics.elapsedMs(since: requestStarted))"
                 )
+                let parsedRange = Self.parseContentRange(http.value(forHTTPHeaderField: "Content-Range"))
+                diagnostics?.emit(
+                    "http.range.bounds start=\(start) end=\(end) knownTotal=\(knownSize ?? -1) "
+                        + "responseStart=\(parsedRange?.start ?? -1) responseEnd=\(parsedRange?.end ?? -1) "
+                        + "responseTotal=\(parsedRange?.total ?? -1) status=\(http.statusCode)"
+                )
                 switch http.statusCode {
                 case 206:
-                    guard let range = Self.parseContentRange(
-                        http.value(forHTTPHeaderField: "Content-Range")
-                    ), range.start == start,
-                       range.end >= range.start,
-                       Int64(data.count) == range.end - range.start + 1,
+                    guard let range = parsedRange, range.start == start,
+                       range.end >= range.start, range.end <= end,
+                       !data.isEmpty, Int64(data.count) - 1 == range.end - range.start,
                        (range.total.map { range.end < $0 } ?? true) else {
                         fail(URLError(.badServerResponse))
                         return false
@@ -265,7 +278,7 @@ final class HTTPStream: @unchecked Sendable {
     }
 
     private func requestRange(
-        from start: Int64
+        from start: Int64, through end: Int64
     ) -> Result<(HTTPURLResponse, Data), Error> {
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -273,7 +286,7 @@ final class HTTPStream: @unchecked Sendable {
             request.setValue(value, forHTTPHeaderField: key)
         }
         request.setValue(
-            "bytes=\(start)-\(start + Int64(chunkSize) - 1)",
+            "bytes=\(start)-\(end)",
             forHTTPHeaderField: "Range"
         )
 
@@ -315,7 +328,7 @@ final class HTTPStream: @unchecked Sendable {
     ) -> (start: Int64, end: Int64, total: Int64?)? {
         guard let value else { return nil }
         let parts = value.split(separator: " ")
-        guard parts.count == 2 else { return nil }
+        guard parts.count == 2, parts[0].lowercased() == "bytes" else { return nil }
         let halves = parts[1].split(separator: "/")
         guard halves.count == 2 else { return nil }
         let bounds = halves[0].split(separator: "-")
@@ -323,7 +336,9 @@ final class HTTPStream: @unchecked Sendable {
               let start = Int64(bounds[0]),
               let end = Int64(bounds[1]),
               start >= 0, end >= start else { return nil }
-        return (start, end, Int64(halves[1]))
+        if halves[1] == "*" { return (start, end, nil) }
+        guard let total = Int64(halves[1]), total > end else { return nil }
+        return (start, end, total)
     }
 }
 
