@@ -517,6 +517,104 @@ final class HTTPStreamTests: XCTestCase {
         }
     }
 
+    // Port the #320 transport controls to the frozen S5.3d source.
+    func testFiniteCancellationBeforeRead() {
+        let token = FiniteReadCancellation()
+        token.cancel()
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = Data([1, 2, 3, 4])
+        let stream = HTTPStream(url: URL(string: "https://mock.local/pre-cancel")!,
+                                headers: [:], configuration: makeConfiguration(),
+                                cancellation: token)
+        var bytes = [UInt8](repeating: 0xee, count: 4)
+        XCTAssertEqual(bytes.withUnsafeMutableBufferPointer {
+            stream.read(into: $0.baseAddress!, count: $0.count)
+        }, 0)
+        XCTAssertEqual(bytes, [0xee, 0xee, 0xee, 0xee])
+        XCTAssertTrue(stream.hasError)
+        XCTAssertEqual(stream.seek(offset: 0, whence: 0x10000), -1)
+        XCTAssertEqual(MockURLProtocol.requests(at: 0), 0)
+    }
+
+    func testFiniteCancellationAfterCacheFill() {
+        let token = FiniteReadCancellation()
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = Data([1, 2, 3, 4, 5, 6, 7, 8])
+        let stream = HTTPStream(url: URL(string: "https://mock.local/cache-cancel")!,
+                                headers: [:], configuration: makeConfiguration(),
+                                cancellation: token)
+        var bytes = [UInt8](repeating: 0xee, count: 4)
+        XCTAssertEqual(bytes.withUnsafeMutableBufferPointer {
+            stream.read(into: $0.baseAddress!, count: $0.count)
+        }, 4)
+        XCTAssertEqual(bytes, [1, 2, 3, 4])
+        token.cancel()
+        token.cancel()
+        bytes = [UInt8](repeating: 0xee, count: 4)
+        XCTAssertEqual(bytes.withUnsafeMutableBufferPointer {
+            stream.read(into: $0.baseAddress!, count: $0.count)
+        }, 0)
+        XCTAssertEqual(bytes, [0xee, 0xee, 0xee, 0xee])
+        XCTAssertTrue(stream.hasError)
+        XCTAssertEqual(stream.seek(offset: 0, whence: 1), -1)
+        XCTAssertEqual(MockURLProtocol.requests(at: 0), 1)
+    }
+
+    func testFiniteCancellationBeforeTaskRegistration() {
+        let token = FiniteReadCancellation()
+        let session = URLSession(configuration: makeConfiguration())
+        defer { session.invalidateAndCancel() }
+        let task = session.dataTask(with: URL(string: "https://mock.local/pre-register")!)
+        token.cancel()
+        XCTAssertFalse(token.start(task, waiter: DispatchSemaphore(value: 0)))
+        XCTAssertTrue(token.isCancelled)
+        XCTAssertEqual(MockURLProtocol.requests(at: 0), 0)
+    }
+
+    // The task has no completion handler that signals this semaphore.
+    // This tests the new independent wake-up, not Foundation's callback timing.
+    func testFiniteCancellationWakesRegisteredWaiterWithoutCompletion() {
+        let token = FiniteReadCancellation()
+        let session = URLSession(configuration: makeConfiguration())
+        defer { session.invalidateAndCancel() }
+        let waiter = DispatchSemaphore(value: 0)
+        let task = session.dataTask(with: URL(string: "https://mock.local/token-waiter")!)
+        XCTAssertTrue(token.start(task, waiter: waiter))
+        token.cancel()
+        XCTAssertEqual(waiter.wait(timeout: .now() + 1), .success)
+        token.finish(task)
+        token.cancel()
+        XCTAssertEqual(waiter.wait(timeout: .now()), .timedOut)
+    }
+
+    // Stop a real synchronous read while the URLProtocol withholds delivery.
+    func testFiniteCancellationDuringBlockedRange() {
+        let token = FiniteReadCancellation()
+        let started = DispatchSemaphore(value: 0)
+        MockURLProtocol.holdNextRequest(started: started)
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = Data([1, 2, 3, 4])
+        let stream = HTTPStream(url: URL(string: "https://mock.local/blocked")!,
+                                headers: [:], configuration: makeConfiguration(),
+                                cancellation: token)
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            var bytes = [UInt8](repeating: 0xee, count: 4)
+            let count = bytes.withUnsafeMutableBufferPointer {
+                stream.read(into: $0.baseAddress!, count: $0.count)
+            }
+            XCTAssertEqual(count, 0)
+            XCTAssertEqual(bytes, [0xee, 0xee, 0xee, 0xee])
+            XCTAssertTrue(stream.hasError)
+            done.signal()
+        }
+        defer { token.cancel() }
+        XCTAssertEqual(started.wait(timeout: .now() + 5), .success)
+        token.cancel()
+        XCTAssertEqual(done.wait(timeout: .now() + 1), .success)
+        XCTAssertEqual(MockURLProtocol.requests(at: 0), 1)
+    }
+
     private func makeConfiguration() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [MockURLProtocol.self]
@@ -591,6 +689,13 @@ private final class MockURLProtocol: URLProtocol {
     nonisolated(unsafe) private static var failureStatus: Int?
     nonisolated(unsafe) private static var requestOffsets: [Int] = []
     nonisolated(unsafe) private static var requestEnds: [(Int, Int)] = []
+    nonisolated(unsafe) private static var heldRequestStarted: DispatchSemaphore?
+
+    static func holdNextRequest(started: DispatchSemaphore) {
+        failureLock.lock()
+        heldRequestStarted = started
+        failureLock.unlock()
+    }
 
     static func resetFailures() {
         failureLock.lock()
@@ -599,6 +704,7 @@ private final class MockURLProtocol: URLProtocol {
         failureStatus = nil
         requestOffsets = []
         requestEnds = []
+        heldRequestStarted = nil
         rejectOvershoot = false
         failureLock.unlock()
     }
@@ -649,7 +755,13 @@ private final class MockURLProtocol: URLProtocol {
             && Self.failuresRemaining > 0
         if shouldFail { Self.failuresRemaining -= 1 }
         let injectedStatus = Self.failureStatus
+        let held = Self.heldRequestStarted
+        Self.heldRequestStarted = nil
         Self.failureLock.unlock()
+        if let held {
+            held.signal()
+            return // Deliberately no response; cancel must release the reader.
+        }
 
         if Self.rejectOvershoot && rawEnd >= full.count {
             let response = HTTPURLResponse(url: url, statusCode: 400, httpVersion: "HTTP/1.1", headerFields: [:])!
