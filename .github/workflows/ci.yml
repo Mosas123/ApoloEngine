@@ -116,9 +116,14 @@ jobs:
           verified = set(subprocess.check_output(["git","diff","--name-only",accepted_bounded,accepted_verified],text=True).splitlines())
           assert verified == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, verified
           print("G22_VERIFIED_SNAPSHOT_SCOPE_PASS")
-          handoff = set(subprocess.check_output(["git","diff","--name-only",accepted_verified,"HEAD"],text=True).splitlines())
+          accepted_handoff = "4bcc60e264e2b0fff0e73cf4f8aca120f050df58"
+          subprocess.check_call(["git","merge-base","--is-ancestor",accepted_handoff,"HEAD"])
+          handoff = set(subprocess.check_output(["git","diff","--name-only",accepted_verified,accepted_handoff],text=True).splitlines())
           assert handoff == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, handoff
           print("G22_VERIFIED_HANDOFF_SCOPE_PASS")
+          replay = set(subprocess.check_output(["git","diff","--name-only",accepted_handoff,"HEAD"],text=True).splitlines())
+          assert replay == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, replay
+          print("G22_WORKER_REPLAY_SCOPE_PASS")
           engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
           native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
           e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]
