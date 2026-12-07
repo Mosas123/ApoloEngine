@@ -25,6 +25,8 @@ final class HTTPStream: @unchecked Sendable {
     private var loadError: Error?
     private var position: Int64 = 0
     private var previousResponseURL: URL?
+    // Serial AVIO owner; only the private result crosses into completion.
+    private var prefetched: PrefetchedRange?
 
     init(
         url: URL,
@@ -43,6 +45,7 @@ final class HTTPStream: @unchecked Sendable {
     }
 
     deinit {
+        discardPrefetch()
         session.invalidateAndCancel()
     }
 
@@ -140,18 +143,24 @@ final class HTTPStream: @unchecked Sendable {
         let target = base + offset
         guard target >= 0 else { return -1 }
         if let cancellation, !cancellation.beginActive() { return -1 }
-        defer { cancellation?.endActive() }
         lock.lock()
-        defer { lock.unlock() }
         if let totalSize, target > totalSize {
+            lock.unlock()
+            cancellation?.endActive()
             return -1
         }
+        let changed = target != position
         position = target
+        lock.unlock()
+        cancellation?.endActive()
+        // An unrelated seek retires the speculative task outside both locks.
+        if changed && prefetched?.offset != target { discardPrefetch() }
         return target
     }
 
     private func ensureData(at start: Int64, needed: Int) -> Bool {
         if cancellation?.isCancelled == true {
+            discardPrefetch()
             fail(URLError(.cancelled))
             return false
         }
@@ -195,6 +204,11 @@ final class HTTPStream: @unchecked Sendable {
     private static let maxTransientRetries = 2
 
     private func fetch(from start: Int64) -> Bool {
+        if promotePrefetch(at: start) { return true }
+        if cancellation?.isCancelled == true {
+            fail(URLError(.cancelled))
+            return false
+        }
         lock.lock()
         let knownSize = totalSize
         lock.unlock()
@@ -270,12 +284,12 @@ final class HTTPStream: @unchecked Sendable {
                         fail(URLError(.cancelled))
                         return false
                     }
-                    defer { cancellation?.endActive() }
                     lock.lock()
                     if let oldSize = totalSize,
                        let newSize = range.total,
                        oldSize != newSize {
                         lock.unlock()
+                        cancellation?.endActive()
                         fail(URLError(.badServerResponse))
                         return false
                     }
@@ -283,6 +297,10 @@ final class HTTPStream: @unchecked Sendable {
                     cacheStart = range.start
                     cache = data
                     lock.unlock()
+                    cancellation?.endActive()
+                    if let total = range.total {
+                        schedulePrefetch(start: range.end + 1, total: total, responseURL: http.url)
+                    }
                     return true
 
                 case 200:
@@ -331,9 +349,7 @@ final class HTTPStream: @unchecked Sendable {
         }
     }
 
-    private func requestRange(
-        from start: Int64, through end: Int64
-    ) -> Result<(HTTPURLResponse, Data), Error> {
+    private func rangeRequest(from start: Int64, through end: Int64) -> URLRequest {
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         for (key, value) in headers {
@@ -344,6 +360,81 @@ final class HTTPStream: @unchecked Sendable {
             forHTTPHeaderField: "Range"
         )
 
+        return request
+    }
+
+    // Reuses #321's one-window algorithm, with #320/#335's actual token.
+    // There is one registered task per source: demand takes or discards the
+    // speculative slot before registering another request.
+    private func schedulePrefetch(start: Int64, total: Int64, responseURL: URL?) {
+        guard let cancellation, cancellation.prefetchEnabled,
+              prefetched == nil, start >= 0, start < total, let responseURL else { return }
+        let length = min(Int64(chunkSize), total - start)
+        let result = FetchResult()
+        let waiter = DispatchSemaphore(value: 0)
+        let request = rangeRequest(from: start, through: start + length - 1)
+        let task = session.dataTask(with: request) { data, response, error in
+            result.set(data: data, response: response, error: error)
+            waiter.signal()
+        }
+        guard cancellation.start(task, waiter: waiter) else { return }
+        prefetched = PrefetchedRange(offset: start, length: length, total: total,
+                                     responseURL: responseURL, result: result,
+                                     waiter: waiter, task: task)
+        diagnostics?.emit("http.prefetch.launch start=\(start) bytes=\(length)")
+    }
+
+    private func discardPrefetch() {
+        guard let slot = prefetched else { return }
+        prefetched = nil
+        slot.task.cancel()
+        cancellation?.finish(slot.task)
+        diagnostics?.emit("http.prefetch.discard start=\(slot.offset)")
+    }
+
+    private func promotePrefetch(at start: Int64) -> Bool {
+        guard let slot = prefetched else { return false }
+        guard slot.offset == start, let cancellation else {
+            discardPrefetch()
+            return false
+        }
+        prefetched = nil
+        cancellation.tracePhase("prefetch.beforeWait")
+        let ready = slot.waiter.wait(timeout: .now() + 5) == .success
+        cancellation.tracePhase("prefetch.afterWait")
+        if !ready || cancellation.isCancelled { slot.task.cancel() }
+        cancellation.finish(slot.task)
+        if cancellation.isCancelled { return false }
+        let fetched = slot.result.value()
+        guard ready, fetched.error == nil,
+              let http = fetched.response as? HTTPURLResponse,
+              http.statusCode == 206, http.url == slot.responseURL,
+              let data = fetched.data, Int64(data.count) == slot.length,
+              let range = Self.parseContentRange(http.value(forHTTPHeaderField: "Content-Range")),
+              range.start == start, range.end == start + slot.length - 1,
+              range.total == slot.total else {
+            diagnostics?.emit("http.prefetch.fallback start=\(start)")
+            return false
+        }
+        guard cancellation.beginActive() else { return false }
+        lock.lock()
+        let valid = totalSize == slot.total && loadError == nil
+        if valid {
+            cacheStart = start
+            cache = data
+        }
+        lock.unlock()
+        cancellation.endActive()
+        guard valid else { return false }
+        diagnostics?.emit("http.prefetch.hit start=\(start) bytes=\(data.count)")
+        schedulePrefetch(start: range.end + 1, total: slot.total, responseURL: slot.responseURL)
+        return true
+    }
+
+    private func requestRange(
+        from start: Int64, through end: Int64
+    ) -> Result<(HTTPURLResponse, Data), Error> {
+        let request = rangeRequest(from: start, through: end)
         let result = FetchResult()
         let semaphore = DispatchSemaphore(value: 0)
         let task = session.dataTask(with: request) { data, response, error in
@@ -427,7 +518,10 @@ final class FiniteReadCancellation: @unchecked Sendable {
 
     // Optional numeric phase observer for the focused cancellation regression.
     // No observer is invoked while the token or stream lock is held.
-    init(trace: (@Sendable (String, UInt64) -> Void)? = nil) {
+    let prefetchEnabled: Bool
+
+    init(prefetchEnabled: Bool = false, trace: (@Sendable (String, UInt64) -> Void)? = nil) {
+        self.prefetchEnabled = prefetchEnabled
         self.trace = trace
     }
 
@@ -490,6 +584,16 @@ final class FiniteReadCancellation: @unchecked Sendable {
     }
 
     func endActive() { lock.unlock() }
+}
+
+private struct PrefetchedRange {
+    let offset: Int64
+    let length: Int64
+    let total: Int64
+    let responseURL: URL
+    let result: FetchResult
+    let waiter: DispatchSemaphore
+    let task: URLSessionDataTask
 }
 
 private final class FetchResult: @unchecked Sendable {
