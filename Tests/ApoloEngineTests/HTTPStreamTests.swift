@@ -1303,16 +1303,36 @@ final class HTTPStreamTests: XCTestCase {
         let configuration = makeConfiguration()
         let events = DiagnosticEvents()
         let diagnostics = AudioDiagnostics()
-        diagnostics.setHandler { events.append($0) }
         let original = FiniteReadCancellation()
         let replacement = FiniteReadCancellation()
+        let release = DispatchSemaphore(value: 0)
+        diagnostics.setHandler { event in
+            events.append(event)
+            // Identity is already detached here. The synchronous setup
+            // rendezvous is deliberately outside the measured heartbeat
+            // and outside the actual renderer/PCM commit lock.
+            guard event == "renderer.finiteAsyncRetirementStarted epoch=904" else { return }
+            let held = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard original.beginActive() else {
+                    events.append("g21c8.holderRejected")
+                    held.signal()
+                    return
+                }
+                events.append("g21c8.holderAcquired")
+                held.signal()
+                let released = release.wait(timeout: .now() + 10) == .success
+                original.endActive()
+                events.append(released ? "g21c8.holderReleased" : "g21c8.holderTimeout")
+            }
+            if held.wait(timeout: .now() + 10) != .success {
+                events.append("g21c8.setupTimeout")
+            }
+        }
         let host = LibavcodecAudioHost(
             onState: { _, _ in }, onTime: { _, _ in },
             onTrackChange: { _, _ in }, diagnostics: diagnostics)
         host.volume = 0
-        let held = DispatchSemaphore(value: 0)
-        let release = DispatchSemaphore(value: 0)
-        let holderDone = DispatchSemaphore(value: 0)
         defer {
             release.signal()
             diagnostics.setHandler(nil)
@@ -1324,19 +1344,6 @@ final class HTTPStreamTests: XCTestCase {
         guard await Self.awaitCancellationGate(seconds: 10, ready: {
             events.snapshot().contains { $0.hasPrefix("renderer.firstPCM epoch=904 ") }
         }) else { XCTFail("Initial PCM missing"); return }
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer { holderDone.signal() }
-            guard original.beginActive() else { return }
-            held.signal()
-            let released = release.wait(timeout: .now() + 10) == .success
-            original.endActive()
-            events.append(released ? "g21c8.holderReleased" : "g21c8.holderTimeout")
-        }
-        // Bounded setup rendezvous only; no await while the registry still
-        // exposes the synthetically held old token to main-queue observers.
-        guard held.wait(timeout: .now() + 10) == .success else {
-            XCTFail("Synthetic holder not acquired"); return
-        }
         let heartbeat = Task { @MainActor in
             let ready = await Self.awaitCancellationGate(seconds: 5, ready: {
                 events.snapshot().contains("renderer.finiteAsyncCancelStarted epoch=904")
@@ -1357,9 +1364,19 @@ final class HTTPStreamTests: XCTestCase {
         let acknowledged = await host.retireFiniteSourceAndWait()
         let progressed = await heartbeat.value
         XCTAssertTrue(progressed)
-        XCTAssertEqual(holderDone.wait(timeout: .now() + 10), .success)
+        let holderFinished = await Self.awaitCancellationGate(seconds: 10, ready: {
+            let snapshot = events.snapshot()
+            return snapshot.contains("g21c8.holderReleased")
+                || snapshot.contains("g21c8.holderTimeout")
+                || snapshot.contains("g21c8.holderRejected")
+        })
+        XCTAssertTrue(holderFinished)
         XCTAssertTrue(original.isCancelled)
+        XCTAssertTrue(events.snapshot().contains("g21c8.holderAcquired"))
+        XCTAssertTrue(events.snapshot().contains("g21c8.holderReleased"))
         XCTAssertFalse(events.snapshot().contains("g21c8.holderTimeout"))
+        XCTAssertFalse(events.snapshot().contains("g21c8.setupTimeout"))
+        XCTAssertFalse(events.snapshot().contains("g21c8.holderRejected"))
         XCTAssertEqual(acknowledged, !supersede)
         if supersede {
             guard await Self.awaitCancellationGate(seconds: 10, ready: {
