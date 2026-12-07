@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, lab/s53d-reservation-fences-20261206]
   # Run CI for stacked feature PRs too (e.g. diagnostics -> preroll -> seek).
   # They exercise decoder APIs long before their eventual merge into main.
   pull_request:
@@ -24,12 +24,32 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Verify isolated candidate source and test identity
+      - name: Verify isolated reservation fence delta and frozen dependency
         run: |
           set -euo pipefail
-          git diff --exit-code af6a4973144375f6fe39c323dbba383822cbf5a0 HEAD -- Sources Tests
+          base=ce6d6c32a87435a9e0cfdf3ddddc84257685d86a
+          git merge-base --is-ancestor "$base" HEAD
           test "$(git hash-object Package.swift)" = 66c31d9c1fad95ad6d3ec7b0055e82450dd0ebe1
-          echo 'A2_ENGINE_SOURCE_TEST_IDENTITY=PASS'
+          python3 - <<'PY'
+          import subprocess
+          from pathlib import Path
+          base = "ce6d6c32a87435a9e0cfdf3ddddc84257685d86a"
+          changed = set(subprocess.check_output(["git","diff","--name-only",base,"HEAD","--","Sources","Tests"],text=True).splitlines())
+          assert changed == {"Sources/ApoloEngine/ApoloEngine.swift","Sources/ApoloEngine/AVPlayerHost.swift"}, changed
+          engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
+          native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
+          e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]
+          assert e.index("let reservationEpoch = loadEpoch") < e.index("queue.enqueue(track)")
+          for term in ["reservationEpoch == loadEpoch","reservationGeneration == upcomingGeneration","reservationRoute == route","!Task.isCancelled"]:
+              assert term in e.split("}.value",1)[1].split("queue.replace",1)[0], term
+              assert term in e.split("queue.replace",1)[1].split("switch route",1)[0], term
+          assert "upcomingGeneration &+= 1" in engine.split("public func clearQueue()",1)[1].split("public func skipToNext",1)[0]
+          n = native.split("func enqueueNext(",1)[1].split("func play()",1)[0]
+          assert n.index("let reservationGeneration = upcomingGeneration") < n.index(".loadTracks")
+          assert n.index(".loadTracks") < n.index("reservationGeneration == upcomingGeneration") < n.index("player.insert")
+          assert "upcomingGeneration &+= 1" in native.split("func clearUpcoming()",1)[1].split("guard items.count",1)[0]
+          print("S53D_FENCE_SOURCE_SCOPE_PASS")
+          PY
 
       - name: Set up Xcode
         uses: maxim-lobanov/setup-xcode@v1.7.0
