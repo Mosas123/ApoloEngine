@@ -1282,6 +1282,117 @@ final class HTTPStreamTests: XCTestCase {
         print("G21C7_RETIRE replace=\(replace) epoch=\(epoch) overlap=\(overlap) scheduledNs=\(scheduled) commandBeginNs=\(begin) commandEndNs=\(end) invalidBeginNs=\(invalidBegin) invalidEndNs=\(invalidEnd) resetBeginNs=\(resetBegin) flushReturnedNs=\(flush) closeReturnedNs=\(close) resetEndNs=\(resetEnd) controlNs=\(control) dispatchNs=\(begin - scheduled) commandElapsedNs=\(end - begin) invalidateNs=\(invalidEnd - invalidBegin) resetNs=\(resetEnd - resetBegin) controlDispatchNs=\(control - scheduled)")
     }
 
+    @MainActor
+    func testFiniteAsyncRetirementKeepsMainActorResponsive() async throws {
+        try await exerciseAsyncRetirement(supersede: false)
+    }
+
+    @MainActor
+    func testFiniteAsyncRetirementDoesNotResetSupersedingSource() async throws {
+        try await exerciseAsyncRetirement(supersede: true)
+    }
+
+    // The actual host and its exact cancellation token are used. A test
+    // worker holds the token as a controlled stand-in for contention, not
+    // an injected delay inside AVFoundation. The heartbeat releases the
+    // holder only after the async cancellation worker announces its start.
+    @MainActor
+    private func exerciseAsyncRetirement(supersede: Bool) async throws {
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = makeWAV(sampleRate: 48000, seconds: 2)
+        let configuration = makeConfiguration()
+        let events = DiagnosticEvents()
+        let diagnostics = AudioDiagnostics()
+        let original = FiniteReadCancellation()
+        let replacement = FiniteReadCancellation()
+        let release = DispatchSemaphore(value: 0)
+        diagnostics.setHandler { event in
+            events.append(event)
+            // Identity is already detached here. The synchronous setup
+            // rendezvous is deliberately outside the measured heartbeat
+            // and outside the actual renderer/PCM commit lock.
+            guard event == "renderer.finiteAsyncRetirementStarted epoch=904" else { return }
+            let held = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard original.beginActive() else {
+                    events.append("g21c8.holderRejected")
+                    held.signal()
+                    return
+                }
+                events.append("g21c8.holderAcquired")
+                held.signal()
+                let released = release.wait(timeout: .now() + 10) == .success
+                original.endActive()
+                events.append(released ? "g21c8.holderReleased" : "g21c8.holderTimeout")
+            }
+            if held.wait(timeout: .now() + 10) != .success {
+                events.append("g21c8.setupTimeout")
+            }
+        }
+        let host = LibavcodecAudioHost(
+            onState: { _, _ in }, onTime: { _, _ in },
+            onTrackChange: { _, _ in }, diagnostics: diagnostics)
+        host.volume = 0
+        defer {
+            release.signal()
+            diagnostics.setHandler(nil)
+            host.stop()
+        }
+        host.load(url: URL(string: "https://mock.local/g21c8-old.wav")!,
+                  httpHeaders: [:], epoch: 904, finiteCancellation: original,
+                  sessionConfiguration: configuration)
+        guard await Self.awaitCancellationGate(seconds: 10, ready: {
+            events.snapshot().contains { $0.hasPrefix("renderer.firstPCM epoch=904 ") }
+        }) else { XCTFail("Initial PCM missing"); return }
+        let heartbeat = Task { @MainActor in
+            let ready = await Self.awaitCancellationGate(seconds: 5, ready: {
+                events.snapshot().contains("renderer.finiteAsyncCancelStarted epoch=904")
+            })
+            let beforeReturn = !events.snapshot().contains("renderer.finiteAsyncCancelReturned epoch=904")
+            if ready && beforeReturn {
+                events.append("g21c8.mainProgress")
+                if supersede {
+                    host.load(url: URL(string: "https://mock.local/g21c8-new.wav")!,
+                              httpHeaders: [:], epoch: 905, finiteCancellation: replacement,
+                              sessionConfiguration: configuration)
+                    events.append("g21c8.newSubmitted")
+                }
+            }
+            release.signal()
+            return ready && beforeReturn
+        }
+        let acknowledged = await host.retireFiniteSourceAndWait()
+        let progressed = await heartbeat.value
+        XCTAssertTrue(progressed)
+        let holderFinished = await Self.awaitCancellationGate(seconds: 10, ready: {
+            let snapshot = events.snapshot()
+            return snapshot.contains("g21c8.holderReleased")
+                || snapshot.contains("g21c8.holderTimeout")
+                || snapshot.contains("g21c8.holderRejected")
+        })
+        XCTAssertTrue(holderFinished)
+        XCTAssertTrue(original.isCancelled)
+        XCTAssertTrue(events.snapshot().contains("g21c8.holderAcquired"))
+        XCTAssertTrue(events.snapshot().contains("g21c8.holderReleased"))
+        XCTAssertFalse(events.snapshot().contains("g21c8.holderTimeout"))
+        XCTAssertFalse(events.snapshot().contains("g21c8.setupTimeout"))
+        XCTAssertFalse(events.snapshot().contains("g21c8.holderRejected"))
+        XCTAssertEqual(acknowledged, !supersede)
+        if supersede {
+            guard await Self.awaitCancellationGate(seconds: 10, ready: {
+                events.snapshot().contains { $0.hasPrefix("renderer.firstPCM epoch=905 ") }
+            }) else { XCTFail("Superseding PCM missing: \(events.snapshot())"); return }
+            XCTAssertFalse(replacement.isCancelled)
+            XCTAssertFalse(events.snapshot().contains { $0.hasPrefix("renderer.finiteReset epoch=905 ") })
+        }
+        let snapshot = events.snapshot()
+        XCTAssertEqual(snapshot.filter { $0.hasPrefix("renderer.finiteReset epoch=904 ") }.count, 1)
+        let progress = try XCTUnwrap(snapshot.firstIndex(of: "g21c8.mainProgress"))
+        let cancelled = try XCTUnwrap(snapshot.firstIndex(of: "renderer.finiteAsyncCancelReturned epoch=904"))
+        XCTAssertLessThan(progress, cancelled)
+        print("G21C8_ASYNC_RETIRE supersede=\(supersede) mainProgressBeforeCancelReturn=\(progressed) oldCancelled=\(original.isCancelled) ownerAcknowledged=\(acknowledged) replacementPreserved=\(supersede && !replacement.isCancelled)")
+    }
+
     // Export only sanitized, immutable snapshots from the test coordinator.
     // The renderer callback never prints or performs I/O under the token lock.
     private func reportFiniteCommitTiming(
