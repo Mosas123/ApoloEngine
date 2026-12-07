@@ -816,6 +816,98 @@ final class HTTPStreamTests: XCTestCase {
         print("G21C_PCM_FENCE oldEpoch=901 rejected=true newEpoch=902 committed=true")
     }
 
+    func testFiniteSuccessorLifetimeRejectsRetiredIdentity() throws {
+        let first = FiniteReadCancellation()
+        let lifetime = FiniteSuccessorLifetime(initial: first)
+        let oldStamp = FinitePublicationStamp(lifetime: lifetime, token: first)
+        let discarded = try XCTUnwrap(lifetime.reserve())
+        let next = try XCTUnwrap(lifetime.reserve())
+        XCTAssertTrue(discarded.isCancelled)
+        XCTAssertFalse(lifetime.promote(discarded))
+        XCTAssertTrue(oldStamp.isCurrent)
+        XCTAssertTrue(lifetime.promote(next))
+        let nextStamp = FinitePublicationStamp(lifetime: lifetime, token: next)
+        XCTAssertTrue(first.isCancelled)
+        XCTAssertFalse(oldStamp.isCurrent)
+        XCTAssertTrue(nextStamp.isCurrent)
+        let pending = try XCTUnwrap(lifetime.reserve())
+        lifetime.clearPending()
+        XCTAssertTrue(pending.isCancelled)
+        XCTAssertTrue(nextStamp.isCurrent)
+        let last = try XCTUnwrap(lifetime.reserve())
+        lifetime.invalidate()
+        XCTAssertTrue(next.isCancelled)
+        XCTAssertTrue(last.isCancelled)
+        XCTAssertFalse(nextStamp.isCurrent)
+        XCTAssertFalse(lifetime.promote(last))
+        XCTAssertNil(lifetime.reserve())
+        print("G21C2_LIFETIME retiredRejected=true clearPreservedActive=true invalidateBoth=true")
+    }
+
+    @MainActor
+    func testFiniteSuccessorStopDuringBlockedOpen() async throws {
+        try await exerciseBlockedSuccessor(replace: false)
+    }
+
+    @MainActor
+    func testFiniteSuccessorReplaceDuringBlockedOpen() async throws {
+        try await exerciseBlockedSuccessor(replace: true)
+    }
+
+    @MainActor
+    private func exerciseBlockedSuccessor(replace: Bool) async throws {
+        let gate = CancellationReadGate()
+        let events = DiagnosticEvents()
+        let blocked = URL(string: "https://cancel.local/blocked?successor=\(UUID().uuidString)")!
+        CancellationURLProtocol.install(gate, expectedURL: blocked)
+        defer { CancellationURLProtocol.remove(gate) }
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = makeWAV(sampleRate: 48000, seconds: 0.25)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CancellationURLProtocol.self, MockURLProtocol.self]
+        let engine = ApoloEngine(managesSystemMediaControls: false, managesAudioSession: false)
+        engine.finiteHTTPConfiguration = config
+        engine.volume = 0
+        engine.setDiagnosticHandler { events.append($0) }
+        defer { engine.stop(); engine.setDiagnosticHandler(nil) }
+        let first = URL(string: "https://mock.local/first-\(UUID().uuidString).flac")!
+        try await engine.load(url: first, sourceMIMEType: "audio/flac")
+        let epoch = engine.loadEpoch
+        await engine.enqueueNext(ApoloTrack(url: blocked, sourceMIMEType: "audio/flac"))
+        guard await Self.awaitCancellationGate(seconds: 10, ready: { gate.requests() > 0 }) else {
+            XCTFail("Successor did not reach blocked Range: \(events.snapshot())")
+            return
+        }
+        let replacement = URL(string: "https://mock.local/replacement-\(UUID().uuidString).flac")!
+        if replace {
+            try await engine.load(url: replacement, sourceMIMEType: "audio/flac")
+        } else {
+            engine.stop()
+        }
+        guard await Self.awaitCancellationGate(seconds: 10, ready: {
+            events.snapshot().contains("probe.finiteCancelled")
+        }) else {
+            XCTFail("Blocked successor did not observe cancellation: \(events.snapshot())")
+            return
+        }
+        if replace {
+            let newEpoch = engine.loadEpoch
+            guard await Self.awaitCancellationGate(seconds: 10, ready: {
+                events.snapshot().contains { $0.hasPrefix("renderer.firstPCM epoch=\(newEpoch) ") }
+            }) else {
+                XCTFail("Replacement did not commit PCM: \(events.snapshot())")
+                return
+            }
+            XCTAssertEqual(engine.currentTrack?.url, replacement)
+        } else {
+            XCTAssertNil(engine.currentTrack)
+            XCTAssertEqual(engine.state, .idle)
+        }
+        XCTAssertEqual(gate.requests(), 1)
+        XCTAssertFalse(events.snapshot().contains("renderer.finiteSuccessorCommitted epoch=\(epoch)"))
+        print("G21C2_BLOCKED_SUCCESSOR replace=\(replace) requests=\(gate.requests()) cancelled=true")
+    }
+
     // Nonblocking coordination only. The measured read-return timestamp is
     // still taken inside the synchronous reader, and the 1 s budget is intact.
     private nonisolated static func awaitCancellationGate(seconds: Double, ready: @Sendable () -> Bool) async -> Bool {
