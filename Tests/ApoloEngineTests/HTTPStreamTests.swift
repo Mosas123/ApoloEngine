@@ -609,7 +609,7 @@ final class HTTPStreamTests: XCTestCase {
         let controlQueue = DispatchQueue(label: "g21a.plain-waiter", qos: .userInitiated)
         controlQueue.async { control.run() }
         defer { control.signal() }
-        guard await awaitCancellationGate(seconds: 5, ready: { control.isReady() }) else {
+        guard await Self.awaitCancellationGate(seconds: 5, ready: { control.isReady() }) else {
             XCTFail("Independent waiter did not enter its control")
             return
         }
@@ -624,9 +624,9 @@ final class HTTPStreamTests: XCTestCase {
             gate.record(count: count, bytes: bytes, error: stream.hasError, returned: returned)
         }
         defer { token.cancel() }
-        guard await awaitCancellationGate(seconds: 5, ready: { gate.requests() > 0 }) else {
+        guard await Self.awaitCancellationGate(seconds: 5, ready: { gate.requests() > 0 }) else {
             token.cancel()
-            _ = await awaitCancellationGate(seconds: 5, ready: { gate.result() != nil })
+            _ = await Self.awaitCancellationGate(seconds: 5, ready: { gate.result() != nil })
             XCTFail("Blocked Range did not reach the isolated URLProtocol")
             return
         }
@@ -640,7 +640,7 @@ final class HTTPStreamTests: XCTestCase {
         gate.trace("test.cancelReturned", ns: cancelReturned)
         // Allow cleanup/reporting time, but enforce the original 1 s read
         // deadline against the recorded return instant, not XCTest scheduling.
-        guard await awaitCancellationGate(seconds: 5, ready: { gate.result() != nil }),
+        guard await Self.awaitCancellationGate(seconds: 5, ready: { gate.result() != nil }),
               let result = gate.result() else {
             XCTFail("Read did not return after cancellation")
             return
@@ -656,7 +656,7 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertTrue(result.error)
         XCTAssertEqual(gate.requests(), 1)
 
-        guard await awaitCancellationGate(seconds: 5, ready: { control.result() != nil }),
+        guard await Self.awaitCancellationGate(seconds: 5, ready: { control.result() != nil }),
               let observation = control.result() else {
             XCTFail("Independent waiter did not return")
             return
@@ -671,9 +671,98 @@ final class HTTPStreamTests: XCTestCase {
         // replacement for the absolute HTTP deadline above.
     }
 
+    @MainActor
+    func testFiniteEngineStopDuringColdProbe() async throws {
+        try await exerciseFiniteEngineCancellation(cached: false, replace: false)
+    }
+
+    @MainActor
+    func testFiniteEngineReplaceDuringColdProbe() async throws {
+        try await exerciseFiniteEngineCancellation(cached: false, replace: true)
+    }
+
+    @MainActor
+    func testFiniteEngineStopDuringCachedReopen() async throws {
+        try await exerciseFiniteEngineCancellation(cached: true, replace: false)
+    }
+
+    @MainActor
+    func testFiniteEngineReplaceDuringCachedReopen() async throws {
+        try await exerciseFiniteEngineCancellation(cached: true, replace: true)
+    }
+
+    @MainActor
+    private func exerciseFiniteEngineCancellation(cached: Bool, replace: Bool) async throws {
+        let gate = CancellationReadGate()
+        let events = DiagnosticEvents()
+        let url = URL(string: "https://cancel.local/blocked?case=\(UUID().uuidString)")!
+        CancellationURLProtocol.install(gate, expectedURL: url)
+        defer { CancellationURLProtocol.remove(gate) }
+        let engine = ApoloEngine(managesSystemMediaControls: false, managesAudioSession: false)
+        engine.finiteHTTPConfiguration = makeCancellationConfiguration()
+        engine.volume = 0
+        engine.setDiagnosticHandler { events.append($0) }
+        if cached {
+            MediaProbe.remember(MediaInfo(container: "flac", duration: 1,
+                audioTracks: [AudioTrackInfo(index: 0, codec: "flac",
+                    sampleRate: 48000, channels: 2, isAtmos: false)]), url: url)
+        }
+        let original = Task { @MainActor in
+            do {
+                try await engine.load(url: url, sourceMIMEType: "audio/flac")
+                events.append("test.load.returned")
+            } catch is CancellationError {
+                events.append("test.load.cancelled")
+            } catch {
+                events.append("test.load.unexpectedError")
+            }
+        }
+        defer {
+            engine.stop()
+            original.cancel()
+            engine.setDiagnosticHandler(nil)
+        }
+        guard await Self.awaitCancellationGate(seconds: 10, ready: { gate.requests() > 0 }) else {
+            XCTFail("Finite engine did not reach blocked Range")
+            return
+        }
+        let replacement = FileManager.default.temporaryDirectory
+            .appendingPathComponent("g21b-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: replacement) }
+        if replace {
+            try makeWAV(sampleRate: 48000, seconds: 1).write(to: replacement)
+            try await engine.load(url: replacement)
+        } else {
+            engine.stop()
+        }
+        let expected = cached ? "test.load.returned" : "test.load.cancelled"
+        guard await Self.awaitCancellationGate(seconds: 10, ready: {
+            let snapshot = events.snapshot()
+            return snapshot.contains("probe.finiteCancelled") && snapshot.contains(expected)
+        }) else {
+            XCTFail("Cancellation not observed at both probe and engine boundary: \(events.snapshot())")
+            return
+        }
+        await original.value
+        let snapshot = events.snapshot()
+        XCTAssertFalse(snapshot.contains("test.load.unexpectedError"))
+        XCTAssertEqual(gate.requests(), 1)
+        if replace {
+            XCTAssertEqual(engine.currentTrack?.url, replacement)
+            XCTAssertFalse(engine.state == .failed("Could not open the source"))
+        } else {
+            XCTAssertNil(engine.currentTrack)
+            XCTAssertEqual(engine.state, .idle)
+        }
+        if !cached { XCTAssertNil(MediaProbe.cachedInfo(url: url)) }
+        print("G21B_ENGINE_CANCEL cached=\(cached) replace=\(replace) requests=\(gate.requests()) cancelledProbe=true")
+        // Functional completion only. The original 1000 ms paired transport
+        // test is unchanged; integrated absolute latency remains G2.1d.
+    }
+
     // Nonblocking coordination only. The measured read-return timestamp is
     // still taken inside the synchronous reader, and the 1 s budget is intact.
-    private func awaitCancellationGate(seconds: Double, ready: @Sendable () -> Bool) async -> Bool {
+    private nonisolated static func awaitCancellationGate(seconds: Double, ready: @Sendable () -> Bool) async -> Bool {
         let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(seconds * 1_000_000_000)
         while DispatchTime.now().uptimeNanoseconds < deadline {
             if ready() { return true }
@@ -744,16 +833,18 @@ final class HTTPStreamTests: XCTestCase {
 private final class CancellationURLProtocol: URLProtocol {
     private static let gateLock = NSLock()
     nonisolated(unsafe) private static var gate: CancellationReadGate?
+    nonisolated(unsafe) private static var expectedURL: URL?
 
-    static func install(_ value: CancellationReadGate) {
+    static func install(_ value: CancellationReadGate, expectedURL: URL? = nil) {
         gateLock.lock()
         gate = value
+        self.expectedURL = expectedURL
         gateLock.unlock()
     }
 
     static func remove(_ value: CancellationReadGate) {
         gateLock.lock()
-        if gate === value { gate = nil }
+        if gate === value { gate = nil; expectedURL = nil }
         gateLock.unlock()
     }
 
@@ -768,7 +859,7 @@ private final class CancellationURLProtocol: URLProtocol {
     override func startLoading() {
         guard request.url?.path == "/blocked" else { return }
         Self.gateLock.lock()
-        let current = Self.gate
+        let current = Self.expectedURL == nil || Self.expectedURL == request.url ? Self.gate : nil
         Self.gateLock.unlock()
         current?.requestStarted()
         // Intentionally withhold the response. No delayed delivery touches
