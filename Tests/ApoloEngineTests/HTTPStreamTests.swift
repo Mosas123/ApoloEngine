@@ -1,4 +1,5 @@
 import CoreMedia
+import CryptoKit
 import AetherLibavformat
 import Foundation
 import XCTest
@@ -1931,6 +1932,84 @@ final class HTTPStreamTests: XCTestCase {
 
     func testBoundedReceivePrefetchCancellationWakesDemand() async {
         await exerciseIntegratedPrefetchCancellation(bounded: true)
+    }
+
+    // Composition only: #299 identity/snapshot through #337 bounded transport.
+    func testIntegratedVerifiedSnapshotAcrossRanges() throws {
+        let original = makeWAV(sampleRate: 48_000, seconds: 12)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-verified.wav"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let result = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+        XCTAssertEqual(result.verdict, .match)
+        XCTAssertEqual(result.bytes, original.count)
+        XCTAssertEqual(result.snapshot, original)
+        for offset in [0, 1 << 20, 2 << 20] {
+            XCTAssertEqual(MockURLProtocol.requests(at: offset), 1)
+        }
+        // Same URL, same length mutation: the published value stays verified.
+        var changed = original
+        changed[changed.count - 4] ^= 1
+        MockURLProtocol.payload = changed
+        XCTAssertEqual(result.snapshot, original)
+        XCTAssertNotEqual(result.snapshot, changed)
+        print("G22_VERIFIED_SNAPSHOT bytes=\(result.bytes) exact=\(result.snapshot == original)")
+    }
+
+    func testIntegratedVerifiedSnapshotRejectsPartialAndChanged() throws {
+        let original = makeWAV(sampleRate: 48_000, seconds: 12)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-rejected.wav"))
+        let digest = Data(SHA256.hash(data: original))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        MockURLProtocol.configureFailure(offset: 1 << 20, remaining: 5, status: 400)
+        let partial = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(),
+            cancellation: FiniteReadCancellation(boundedReceiveEnabled: true),
+            expectedLength: original.count, expectedDigest: digest)
+        XCTAssertEqual(partial.verdict, .readFailure)
+        XCTAssertEqual(partial.bytes, 1 << 20)
+        XCTAssertNil(partial.snapshot)
+        XCTAssertEqual(MockURLProtocol.requests(at: 1 << 20), 1)
+        MockURLProtocol.resetFailures()
+        var changed = original
+        changed[changed.count - 4] ^= 1
+        MockURLProtocol.payload = changed
+        let mismatch = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(),
+            cancellation: FiniteReadCancellation(boundedReceiveEnabled: true),
+            expectedLength: original.count, expectedDigest: digest)
+        XCTAssertEqual(mismatch.verdict, .mismatch)
+        XCTAssertEqual(mismatch.bytes, original.count)
+        XCTAssertNil(mismatch.snapshot)
+        print("G22_VERIFIED_REJECT partial=\(partial.bytes) mismatch=\(mismatch.bytes) published=0")
+    }
+
+    func testIntegratedVerifiedSnapshotPreflightAbstains() throws {
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-abstain"))
+        let digest = Data(repeating: 1, count: 32)
+        let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let missing = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: 1, expectedDigest: nil)
+        XCTAssertEqual(missing.verdict, .missingDigest)
+        let budget = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: (16 << 20) + 1, expectedDigest: digest, byteBudget: Int.max)
+        XCTAssertEqual(budget.verdict, .overBudget)
+        token.cancel()
+        let retired = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: 1, expectedDigest: digest)
+        XCTAssertEqual(retired.verdict, .readFailure)
+        XCTAssertNil(missing.snapshot)
+        XCTAssertNil(budget.snapshot)
+        XCTAssertNil(retired.snapshot)
+        XCTAssertEqual(MockURLProtocol.requests(at: 0), 0)
+        print("G22_VERIFIED_ABSTAIN requests=0 published=0")
     }
 
     private func makeConfiguration() -> URLSessionConfiguration {
