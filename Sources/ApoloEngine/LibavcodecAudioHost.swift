@@ -99,23 +99,31 @@ final class FiniteReplayPreparation: @unchecked Sendable {
         private var first: CMSampleBuffer?
         let boundary: Int64
         let rate: Int32
+        private let preparedStamp: FinitePublicationStamp
+        private let preparedEpoch: UInt64
+        private let expires: DispatchTime
 
-        fileprivate init(first: CMSampleBuffer, boundary: Int64, rate: Int32) {
+        fileprivate init(first: CMSampleBuffer, boundary: Int64, rate: Int32,
+                         stamp: FinitePublicationStamp, epoch: UInt64, expires: DispatchTime) {
             self.first = first
             self.boundary = boundary
             self.rate = rate
+            self.preparedStamp = stamp
+            self.preparedEpoch = epoch
+            self.expires = expires
         }
 
         // A stale parcel is consumed and discarded, never published.
         // The owner must still use its final PCM commit fence at enqueue.
-        func take(stamp: FinitePublicationStamp, expectedBoundary: Int64,
+        func take(stamp: FinitePublicationStamp, epoch: UInt64, expectedBoundary: Int64,
                   expectedRate: Int32, deadline: DispatchTime) -> CMSampleBuffer? {
             lock.lock()
             let value = first
             first = nil
             lock.unlock()
-            guard boundary == expectedBoundary, rate == expectedRate,
-                  DispatchTime.now() < deadline, stamp.isCurrent else { return nil }
+            guard preparedStamp.lifetime === stamp.lifetime, preparedStamp.token === stamp.token,
+                  preparedEpoch == epoch, boundary == expectedBoundary, rate == expectedRate,
+                  DispatchTime.now() < min(expires, deadline), stamp.isCurrent else { return nil }
             return value
         }
     }
@@ -129,11 +137,11 @@ final class FiniteReplayPreparation: @unchecked Sendable {
     @discardableResult
     func prepare(
         verified: FiniteSourceIdentity.IdentityObservation, rate: Int32,
-        boundary: Int64, cancellation: FiniteReadCancellation, deadline: DispatchTime,
+        boundary: Int64, stamp: FinitePublicationStamp, epoch: UInt64, deadline: DispatchTime,
         completion: @escaping @Sendable (Parcel?) -> Void
     ) -> Bool {
         guard [44_100, 48_000].contains(rate), boundary >= 0, boundary <= 1_048_576,
-              !cancellation.isCancelled, DispatchTime.now() < deadline else { return false }
+              stamp.isCurrent, DispatchTime.now() < deadline else { return false }
         lock.lock()
         guard !busy else { lock.unlock(); return false }
         busy = true
@@ -141,7 +149,7 @@ final class FiniteReplayPreparation: @unchecked Sendable {
         let limit = min(deadline, DispatchTime.now() + 2)
         queue.async {
             let prepared = Self.replay(verified: verified, rate: rate, boundary: boundary,
-                                       cancellation: cancellation, deadline: limit)
+                                       stamp: stamp, epoch: epoch, deadline: limit)
             self.lock.lock()
             self.busy = false
             self.lock.unlock()
@@ -152,9 +160,10 @@ final class FiniteReplayPreparation: @unchecked Sendable {
 
     private static func replay(
         verified: FiniteSourceIdentity.IdentityObservation, rate: Int32,
-        boundary: Int64, cancellation: FiniteReadCancellation, deadline: DispatchTime
+        boundary: Int64, stamp: FinitePublicationStamp, epoch: UInt64, deadline: DispatchTime
     ) -> Parcel? {
-        func allowed() -> Bool { !cancellation.isCancelled && DispatchTime.now() < deadline }
+        let cancellation = stamp.token
+        func allowed() -> Bool { stamp.isCurrent && DispatchTime.now() < deadline }
         guard allowed() else { return nil }
         do {
             let prepared: Parcel? = try FiniteSourceIdentity.withVerifiedLocalFile(
@@ -181,7 +190,8 @@ final class FiniteReplayPreparation: @unchecked Sendable {
                     guard frames > 0,
                           CMTimeCompare(pts, CMTime(value: replayed, timescale: rate)) == 0 else { return nil }
                     if replayed == boundary {
-                        return Parcel(first: buffer, boundary: boundary, rate: rate)
+                        return Parcel(first: buffer, boundary: boundary, rate: rate,
+                                      stamp: stamp, epoch: epoch, expires: deadline)
                     }
                     guard frames <= boundary - replayed else { return nil }
                     replayed += frames

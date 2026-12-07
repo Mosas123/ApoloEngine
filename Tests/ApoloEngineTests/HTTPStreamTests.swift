@@ -2190,13 +2190,13 @@ final class HTTPStreamTests: XCTestCase {
         let deadline = DispatchTime.now() + 2
         let parcel: FiniteReplayPreparation.Parcel? = await withCheckedContinuation { continuation in
             let started = worker.prepare(verified: verified, rate: 48_000,
-                boundary: boundary, cancellation: token, deadline: deadline) {
+                boundary: boundary, stamp: stamp, epoch: 7, deadline: deadline) {
                     continuation.resume(returning: $0)
                 }
             if !started { continuation.resume(returning: nil) }
         }
         let prepared = try XCTUnwrap(parcel)
-        let buffer = try XCTUnwrap(prepared.take(stamp: stamp, expectedBoundary: boundary,
+        let buffer = try XCTUnwrap(prepared.take(stamp: stamp, epoch: 7, expectedBoundary: boundary,
                                                   expectedRate: 48_000, deadline: deadline))
         let frames = CMSampleBufferGetNumSamples(buffer)
         XCTAssertEqual(frames, 4096)
@@ -2205,7 +2205,7 @@ final class HTTPStreamTests: XCTestCase {
         let bytes = try XCTUnwrap(FiniteAcceptanceCapture.bytes(buffer))
         let start = Int(boundary) * 8
         XCTAssertEqual(bytes, reference.bytes.subdata(in: start..<(start + frames * 8)))
-        XCTAssertNil(prepared.take(stamp: stamp, expectedBoundary: boundary,
+        XCTAssertNil(prepared.take(stamp: stamp, epoch: 7, expectedBoundary: boundary,
                                    expectedRate: 48_000, deadline: deadline))
         XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
         print("G22_WORKER_REPLAY boundary=\(boundary) frames=\(frames) bytes=\(bytes.count) exact=true oneShot=true requests=0")
@@ -2228,7 +2228,7 @@ final class HTTPStreamTests: XCTestCase {
         let deadline = DispatchTime.now() + 2
         let unaligned: FiniteReplayPreparation.Parcel? = await withCheckedContinuation { continuation in
             if !worker.prepare(verified: verified, rate: 44_100, boundary: 1,
-                               cancellation: token, deadline: deadline,
+                               stamp: stamp, epoch: 7, deadline: deadline,
                                completion: { continuation.resume(returning: $0) }) {
                 continuation.resume(returning: nil)
             }
@@ -2237,19 +2237,76 @@ final class HTTPStreamTests: XCTestCase {
         let secondDeadline = DispatchTime.now() + 2
         let parcel: FiniteReplayPreparation.Parcel? = await withCheckedContinuation { continuation in
             if !worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
-                               cancellation: token, deadline: secondDeadline,
+                               stamp: stamp, epoch: 7, deadline: secondDeadline,
                                completion: { continuation.resume(returning: $0) }) {
                 continuation.resume(returning: nil)
             }
         }
         let prepared = try XCTUnwrap(parcel)
         lifetime.invalidate()
-        XCTAssertNil(prepared.take(stamp: stamp, expectedBoundary: 4096,
+        XCTAssertNil(prepared.take(stamp: stamp, epoch: 7, expectedBoundary: 4096,
                                    expectedRate: 44_100, deadline: secondDeadline))
         XCTAssertFalse(worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
-                                      cancellation: token, deadline: secondDeadline) { _ in })
+                                      stamp: stamp, epoch: 7, deadline: secondDeadline) { _ in })
         XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
         print("G22_WORKER_REJECT unaligned=true retired=true requests=0")
+    }
+
+    func testIntegratedWorkerParcelRejectsForeignIdentityAndEpoch() async throws {
+        let original = makeRecoveryFLAC(rate: 44_100, blocks: 4)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-parcel-identity.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let lifetime = FiniteSuccessorLifetime(initial: token)
+        let stamp = FinitePublicationStamp(lifetime: lifetime, token: token)
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+        XCTAssertEqual(verified.verdict, .match)
+        MockURLProtocol.resetFailures()
+        let worker = FiniteReplayPreparation()
+        let otherToken = FiniteReadCancellation()
+        let otherLifetime = FiniteSuccessorLifetime(initial: otherToken)
+        let otherStamp = FinitePublicationStamp(lifetime: otherLifetime, token: otherToken)
+        let aliasLifetime = FiniteSuccessorLifetime(initial: token)
+        let aliasStamp = FinitePublicationStamp(lifetime: aliasLifetime, token: token)
+        let mismatches: [(FinitePublicationStamp, UInt64)] = [(otherStamp, 7), (aliasStamp, 7), (stamp, 8)]
+        for (consumer, epoch) in mismatches {
+            let deadline = DispatchTime.now() + 2
+            let parcel: FiniteReplayPreparation.Parcel? = await withCheckedContinuation { continuation in
+                if !worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
+                                   stamp: stamp, epoch: 7, deadline: deadline,
+                                   completion: { continuation.resume(returning: $0) }) {
+                    continuation.resume(returning: nil)
+                }
+            }
+            let prepared = try XCTUnwrap(parcel)
+            XCTAssertTrue(consumer.isCurrent)
+            XCTAssertNil(prepared.take(stamp: consumer, epoch: epoch, expectedBoundary: 4096,
+                                       expectedRate: 44_100, deadline: deadline))
+            XCTAssertNil(prepared.take(stamp: stamp, epoch: 7, expectedBoundary: 4096,
+                                       expectedRate: 44_100, deadline: deadline))
+        }
+        let successor = try XCTUnwrap(lifetime.reserve())
+        let successorStamp = FinitePublicationStamp(lifetime: lifetime, token: successor)
+        XCTAssertFalse(worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
+                                      stamp: successorStamp, epoch: 7, deadline: .now() + 2) { _ in })
+        let deadline = DispatchTime.now() + 2
+        let parcel: FiniteReplayPreparation.Parcel? = await withCheckedContinuation { continuation in
+            if !worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
+                               stamp: stamp, epoch: 7, deadline: deadline,
+                               completion: { continuation.resume(returning: $0) }) {
+                continuation.resume(returning: nil)
+            }
+        }
+        let prepared = try XCTUnwrap(parcel)
+        XCTAssertTrue(lifetime.promote(successor))
+        XCTAssertTrue(successorStamp.isCurrent)
+        XCTAssertNil(prepared.take(stamp: successorStamp, epoch: 7, expectedBoundary: 4096,
+                                   expectedRate: 44_100, deadline: deadline))
+        XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+        print("G22_PARCEL_IDENTITY foreign=true alias=true epoch=true pending=true successor=true consumed=true requests=0")
     }
 
     private func makeConfiguration() -> URLSessionConfiguration {

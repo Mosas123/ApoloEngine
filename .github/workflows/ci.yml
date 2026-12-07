@@ -144,13 +144,22 @@ jobs:
           serial_delta = set(subprocess.check_output(["git","diff","--name-only",serial_base,serial_candidate],text=True).splitlines())
           assert serial_delta == {".github/workflows/ci.yml"}, serial_delta
           print("G22_SERIAL_CI_ONLY_SCOPE_PASS")
-          one_shot = set(subprocess.check_output(["git","diff","--name-only",serial_candidate,"HEAD"],text=True).splitlines())
+          one_shot_candidate = "7fc72e743b08fd9edb3306f5d3c686452cc06442"
+          subprocess.check_call(["git","merge-base","--is-ancestor",one_shot_candidate,"HEAD"])
+          one_shot = set(subprocess.check_output(["git","diff","--name-only",serial_candidate,one_shot_candidate],text=True).splitlines())
           assert one_shot == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, one_shot
           old_source = subprocess.check_output(["git","show",serial_candidate+":Sources/ApoloEngine/HTTPStream.swift"],text=True)
           new_source = Path("Sources/ApoloEngine/HTTPStream.swift").read_text()
           assert old_source.split("// Experimental #337",1)[0] == new_source.split("// Single-reader, sticky one-shot wake",1)[0]
           assert old_source.split("// Adapted from #252/#257",1)[1] == new_source.split("// Adapted from #252/#257",1)[1]
           print("G22_ONE_SHOT_SCOPE_PASS")
+          parcel_delta = set(subprocess.check_output(["git","diff","--name-only",one_shot_candidate,"HEAD"],text=True).splitlines())
+          assert parcel_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, parcel_delta
+          old_host = subprocess.check_output(["git","show",one_shot_candidate+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
+          new_host = Path("Sources/ApoloEngine/LibavcodecAudioHost.swift").read_text()
+          assert old_host.split("final class FiniteReplayPreparation",1)[0] == new_host.split("final class FiniteReplayPreparation",1)[0]
+          assert old_host.split("/// libavcodec ->",1)[1] == new_host.split("/// libavcodec ->",1)[1]
+          print("G22_PARCEL_IDENTITY_SCOPE_PASS")
           engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
           native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
           e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]
@@ -239,6 +248,7 @@ jobs:
             -disableAutomaticPackageResolution \
             -parallel-testing-enabled NO \
             -resultBundlePath "$RUNNER_TEMP/g22-focused-serial.xcresult" \
+            -only-testing:ApoloEngineTests/HTTPStreamTests/testIntegratedWorkerParcelRejectsForeignIdentityAndEpoch \
             -only-testing:ApoloEngineTests/HTTPStreamTests/testOneShotSpeculativeWakeAdmissionAndCancellation \
             -only-testing:ApoloEngineTests/HTTPStreamTests/testBoundedReceivePrefetchCancellationWakesDemand \
             -only-testing:ApoloEngineTests/HTTPStreamTests/testIntegratedPrefetchCancellationWakesDemand \
