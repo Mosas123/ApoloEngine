@@ -2012,6 +2012,123 @@ final class HTTPStreamTests: XCTestCase {
         print("G22_VERIFIED_ABSTAIN requests=0 published=0")
     }
 
+    private struct HandoffPCM {
+        let bytes: Data
+        let frames: Int
+        let rate: Int
+        let channels: Int
+    }
+
+    private func decodeIntegratedHandoffPCM(_ url: URL) throws -> HandoffPCM {
+        let source = try OpenedSource.open(url: url, sessionConfiguration: makeConfiguration())
+        let decoder = AudioDecoder()
+        decoder.limiterEnabled = false
+        defer { decoder.close(); source.close() }
+        let track = try XCTUnwrap(source.info.audioTracks.first)
+        let rate = track.sampleRate
+        let channels = track.channels
+        XCTAssertGreaterThan(rate, 0)
+        XCTAssertGreaterThan(channels, 0)
+        try decoder.adopt(source)
+        var pcm = Data()
+        var total = 0
+        for _ in 0..<10_000 {
+            guard let buffer = try decoder.readNextBuffer() else {
+                XCTAssertGreaterThan(total, 0)
+                return .init(bytes: pcm, frames: total, rate: rate, channels: channels)
+            }
+            let frames = CMSampleBufferGetNumSamples(buffer)
+            XCTAssertGreaterThan(frames, 0)
+            XCTAssertEqual(CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(buffer),
+                                        CMTime(value: Int64(total), timescale: Int32(rate))), 0)
+            let block = try XCTUnwrap(CMSampleBufferGetDataBuffer(buffer))
+            let count = CMBlockBufferGetDataLength(block)
+            XCTAssertEqual(count, frames * channels * 4)
+            guard count > 0 else { throw ApoloError.readFailed(code: -5) }
+            var bytes = Data(count: count)
+            let code = bytes.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: count,
+                                           destination: raw.baseAddress!)
+            }
+            XCTAssertEqual(code, kCMBlockBufferNoErr)
+            guard code == kCMBlockBufferNoErr else { throw ApoloError.readFailed(code: -5) }
+            pcm.append(bytes)
+            total += frames
+        }
+        XCTFail("Handoff decoder did not reach EOF")
+        throw ApoloError.readFailed(code: -5)
+    }
+
+    func testIntegratedVerifiedFLACHandoffAfterRemoteRejection() throws {
+        // Reuse #300's generator and #337's compact 160-block fixture.
+        let original = makeRecoveryFLAC(rate: 48_000, blocks: 160)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-handoff.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        defer { MockURLProtocol.resetFailures() }
+        let reference = try decodeIntegratedHandoffPCM(url)
+        XCTAssertEqual(reference.frames, 655_360)
+        XCTAssertEqual(reference.rate, 48_000)
+        XCTAssertEqual(reference.channels, 2)
+        MockURLProtocol.resetFailures()
+        let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+        XCTAssertEqual(verified.verdict, .match)
+        XCTAssertEqual(verified.snapshot, original)
+        XCTAssertEqual(MockURLProtocol.observedOffsets(), [0, 1 << 20, 2 << 20])
+        MockURLProtocol.resetFailures()
+        MockURLProtocol.configureFailure(offset: 0, remaining: 5, status: 400)
+        var local: URL?
+        let recovered = try FiniteSourceIdentity.withVerifiedLocalFile(verified, ext: "flac", cancellation: token) { file in
+            local = file
+            return try decodeIntegratedHandoffPCM(file)
+        }
+        XCTAssertEqual(recovered.frames, reference.frames)
+        XCTAssertEqual(recovered.rate, reference.rate)
+        XCTAssertEqual(recovered.channels, reference.channels)
+        XCTAssertEqual(recovered.bytes, reference.bytes)
+        XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(local).deletingLastPathComponent().path))
+        let refused = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(),
+            cancellation: FiniteReadCancellation(boundedReceiveEnabled: true),
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+        XCTAssertEqual(refused.verdict, .readFailure)
+        XCTAssertNil(refused.snapshot)
+        XCTAssertEqual(MockURLProtocol.observedOffsets(), [0])
+        print("G22_VERIFIED_HANDOFF frames=\(recovered.frames) pcmBytes=\(recovered.bytes.count) exact=\(recovered.bytes == reference.bytes) handoffRequests=0 cleanup=true")
+    }
+
+    func testIntegratedVerifiedHandoffCleanupAndCancellation() throws {
+        let original = makeWAV(sampleRate: 48_000, seconds: 0.25)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-handoff-cleanup.wav"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+        XCTAssertEqual(verified.verdict, .match)
+        var local: URL?
+        XCTAssertThrowsError(try FiniteSourceIdentity.withVerifiedLocalFile(verified, ext: "wav", cancellation: token) { file in
+            local = file
+            throw ApoloError.readFailed(code: -5)
+        } as Void)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(local).deletingLastPathComponent().path))
+        local = nil
+        XCTAssertThrowsError(try FiniteSourceIdentity.withVerifiedLocalFile(verified, ext: "wav", cancellation: token) { file in
+            local = file
+            token.cancel()
+        }) { error in XCTAssertTrue(error is CancellationError) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(local).deletingLastPathComponent().path))
+        var invoked = false
+        XCTAssertThrowsError(try FiniteSourceIdentity.withVerifiedLocalFile(verified, ext: "wav", cancellation: token) { _ in invoked = true })
+        XCTAssertFalse(invoked)
+        print("G22_VERIFIED_HANDOFF_CLEANUP thrown=true cancelled=true retiredBody=false")
+    }
+
     private func makeConfiguration() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [MockURLProtocol.self]
@@ -2365,6 +2482,12 @@ private final class MockURLProtocol: URLProtocol {
         failuresRemaining = remaining
         failureStatus = status
         failureLock.unlock()
+    }
+
+    static func observedOffsets() -> [Int] {
+        failureLock.lock()
+        defer { failureLock.unlock() }
+        return requestOffsets
     }
 
     static func requests(at offset: Int) -> Int {
