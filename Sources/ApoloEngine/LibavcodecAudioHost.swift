@@ -3,6 +3,86 @@ import AVFoundation
 import CoreMedia
 import Foundation
 
+/// One finite host lifetime, with distinct active and reserved source tokens.
+/// Registry lock protects identity only; cancellation and all I/O happen outside.
+final class FiniteSuccessorLifetime: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active: FiniteReadCancellation?
+    private var pending: FiniteReadCancellation?
+    private var invalidated = false
+
+    init(initial: FiniteReadCancellation) { active = initial }
+
+    func reserve() -> FiniteReadCancellation? {
+        lock.lock()
+        guard !invalidated else { lock.unlock(); return nil }
+        let old = pending
+        let fresh = FiniteReadCancellation()
+        pending = fresh
+        lock.unlock()
+        old?.cancel()
+        return fresh
+    }
+
+    func isPending(_ token: FiniteReadCancellation) -> Bool {
+        lock.lock()
+        let matches = !invalidated && pending === token
+        lock.unlock()
+        return matches && !token.isCancelled
+    }
+
+    func isCurrent(_ token: FiniteReadCancellation) -> Bool {
+        lock.lock()
+        let matches = !invalidated && active === token
+        lock.unlock()
+        return matches && !token.isCancelled
+    }
+
+    func promote(_ token: FiniteReadCancellation) -> Bool {
+        lock.lock()
+        guard !invalidated, pending === token else { lock.unlock(); return false }
+        let old = active
+        active = token
+        pending = nil
+        lock.unlock()
+        old?.cancel()
+        return !token.isCancelled
+    }
+
+    func discard(_ token: FiniteReadCancellation) {
+        lock.lock()
+        if pending === token { pending = nil }
+        lock.unlock()
+        token.cancel()
+    }
+
+    func clearPending() {
+        lock.lock()
+        let old = pending
+        pending = nil
+        lock.unlock()
+        old?.cancel()
+    }
+
+    func invalidate() {
+        lock.lock()
+        invalidated = true
+        let old = active
+        let reserved = pending
+        active = nil
+        pending = nil
+        lock.unlock()
+        old?.cancel()
+        reserved?.cancel()
+    }
+}
+
+struct FinitePublicationStamp: Sendable {
+    let lifetime: FiniteSuccessorLifetime
+    let token: FiniteReadCancellation
+    var isCurrent: Bool { lifetime.isCurrent(token) }
+}
+
 /// libavcodec -> `AVSampleBufferAudioRenderer` playback host.
 ///
 /// The decoder and the renderer plumbing live on one serial queue; the public
@@ -18,17 +98,23 @@ final class LibavcodecAudioHost: @unchecked Sendable {
 
     // Session identifiers are captured with every async callback. An old
     // decoder's queued state/time event must never overwrite a new station.
-    private let onState: @Sendable (PlaybackState, UInt64) -> Void
-    private let onTime: @Sendable (TimeInterval, UInt64) -> Void
-    private let onTrackChange: @Sendable (ApoloTrack, UInt64) -> Void
+    private let onState: @Sendable (PlaybackState, UInt64, FinitePublicationStamp?) -> Void
+    private let onTime: @Sendable (TimeInterval, UInt64, FinitePublicationStamp?) -> Void
+    private let onTrackChange: @Sendable (ApoloTrack, UInt64, FinitePublicationStamp?) -> Void
     private let diagnostics: AudioDiagnostics
     private let epochLock = NSLock()
     private var playbackEpoch: UInt64 = 0
+    private var publicationStamp: FinitePublicationStamp?
+    private let submittedLock = NSLock()
+    private var submittedLifetime: FiniteSuccessorLifetime?
 
     private var decoder: AudioDecoder?
     // Owned only on the decoder queue; the engine may cancel the token,
     // never the decoder or AVIO context, from its main actor.
     private var finiteCancellation: FiniteReadCancellation?
+    private var finiteLifetime: FiniteSuccessorLifetime?
+    private var finiteConfiguration: URLSessionConfiguration = .default
+    private var awaitingSuccessorPCM = false
     private var timeObserver: Any?
     private var automaticFlushObserver: NSObjectProtocol?
     // A route flush can leave the timebase playing without any enqueued PCM.
@@ -43,7 +129,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private var equalizer = EqualizerSettings.flat
     private var limiterEnabled = true
     private var trackGainDB: Double = 0
-    private var nextTrack: ApoloTrack?
+    private var nextTrack: (track: ApoloTrack, token: FiniteReadCancellation)?
     private var timelineEnd: TimeInterval = 0
     /// Absolute synchronizer position where the current track starts. The
     /// public time is always relative to it, even after gapless switches.
@@ -51,10 +137,22 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private let timelineLock = NSLock()
     private var finishToken: UInt64 = 0
 
-    init(
+    convenience init(
         onState: @escaping @Sendable (PlaybackState, UInt64) -> Void,
         onTime: @escaping @Sendable (TimeInterval, UInt64) -> Void,
         onTrackChange: @escaping @Sendable (ApoloTrack, UInt64) -> Void,
+        diagnostics: AudioDiagnostics = AudioDiagnostics()
+    ) {
+        self.init(onState: { state, epoch, _ in onState(state, epoch) },
+                  onTime: { time, epoch, _ in onTime(time, epoch) },
+                  onTrackChange: { track, epoch, _ in onTrackChange(track, epoch) },
+                  diagnostics: diagnostics)
+    }
+
+    init(
+        onState: @escaping @Sendable (PlaybackState, UInt64, FinitePublicationStamp?) -> Void,
+        onTime: @escaping @Sendable (TimeInterval, UInt64, FinitePublicationStamp?) -> Void,
+        onTrackChange: @escaping @Sendable (ApoloTrack, UInt64, FinitePublicationStamp?) -> Void,
         diagnostics: AudioDiagnostics = AudioDiagnostics()
     ) {
         self.onState = onState
@@ -78,7 +176,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         ) { [weak self] notification in
             let seconds = (notification.userInfo?[AVSampleBufferAudioRendererFlushTimeKey]
                 as? NSValue)?.timeValue.seconds
-            let observedEpoch = self?.currentPlaybackEpoch
+            let observed = self?.publicationSnapshot()
             self?.queue.async { [weak self] in
                 guard let self else { return }
                 let timestamp = seconds.map { String(format: "%.3f", $0) } ?? "unknown"
@@ -87,8 +185,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                         + "flushAt=\(timestamp) "
                         + "started=\(self.started) wantsPlay=\(self.wantsToPlay)"
                 )
-                if let observedEpoch {
-                    self.handleAutomaticFlush(observedEpoch: observedEpoch)
+                if let observed, observed.stamp?.isCurrent != false {
+                    self.handleAutomaticFlush(observedEpoch: observed.epoch)
                 }
             }
         }
@@ -97,10 +195,13 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             queue: .main
         ) { [weak self] time in
             guard let self, time.isNumeric else { return }
-            self.onTime(
-                max(0, time.seconds - self.currentTrackStart),
-                self.currentPlaybackEpoch
-            )
+            let snapshot = self.publicationSnapshot()
+            // A queued periodic tick may have been generated before a gapless
+            // switch. For finite sources sample the current clock after the
+            // identity snapshot, then reject if that identity retired.
+            let seconds = snapshot.stamp == nil ? time.seconds : self.synchronizer.currentTime().seconds
+            guard seconds.isFinite, snapshot.stamp?.isCurrent != false else { return }
+            self.onTime(max(0, seconds - self.currentTrackStart), snapshot.epoch, snapshot.stamp)
         }
     }
 
@@ -194,6 +295,36 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         return playbackEpoch
     }
 
+    private func publicationSnapshot() -> (epoch: UInt64, stamp: FinitePublicationStamp?) {
+        epochLock.lock()
+        defer { epochLock.unlock() }
+        return (playbackEpoch, publicationStamp)
+    }
+
+    private func setPublicationStamp(_ stamp: FinitePublicationStamp?) {
+        epochLock.lock()
+        publicationStamp = stamp
+        epochLock.unlock()
+    }
+
+    private func submittedSnapshot() -> FiniteSuccessorLifetime? {
+        submittedLock.lock()
+        defer { submittedLock.unlock() }
+        return submittedLifetime
+    }
+
+    private func installLifetime(_ lifetime: FiniteSuccessorLifetime?) {
+        submittedLock.lock()
+        let previous = submittedLifetime
+        submittedLifetime = lifetime
+        submittedLock.unlock()
+        previous?.invalidate()
+    }
+
+    // Called synchronously by the engine before probing a replacement.
+    // A blocked successor is reachable even while the owner queue is busy.
+    func invalidateFiniteSources() { installLifetime(nil) }
+
     private func setPlaybackEpoch(_ epoch: UInt64) {
         epochLock.lock()
         playbackEpoch = epoch
@@ -226,12 +357,17 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     func load(url: URL, httpHeaders: [String: String], epoch: UInt64 = 0,
               finiteCancellation: FiniteReadCancellation? = nil,
               sessionConfiguration: URLSessionConfiguration = .default) {
+        let token = finiteCancellation ?? FiniteReadCancellation()
+        let lifetime = FiniteSuccessorLifetime(initial: token)
+        installLifetime(lifetime)
         queue.async { [weak self] in
-            guard let self else { return }
-            self.setPlaybackEpoch(epoch)
+            guard let self, lifetime.isCurrent(token) else { return }
             self.reset()
-            self.finiteCancellation = finiteCancellation
-            guard finiteCancellation?.isCancelled != true else { return }
+            self.setPlaybackEpoch(epoch)
+            self.finiteCancellation = token
+            self.finiteLifetime = lifetime
+            self.finiteConfiguration = sessionConfiguration
+            self.setPublicationStamp(FinitePublicationStamp(lifetime: lifetime, token: token))
             do {
                 let decoder = AudioDecoder()
                 decoder.processingSettings = self.equalizer
@@ -239,10 +375,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 decoder.trackGainDB = self.trackGainDB
                 try decoder.open(
                     url: url, httpHeaders: httpHeaders, diagnostics: self.diagnostics,
-                    finiteCancellation: finiteCancellation,
+                    finiteCancellation: token,
                     sessionConfiguration: sessionConfiguration
                 )
-                guard finiteCancellation?.isCancelled != true else {
+                guard lifetime.isCurrent(token) else {
                     decoder.close()
                     return
                 }
@@ -262,17 +398,26 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         source: OpenedSource,
         isLive: Bool = false,
         epoch: UInt64 = 0,
-        finiteCancellation: FiniteReadCancellation? = nil
+        finiteCancellation: FiniteReadCancellation? = nil,
+        sessionConfiguration: URLSessionConfiguration = .default
     ) {
+        let token = isLive ? nil : (finiteCancellation ?? FiniteReadCancellation())
+        let lifetime = token.map { FiniteSuccessorLifetime(initial: $0) }
+        installLifetime(lifetime)
         queue.async { [weak self] in
             guard let self else { return }
-            self.setPlaybackEpoch(epoch)
-            self.reset()
-            self.isLive = isLive
-            self.finiteCancellation = isLive ? nil : finiteCancellation
-            guard self.finiteCancellation?.isCancelled != true else {
+            if let lifetime, let token, !lifetime.isCurrent(token) {
                 source.close()
                 return
+            }
+            self.reset()
+            self.setPlaybackEpoch(epoch)
+            self.isLive = isLive
+            self.finiteCancellation = token
+            self.finiteLifetime = lifetime
+            self.finiteConfiguration = sessionConfiguration
+            if let lifetime, let token {
+                self.setPublicationStamp(FinitePublicationStamp(lifetime: lifetime, token: token))
             }
             do {
                 let decoder = AudioDecoder()
@@ -357,6 +502,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     }
 
     func stop() {
+        invalidateFiniteSources()
         queue.async { [weak self] in
             guard let self else { return }
             self.reset()
@@ -459,13 +605,17 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         }
 
         if stopCancelledFiniteRead() { return }
-        if let next = nextTrack, start(next: next) {
+        if let next = nextTrack {
             nextTrack = nil
-            if let newDecoder = self.decoder,
-               let first = try? newDecoder.readNextBuffer() {
-                enqueueDecoded(first)
+            if start(next: next.track, reservation: next.token) {
+                guard !stopCancelledFiniteRead() else { return }
+                if let newDecoder = self.decoder,
+                   let first = try? newDecoder.readNextBuffer(),
+                   !stopCancelledFiniteRead() {
+                    enqueueDecoded(first)
+                }
+                return
             }
-            return
         }
 
         if stopCancelledFiniteRead() { return }
@@ -555,6 +705,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     // No network, decoder close, diagnostics or client callback under lock.
     private func enqueueFiniteDecoded(_ buffer: CMSampleBuffer, token: FiniteReadCancellation) {
         let first = !started
+        let successorFirst = awaitingSuccessorPCM
         let epoch = currentPlaybackEpoch
         let end = Self.endSeconds(of: buffer)
         let start = CMSampleBufferGetPresentationTimeStamp(buffer)
@@ -586,14 +737,18 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         }
         timelineEnd = max(timelineEnd, end)
         renderer.enqueue(buffer)
+        awaitingSuccessorPCM = false
         token.endActive()
         if let firstEvent { diagnostics.emit(firstEvent) }
+        if successorFirst { diagnostics.emit("renderer.finiteSuccessorFirstPCM epoch=\(epoch)") }
     }
 
     func enqueueNext(_ track: ApoloTrack) {
+        guard let lifetime = submittedSnapshot(), let reservation = lifetime.reserve() else { return }
         queue.async { [weak self] in
-            guard let self, !self.isLive else { return }
-            self.nextTrack = track
+            guard let self, !self.isLive, self.finiteLifetime === lifetime,
+                  lifetime.isPending(reservation) else { return }
+            self.nextTrack = (track, reservation)
             self.finishToken &+= 1
             // The host may have already reached `.finished`; restart the
             // renderer so the queued track actually plays. Clearing `started`
@@ -606,6 +761,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     }
 
     func clearNext() {
+        submittedSnapshot()?.clearPending()
         queue.async { [weak self] in
             self?.nextTrack = nil
         }
@@ -614,13 +770,15 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     /// Opens the next source on the running synchronizer and hands it the
     /// timeline position the previous track ended at. Returns false when the
     /// source cannot be opened.
-    private func start(next track: ApoloTrack) -> Bool {
+    private func start(next track: ApoloTrack, reservation: FiniteReadCancellation) -> Bool {
+        guard let lifetime = finiteLifetime, lifetime.isPending(reservation) else { return false }
+        var promoted = false
+        defer { if !promoted { lifetime.discard(reservation) } }
         do {
             let decoder = AudioDecoder()
             decoder.processingSettings = equalizer
             decoder.limiterEnabled = limiterEnabled
             decoder.trackGainDB = track.effectiveGainDB
-            self.trackGainDB = track.effectiveGainDB
             decoder.startOffsetSeconds = max(
                 timelineEnd,
                 synchronizer.currentTime().seconds
@@ -628,15 +786,27 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             try decoder.open(
                 url: track.url,
                 httpHeaders: track.httpHeaders,
-                diagnostics: diagnostics
+                diagnostics: diagnostics,
+                finiteCancellation: reservation,
+                sessionConfiguration: finiteConfiguration
             )
+            guard lifetime.promote(reservation) else {
+                decoder.close()
+                return false
+            }
+            promoted = true
             self.decoder?.close()
             self.decoder = decoder
-            // Automatic successor lifetime is not enrolled in G2.1b.
-            self.finiteCancellation = nil
+            self.finiteCancellation = reservation
+            self.trackGainDB = track.effectiveGainDB
             self.setTrackStart(decoder.startOffsetSeconds)
             self.finishToken &+= 1
-            onTrackChange(track, currentPlaybackEpoch)
+            let stamp = FinitePublicationStamp(lifetime: lifetime, token: reservation)
+            self.setPublicationStamp(stamp)
+            self.awaitingSuccessorPCM = true
+            guard stamp.isCurrent else { return false }
+            diagnostics.emit("renderer.finiteSuccessorCommitted epoch=\(currentPlaybackEpoch)")
+            if stamp.isCurrent { onTrackChange(track, currentPlaybackEpoch, stamp) }
             return true
         } catch {
             return false
@@ -652,6 +822,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         decoder?.close()
         decoder = nil
         finiteCancellation = nil
+        finiteLifetime = nil
+        awaitingSuccessorPCM = false
+        setPublicationStamp(nil)
         started = false
         wantsToPlay = false
         lastPCMRouteWasExternal = false
@@ -686,7 +859,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         // The engine also validates the epoch on MainActor delivery. Do not
         // invoke external callbacks while the cancellation lock is held.
         guard finiteCancellation?.isCancelled != true else { return }
-        onState(state, currentPlaybackEpoch)
+        let snapshot = publicationSnapshot()
+        guard snapshot.stamp?.isCurrent != false else { return }
+        onState(state, snapshot.epoch, snapshot.stamp)
     }
 
     private static func describe(_ error: Error) -> String {

@@ -128,33 +128,33 @@ public final class ApoloEngine {
         }
 
         libavHost = LibavcodecAudioHost(
-            onState: { [weak self] state, epoch in
+            onState: { [weak self] state, epoch, stamp in
                 Task { @MainActor [weak self] in
                     guard let self, Self.acceptsDecoderCallback(
                         callbackEpoch: epoch,
                         engineEpoch: self.loadEpoch,
                         route: self.route
-                    ) else { return }
+                    ), stamp?.isCurrent != false else { return }
                     self.apply(state)
                 }
             },
-            onTime: { [weak self] time, epoch in
+            onTime: { [weak self] time, epoch, stamp in
                 Task { @MainActor [weak self] in
                     guard let self, Self.acceptsDecoderCallback(
                         callbackEpoch: epoch,
                         engineEpoch: self.loadEpoch,
                         route: self.route
-                    ) else { return }
+                    ), stamp?.isCurrent != false else { return }
                     self.elapsed = time
                 }
             },
-            onTrackChange: { [weak self] track, epoch in
+            onTrackChange: { [weak self] track, epoch, stamp in
                 Task { @MainActor [weak self] in
                     guard let self, Self.acceptsDecoderCallback(
                         callbackEpoch: epoch,
                         engineEpoch: self.loadEpoch,
                         route: self.route
-                    ) else { return }
+                    ), stamp?.isCurrent != false else { return }
                     self.advance(to: track)
                 }
             },
@@ -275,6 +275,7 @@ public final class ApoloEngine {
         guard epoch == loadEpoch else { return }
         // Retire the previous manually selected finite source before probing
         // or queueing any host teardown. Pause and seek do not retire it.
+        libavHost?.invalidateFiniteSources()
         finiteCancellation?.cancel()
         finiteCancellation = nil
         // A stop or station switch cancels pending playlist fetches as well as
@@ -525,7 +526,8 @@ public final class ApoloEngine {
             route = .libavcodec
             host.stop()
             if let source {
-                libavHost?.load(source: source, epoch: epoch, finiteCancellation: finiteCancellation)
+                libavHost?.load(source: source, epoch: epoch, finiteCancellation: finiteCancellation,
+                                 sessionConfiguration: sessionConfiguration)
             } else {
                 libavHost?.load(
                     url: track.url,
@@ -697,6 +699,7 @@ public final class ApoloEngine {
         liveRetryOpening = false
         livePlayingSince = nil
         loadEpoch &+= 1
+        libavHost?.invalidateFiniteSources()
         finiteCancellation?.cancel()
         finiteCancellation = nil
         liveCancellation?.cancel()
