@@ -61,7 +61,10 @@ final class HTTPStream: @unchecked Sendable {
         let start = position
         lock.unlock()
 
-        guard ensureData(at: start, needed: count) else { return 0 }
+        guard ensureData(at: start, needed: count) else {
+            cancellation?.tracePhase("read.noData")
+            return 0
+        }
 
         // Linearize synchronous byte copy against cancellation, not AVIO ownership.
         if let cancellation, !cancellation.beginActive() {
@@ -215,6 +218,7 @@ final class HTTPStream: @unchecked Sendable {
             let requestStarted = DispatchTime.now().uptimeNanoseconds
             switch requestRange(from: start, through: end) {
             case .failure(let error):
+                cancellation?.tracePhase("fetch.failure.enter")
                 diagnostics?.emit(
                     "http.range start=\(start) status=networkError "
                         + "errorCode=\((error as NSError).code) bytes=0 "
@@ -224,7 +228,9 @@ final class HTTPStream: @unchecked Sendable {
                    Self.isTransientNetworkError(error) {
                     continue
                 }
+                cancellation?.tracePhase("fetch.failure.beforeStore")
                 fail(error)
+                cancellation?.tracePhase("fetch.failure.afterStore")
                 return false
 
             case .success(let (http, data)):
@@ -351,12 +357,19 @@ final class HTTPStream: @unchecked Sendable {
         } else {
             task.resume()
         }
-        defer { cancellation?.finish(task) }
+        defer {
+            cancellation?.tracePhase("request.beforeFinish")
+            cancellation?.finish(task)
+            cancellation?.tracePhase("request.afterFinish")
+        }
 
+        cancellation?.tracePhase("request.beforeWait")
         let wait = semaphore.wait(timeout: .now() + 60)
+        cancellation?.tracePhase("request.afterWait")
         // Cancellation wakes the waiter directly, even if Foundation has not
         // delivered completion. A late result is private to this request.
         if cancellation?.isCancelled == true {
+            cancellation?.tracePhase("request.cancelObserved")
             return .failure(URLError(.cancelled))
         }
         if wait == .timedOut {
@@ -410,6 +423,18 @@ final class FiniteReadCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
     private var active: (task: URLSessionDataTask, waiter: DispatchSemaphore)?
+    private let trace: (@Sendable (String, UInt64) -> Void)?
+
+    // Optional numeric phase observer for the focused cancellation regression.
+    // No observer is invoked while the token or stream lock is held.
+    init(trace: (@Sendable (String, UInt64) -> Void)? = nil) {
+        self.trace = trace
+    }
+
+    func tracePhase(_ phase: String) {
+        guard let trace else { return }
+        trace(phase, DispatchTime.now().uptimeNanoseconds)
+    }
 
     var isCancelled: Bool {
         lock.lock()
@@ -425,8 +450,13 @@ final class FiniteReadCancellation: @unchecked Sendable {
         lock.unlock()
         // Never execute Foundation cancellation while holding our token lock.
         // Signal first so the reader does not depend on completion delivery.
-        pending?.waiter.signal()
-        pending?.task.cancel()
+        if let pending {
+            tracePhase("cancel.beforeSignal")
+            pending.waiter.signal()
+            tracePhase("cancel.afterSignal")
+            pending.task.cancel()
+            tracePhase("cancel.afterTaskCancel")
+        }
     }
 
     func start(_ task: URLSessionDataTask, waiter: DispatchSemaphore) -> Bool {
