@@ -56,6 +56,7 @@ public final class ApoloEngine {
     // playback uses the unchanged synchronous retirement by default.
     @ObservationIgnored var finiteAsyncReplacementEnabled = false
     @ObservationIgnored var finitePrefetchEnabled = false
+    @ObservationIgnored var finiteBoundedReceiveEnabled = false
     @ObservationIgnored private var finiteRetirementCommandEpoch: UInt64?
     private var livePlaylistResolverTask: Task<URL, Error>?
     private var livePlaylistPausedInFlight = false
@@ -442,7 +443,7 @@ public final class ApoloEngine {
 
         // Native Apple and live branches returned above. Only finite HTTP
         // sources on the FFmpeg route receive a new one-shot token.
-        let finite = isRemote(track.url) ? FiniteReadCancellation(prefetchEnabled: finitePrefetchEnabled) : nil
+        let finite = isRemote(track.url) ? FiniteReadCancellation(prefetchEnabled: finitePrefetchEnabled, boundedReceiveEnabled: finiteBoundedReceiveEnabled) : nil
         finiteCancellation = finite
         let configuration = finiteHTTPConfiguration
         if let cached = MediaProbe.cachedInfo(

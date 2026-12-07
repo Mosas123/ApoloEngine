@@ -101,9 +101,14 @@ jobs:
           increment_owner = set(subprocess.check_output(["git","diff","--name-only",accepted_d,accepted_owner],text=True).splitlines())
           assert increment_owner == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Sources/ApoloEngine/ApoloEngine.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, increment_owner
           print("G21D_OWNER_SCOPE_PASS")
-          prefetch = set(subprocess.check_output(["git","diff","--name-only",accepted_owner,"HEAD"],text=True).splitlines())
+          integrated_prefetch = "309047ca7a27c155371d6e40d96488f29dfb5586"
+          subprocess.check_call(["git","merge-base","--is-ancestor",integrated_prefetch,"HEAD"])
+          prefetch = set(subprocess.check_output(["git","diff","--name-only",accepted_owner,integrated_prefetch],text=True).splitlines())
           assert prefetch == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Sources/ApoloEngine/ApoloEngine.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, prefetch
           print("G22_PREFETCH_INTEGRATION_SCOPE_PASS")
+          bounded = set(subprocess.check_output(["git","diff","--name-only",integrated_prefetch,"HEAD"],text=True).splitlines())
+          assert bounded == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Sources/ApoloEngine/ApoloEngine.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, bounded
+          print("G22_BOUNDED_RECEIVE_SCOPE_PASS")
           engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
           native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
           e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]
