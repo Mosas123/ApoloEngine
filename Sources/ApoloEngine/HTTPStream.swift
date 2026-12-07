@@ -993,6 +993,83 @@ private final class B06DiskSpool: @unchecked Sendable {
     }
 }
 
+// G2.2 experimental identity/snapshot oracle extracted from #298–299.
+// Caller supplies independent trusted digest and a dedicated finite token.
+// Logical snapshot cap, not a total RSS/wire/time cap. Never reopen remote
+// bytes based on this verdict. No automatic renewal or host adoption here.
+enum FiniteSourceIdentity {
+    enum IdentityVerdict: String {
+        case match, mismatch, missingDigest, sizeMismatch, overBudget, readFailure
+    }
+
+    struct IdentityObservation {
+        let verdict: IdentityVerdict
+        let bytes: Int
+        let snapshot: Data?
+
+        init(verdict: IdentityVerdict, bytes: Int, snapshot: Data? = nil) {
+            self.verdict = verdict
+            self.bytes = bytes
+            self.snapshot = snapshot
+        }
+    }
+
+    static func observeIdentity(
+        url: URL, headers: [String: String] = [:], configuration: URLSessionConfiguration,
+        cancellation: FiniteReadCancellation, expectedLength: Int, expectedDigest: Data?,
+        byteBudget: Int = 16 << 20
+    ) -> IdentityObservation {
+        guard let expectedDigest, expectedDigest.count == 32 else {
+            return .init(verdict: .missingDigest, bytes: 0)
+        }
+        guard expectedLength > 0, expectedLength <= min(byteBudget, 16 << 20) else {
+            return .init(verdict: .overBudget, bytes: 0)
+        }
+        guard cancellation.boundedReceiveEnabled, !cancellation.prefetchEnabled, !cancellation.isCancelled else {
+            return .init(verdict: .readFailure, bytes: 0)
+        }
+        let stream = HTTPStream(url: url, headers: headers, configuration: configuration,
+                                cancellation: cancellation)
+        let size = stream.seek(offset: 0, whence: 0x10000)
+        guard !stream.hasError else { return .init(verdict: .readFailure, bytes: 0) }
+        guard size == Int64(expectedLength) else {
+            return .init(verdict: .sizeMismatch, bytes: 0)
+        }
+        var hash = SHA256()
+        var snapshot = Data()
+        snapshot.reserveCapacity(expectedLength)
+        var bytes = [UInt8](repeating: 0, count: 1 << 20)
+        var received = 0
+        while received < expectedLength {
+            let requested = min(bytes.count, expectedLength - received)
+            let n = bytes.withUnsafeMutableBufferPointer {
+                stream.read(into: $0.baseAddress!, count: requested)
+            }
+            guard n > 0, n <= requested, !stream.hasError else {
+                return .init(verdict: .readFailure, bytes: received)
+            }
+            let chunk = Data(bytes.prefix(n))
+            hash.update(data: chunk)
+            snapshot.append(chunk)
+            received += n
+        }
+        let end = bytes.withUnsafeMutableBufferPointer {
+            stream.read(into: $0.baseAddress!, count: 1)
+        }
+        guard end == 0, !stream.hasError else {
+            return .init(verdict: .readFailure, bytes: received)
+        }
+        let match = Data(hash.finalize()) == expectedDigest
+        guard cancellation.beginActive() else {
+            return .init(verdict: .readFailure, bytes: received)
+        }
+        defer { cancellation.endActive() }
+        return .init(verdict: match ? .match : .mismatch, bytes: received,
+                     snapshot: match ? snapshot : nil)
+    }
+
+}
+
 /// Owns the `AVIOContext`, its read buffer and the stream behind it.
 final class HTTPTransport: @unchecked Sendable {
     private var avio: UnsafeMutablePointer<AVIOContext>?
