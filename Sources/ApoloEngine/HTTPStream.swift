@@ -14,6 +14,7 @@ final class HTTPStream: @unchecked Sendable {
     private let headers: [String: String]
     private let session: URLSession
     private let diagnostics: AudioDiagnostics?
+    private let cancellation: FiniteReadCancellation?
     private let chunkSize = 1 << 20
     private let lock = NSLock()
 
@@ -29,11 +30,13 @@ final class HTTPStream: @unchecked Sendable {
         url: URL,
         headers: [String: String],
         configuration: URLSessionConfiguration = .default,
-        diagnostics: AudioDiagnostics? = nil
+        diagnostics: AudioDiagnostics? = nil,
+        cancellation: FiniteReadCancellation? = nil
     ) {
         self.url = url
         self.headers = headers
         self.diagnostics = diagnostics
+        self.cancellation = cancellation
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 600
         session = URLSession(configuration: configuration)
@@ -45,6 +48,7 @@ final class HTTPStream: @unchecked Sendable {
 
     /// True when the transport failed (as opposed to a clean end of file).
     var hasError: Bool {
+        if cancellation?.isCancelled == true { return true }
         lock.lock()
         defer { lock.unlock() }
         return loadError != nil
@@ -57,8 +61,17 @@ final class HTTPStream: @unchecked Sendable {
         let start = position
         lock.unlock()
 
-        guard ensureData(at: start, needed: count) else { return 0 }
+        guard ensureData(at: start, needed: count) else {
+            cancellation?.tracePhase("read.noData")
+            return 0
+        }
 
+        // Linearize synchronous byte copy against cancellation, not AVIO ownership.
+        if let cancellation, !cancellation.beginActive() {
+            fail(URLError(.cancelled))
+            return 0
+        }
+        defer { cancellation?.endActive() }
         lock.lock()
         defer { lock.unlock() }
 
@@ -95,10 +108,13 @@ final class HTTPStream: @unchecked Sendable {
     }
 
     func seek(offset: Int64, whence: Int32) -> Int64 {
+        guard cancellation?.isCancelled != true else { return -1 }
         let code = whence & ~0x20000
 
         if code == 0x10000 {
             ensureSize()
+            if let cancellation, !cancellation.beginActive() { return -1 }
+            defer { cancellation?.endActive() }
             lock.lock()
             defer { lock.unlock() }
             return totalSize ?? 0
@@ -123,6 +139,8 @@ final class HTTPStream: @unchecked Sendable {
 
         let target = base + offset
         guard target >= 0 else { return -1 }
+        if let cancellation, !cancellation.beginActive() { return -1 }
+        defer { cancellation?.endActive() }
         lock.lock()
         defer { lock.unlock() }
         if let totalSize, target > totalSize {
@@ -133,6 +151,10 @@ final class HTTPStream: @unchecked Sendable {
     }
 
     private func ensureData(at start: Int64, needed: Int) -> Bool {
+        if cancellation?.isCancelled == true {
+            fail(URLError(.cancelled))
+            return false
+        }
         lock.lock()
         if loadError != nil {
             lock.unlock()
@@ -188,9 +210,15 @@ final class HTTPStream: @unchecked Sendable {
                 Thread.sleep(forTimeInterval: Double(attempt) * 0.15)
             }
 
+            // Existing backoff is bounded to 300 ms; no request after cancel.
+            if cancellation?.isCancelled == true {
+                fail(URLError(.cancelled))
+                return false
+            }
             let requestStarted = DispatchTime.now().uptimeNanoseconds
             switch requestRange(from: start, through: end) {
             case .failure(let error):
+                cancellation?.tracePhase("fetch.failure.enter")
                 diagnostics?.emit(
                     "http.range start=\(start) status=networkError "
                         + "errorCode=\((error as NSError).code) bytes=0 "
@@ -200,7 +228,9 @@ final class HTTPStream: @unchecked Sendable {
                    Self.isTransientNetworkError(error) {
                     continue
                 }
+                cancellation?.tracePhase("fetch.failure.beforeStore")
                 fail(error)
+                cancellation?.tracePhase("fetch.failure.afterStore")
                 return false
 
             case .success(let (http, data)):
@@ -236,6 +266,11 @@ final class HTTPStream: @unchecked Sendable {
                         fail(URLError(.badServerResponse))
                         return false
                     }
+                    if let cancellation, !cancellation.beginActive() {
+                        fail(URLError(.cancelled))
+                        return false
+                    }
+                    defer { cancellation?.endActive() }
                     lock.lock()
                     if let oldSize = totalSize,
                        let newSize = range.total,
@@ -253,6 +288,11 @@ final class HTTPStream: @unchecked Sendable {
                 case 200:
                     // Some small files ignore Range. Preserve the existing
                     // compatibility path; these responses contain the full file.
+                    if let cancellation, !cancellation.beginActive() {
+                        fail(URLError(.cancelled))
+                        return false
+                    }
+                    defer { cancellation?.endActive() }
                     lock.lock()
                     fullData = data
                     totalSize = Int64(data.count)
@@ -310,9 +350,29 @@ final class HTTPStream: @unchecked Sendable {
             result.set(data: data, response: response, error: error)
             semaphore.signal()
         }
-        task.resume()
+        if let cancellation {
+            guard cancellation.start(task, waiter: semaphore) else {
+                return .failure(URLError(.cancelled))
+            }
+        } else {
+            task.resume()
+        }
+        defer {
+            cancellation?.tracePhase("request.beforeFinish")
+            cancellation?.finish(task)
+            cancellation?.tracePhase("request.afterFinish")
+        }
 
-        if semaphore.wait(timeout: .now() + 60) == .timedOut {
+        cancellation?.tracePhase("request.beforeWait")
+        let wait = semaphore.wait(timeout: .now() + 60)
+        cancellation?.tracePhase("request.afterWait")
+        // Cancellation wakes the waiter directly, even if Foundation has not
+        // delivered completion. A late result is private to this request.
+        if cancellation?.isCancelled == true {
+            cancellation?.tracePhase("request.cancelObserved")
+            return .failure(URLError(.cancelled))
+        }
+        if wait == .timedOut {
             task.cancel()
             return .failure(URLError(.timedOut))
         }
@@ -354,6 +414,82 @@ final class HTTPStream: @unchecked Sendable {
         guard let total = Int64(halves[1]), total > end else { return nil }
         return (start, end, total)
     }
+}
+
+/// Adapted from the #320 laboratory token. One finite source, one serial
+/// reader. No AVIO/decoder ownership crosses this boundary. The owner must
+/// cancel before queuing teardown. Engine/host wiring is a later increment.
+final class FiniteReadCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var active: (task: URLSessionDataTask, waiter: DispatchSemaphore)?
+    private let trace: (@Sendable (String, UInt64) -> Void)?
+
+    // Optional numeric phase observer for the focused cancellation regression.
+    // No observer is invoked while the token or stream lock is held.
+    init(trace: (@Sendable (String, UInt64) -> Void)? = nil) {
+        self.trace = trace
+    }
+
+    func tracePhase(_ phase: String) {
+        guard let trace else { return }
+        trace(phase, DispatchTime.now().uptimeNanoseconds)
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let pending = active
+        active = nil
+        lock.unlock()
+        // Never execute Foundation cancellation while holding our token lock.
+        // Signal first so the reader does not depend on completion delivery.
+        if let pending {
+            tracePhase("cancel.beforeSignal")
+            pending.waiter.signal()
+            tracePhase("cancel.afterSignal")
+            pending.task.cancel()
+            tracePhase("cancel.afterTaskCancel")
+        }
+    }
+
+    func start(_ task: URLSessionDataTask, waiter: DispatchSemaphore) -> Bool {
+        lock.lock()
+        guard !cancelled, active == nil else {
+            lock.unlock()
+            task.cancel()
+            return false
+        }
+        active = (task, waiter)
+        task.resume()
+        lock.unlock()
+        return true
+    }
+
+    func finish(_ task: URLSessionDataTask) {
+        lock.lock()
+        if active?.task === task { active = nil }
+        lock.unlock()
+    }
+
+    // Only synchronous cache publication/byte copying. No network wait,
+    // diagnostic callbacks or decoder destruction under this lock.
+    func beginActive() -> Bool {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            return false
+        }
+        return true
+    }
+
+    func endActive() { lock.unlock() }
 }
 
 private final class FetchResult: @unchecked Sendable {

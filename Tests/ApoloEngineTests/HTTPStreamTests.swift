@@ -517,6 +517,181 @@ final class HTTPStreamTests: XCTestCase {
         }
     }
 
+    // Port the #320 transport controls to the frozen S5.3d source.
+    func testFiniteCancellationBeforeRead() {
+        let token = FiniteReadCancellation()
+        token.cancel()
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = Data([1, 2, 3, 4])
+        let stream = HTTPStream(url: URL(string: "https://mock.local/pre-cancel")!,
+                                headers: [:], configuration: makeConfiguration(),
+                                cancellation: token)
+        var bytes = [UInt8](repeating: 0xee, count: 4)
+        XCTAssertEqual(bytes.withUnsafeMutableBufferPointer {
+            stream.read(into: $0.baseAddress!, count: $0.count)
+        }, 0)
+        XCTAssertEqual(bytes, [0xee, 0xee, 0xee, 0xee])
+        XCTAssertTrue(stream.hasError)
+        XCTAssertEqual(stream.seek(offset: 0, whence: 0x10000), -1)
+        XCTAssertEqual(MockURLProtocol.requests(at: 0), 0)
+    }
+
+    func testFiniteCancellationAfterCacheFill() {
+        let token = FiniteReadCancellation()
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = Data([1, 2, 3, 4, 5, 6, 7, 8])
+        let stream = HTTPStream(url: URL(string: "https://mock.local/cache-cancel")!,
+                                headers: [:], configuration: makeConfiguration(),
+                                cancellation: token)
+        var bytes = [UInt8](repeating: 0xee, count: 4)
+        XCTAssertEqual(bytes.withUnsafeMutableBufferPointer {
+            stream.read(into: $0.baseAddress!, count: $0.count)
+        }, 4)
+        XCTAssertEqual(bytes, [1, 2, 3, 4])
+        token.cancel()
+        token.cancel()
+        bytes = [UInt8](repeating: 0xee, count: 4)
+        XCTAssertEqual(bytes.withUnsafeMutableBufferPointer {
+            stream.read(into: $0.baseAddress!, count: $0.count)
+        }, 0)
+        XCTAssertEqual(bytes, [0xee, 0xee, 0xee, 0xee])
+        XCTAssertTrue(stream.hasError)
+        XCTAssertEqual(stream.seek(offset: 0, whence: 1), -1)
+        XCTAssertEqual(MockURLProtocol.requests(at: 0), 1)
+    }
+
+    func testFiniteCancellationBeforeTaskRegistration() {
+        let token = FiniteReadCancellation()
+        let session = URLSession(configuration: makeCancellationConfiguration())
+        defer { session.invalidateAndCancel() }
+        let task = session.dataTask(with: URL(string: "https://cancel.local/pre-register")!)
+        token.cancel()
+        XCTAssertFalse(token.start(task, waiter: DispatchSemaphore(value: 0)))
+        XCTAssertTrue(token.isCancelled)
+        XCTAssertEqual(MockURLProtocol.requests(at: 0), 0)
+    }
+
+    // The task has no completion handler that signals this semaphore.
+    // This tests the new independent wake-up, not Foundation's callback timing.
+    func testFiniteCancellationWakesRegisteredWaiterWithoutCompletion() {
+        let token = FiniteReadCancellation()
+        let session = URLSession(configuration: makeCancellationConfiguration())
+        defer { session.invalidateAndCancel() }
+        let waiter = DispatchSemaphore(value: 0)
+        let task = session.dataTask(with: URL(string: "https://cancel.local/token-waiter")!)
+        XCTAssertTrue(token.start(task, waiter: waiter))
+        token.cancel()
+        XCTAssertEqual(waiter.wait(timeout: .now() + 1), .success)
+        token.finish(task)
+        token.cancel()
+        XCTAssertEqual(waiter.wait(timeout: .now()), .timedOut)
+    }
+
+    // Stop a real synchronous read while the URLProtocol withholds delivery.
+    func testFiniteCancellationDuringBlockedRange() async {
+        let gate = CancellationReadGate()
+        let token = FiniteReadCancellation(trace: { phase, ns in
+            gate.trace(phase, ns: ns)
+        })
+        defer { print("G21A_PHASE_TRACE " + gate.traceReport()) }
+        CancellationURLProtocol.install(gate)
+        defer { CancellationURLProtocol.remove(gate) }
+        let stream = HTTPStream(url: URL(string: "https://cancel.local/blocked")!,
+                                headers: [:], configuration: makeCancellationConfiguration(),
+                                cancellation: token)
+        // Match the production host: an owned serial user-initiated queue.
+        // The test coordinator suspends rather than blocking an XCTest thread.
+        let reader = DispatchQueue(label: "g21a.finite-reader", qos: .userInitiated)
+        // Paired, independent scheduler/waiter control: same runner and QoS,
+        // no URLSession, token, decoder or stream lock. Keep the HTTP gate red
+        // if its original deadline fails, regardless of the control outcome.
+        let control = CancellationWakeControl()
+        let controlQueue = DispatchQueue(label: "g21a.plain-waiter", qos: .userInitiated)
+        controlQueue.async { control.run() }
+        defer { control.signal() }
+        guard await awaitCancellationGate(seconds: 5, ready: { control.isReady() }) else {
+            XCTFail("Independent waiter did not enter its control")
+            return
+        }
+        reader.async {
+            gate.trace("worker.enter")
+            var bytes = [UInt8](repeating: 0xee, count: 4)
+            let count = bytes.withUnsafeMutableBufferPointer {
+                stream.read(into: $0.baseAddress!, count: $0.count)
+            }
+            let returned = DispatchTime.now().uptimeNanoseconds
+            gate.trace("worker.readReturned", ns: returned)
+            gate.record(count: count, bytes: bytes, error: stream.hasError, returned: returned)
+        }
+        defer { token.cancel() }
+        guard await awaitCancellationGate(seconds: 5, ready: { gate.requests() > 0 }) else {
+            token.cancel()
+            _ = await awaitCancellationGate(seconds: 5, ready: { gate.result() != nil })
+            XCTFail("Blocked Range did not reach the isolated URLProtocol")
+            return
+        }
+        let controlCommand = DispatchTime.now().uptimeNanoseconds
+        control.signal()
+        let controlSignalReturned = DispatchTime.now().uptimeNanoseconds
+        let command = DispatchTime.now().uptimeNanoseconds
+        gate.trace("test.command", ns: command)
+        token.cancel()
+        let cancelReturned = DispatchTime.now().uptimeNanoseconds
+        gate.trace("test.cancelReturned", ns: cancelReturned)
+        // Allow cleanup/reporting time, but enforce the original 1 s read
+        // deadline against the recorded return instant, not XCTest scheduling.
+        guard await awaitCancellationGate(seconds: 5, ready: { gate.result() != nil }),
+              let result = gate.result() else {
+            XCTFail("Read did not return after cancellation")
+            return
+        }
+        let readMs = Double(result.returned - min(command, result.returned)) / 1_000_000
+        let cancelMs = Double(cancelReturned - command) / 1_000_000
+        print("G21A_BLOCKED_RANGE readMs=\(readMs) cancelMs=\(cancelMs) requests=\(gate.requests())")
+        XCTAssertGreaterThanOrEqual(result.returned, command)
+        XCTAssertLessThanOrEqual(readMs, 1_000, "Read return exceeds the original budget")
+        XCTAssertLessThanOrEqual(cancelMs, 1_000, "Cancel call exceeds the budget")
+        XCTAssertEqual(result.count, 0)
+        XCTAssertEqual(result.bytes, [0xee, 0xee, 0xee, 0xee])
+        XCTAssertTrue(result.error)
+        XCTAssertEqual(gate.requests(), 1)
+
+        guard await awaitCancellationGate(seconds: 5, ready: { control.result() != nil }),
+              let observation = control.result() else {
+            XCTFail("Independent waiter did not return")
+            return
+        }
+        let controlMs = Double(observation.returned - min(controlCommand, observation.returned)) / 1_000_000
+        let controlSignalMs = Double(controlSignalReturned - controlCommand) / 1_000_000
+        print("G21A_PAIRED_WAKE controlMs=\(controlMs) controlSignalMs=\(controlSignalMs) httpReadMs=\(readMs) controlBeforeWaitNs=\(observation.beforeWait) controlCommandNs=\(controlCommand) controlSignalReturnedNs=\(controlSignalReturned) controlReturnedNs=\(observation.returned) httpCommandNs=\(command) signalled=\(observation.signalled)")
+        XCTAssertTrue(observation.signalled)
+        XCTAssertLessThanOrEqual(observation.beforeWait, controlCommand)
+        XCTAssertGreaterThanOrEqual(observation.returned, controlCommand)
+        // The plain waiter's latency is diagnostic, not an exemption or a
+        // replacement for the absolute HTTP deadline above.
+    }
+
+    // Nonblocking coordination only. The measured read-return timestamp is
+    // still taken inside the synchronous reader, and the 1 s budget is intact.
+    private func awaitCancellationGate(seconds: Double, ready: @Sendable () -> Bool) async -> Bool {
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(seconds * 1_000_000_000)
+        while DispatchTime.now().uptimeNanoseconds < deadline {
+            if ready() { return true }
+            do {
+                try await Task.sleep(nanoseconds: 5_000_000)
+            } catch {
+                return false
+            }
+        }
+        return ready()
+    }
+
+    private func makeCancellationConfiguration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [CancellationURLProtocol.self]
+        return configuration
+    }
+
     private func makeConfiguration() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [MockURLProtocol.self]
@@ -561,6 +736,123 @@ final class HTTPStreamTests: XCTestCase {
             data.append(Data(bytes: &sample, count: 2))
         }
         return data
+    }
+}
+
+// Dedicated protocol for token tests. Late URLSession activity cannot affect
+// the ordinary HTTP fixture's counters or consume the blocked-range gate.
+private final class CancellationURLProtocol: URLProtocol {
+    private static let gateLock = NSLock()
+    nonisolated(unsafe) private static var gate: CancellationReadGate?
+
+    static func install(_ value: CancellationReadGate) {
+        gateLock.lock()
+        gate = value
+        gateLock.unlock()
+    }
+
+    static func remove(_ value: CancellationReadGate) {
+        gateLock.lock()
+        if gate === value { gate = nil }
+        gateLock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host == "cancel.local"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard request.url?.path == "/blocked" else { return }
+        Self.gateLock.lock()
+        let current = Self.gate
+        Self.gateLock.unlock()
+        current?.requestStarted()
+        // Intentionally withhold the response. No delayed delivery touches
+        // XCTest or another test's shared fixture.
+    }
+
+    override func stopLoading() {}
+}
+
+private final class CancellationWakeControl: @unchecked Sendable {
+    private let lock = NSLock()
+    private let waiter = DispatchSemaphore(value: 0)
+    private var beforeWait: UInt64?
+    private var observation: (beforeWait: UInt64, returned: UInt64, signalled: Bool)?
+
+    func run() {
+        let entered = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        beforeWait = entered
+        lock.unlock()
+        let signalled = waiter.wait(timeout: .now() + 15) == .success
+        let returned = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        observation = (entered, returned, signalled)
+        lock.unlock()
+    }
+
+    func signal() { waiter.signal() }
+
+    func isReady() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return beforeWait != nil
+    }
+
+    func result() -> (beforeWait: UInt64, returned: UInt64, signalled: Bool)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return observation
+    }
+}
+
+private final class CancellationReadGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    private var observation: (count: Int, bytes: [UInt8], error: Bool, returned: UInt64)?
+    private var phases: [(String, UInt64)] = []
+
+    func trace(_ phase: String, ns: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        lock.lock()
+        phases.append((phase, ns))
+        lock.unlock()
+    }
+
+    func traceReport() -> String {
+        lock.lock()
+        let snapshot = phases.sorted { $0.1 < $1.1 }
+        lock.unlock()
+        return snapshot.map { "\($0.0)=\($0.1)" }.joined(separator: " ")
+    }
+
+    func requestStarted() {
+        trace("protocol.started")
+        lock.lock()
+        count += 1
+        lock.unlock()
+    }
+
+    func requests() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+
+    func record(count: Int, bytes: [UInt8], error: Bool, returned: UInt64) {
+        lock.lock()
+        observation = (count, bytes, error, returned)
+        lock.unlock()
+    }
+
+    func result() -> (count: Int, bytes: [UInt8], error: Bool, returned: UInt64)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return observation
     }
 }
 
