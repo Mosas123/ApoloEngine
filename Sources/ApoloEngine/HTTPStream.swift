@@ -487,7 +487,7 @@ final class HTTPStream: @unchecked Sendable {
         prefetched = nil
         cancellation.tracePhase("prefetch.beforeWait")
         let deadline = DispatchTime.now() + 5
-        let ready = (slot.result.speculativeWake?.wait(timeout: deadline)
+        let ready = (slot.result.speculativeWake?.wait(timeout: deadline, cancelled: { cancellation.isCancelled })
                      ?? slot.waiter.wait(timeout: deadline)) == .success
         cancellation.tracePhase("prefetch.afterWait")
         // The token owns Foundation cancellation when it retires the source.
@@ -727,8 +727,20 @@ private final class B06SpeculativeWake: @unchecked Sendable {
         group.leave()
     }
 
-    func wait(timeout: DispatchTime) -> DispatchTimeoutResult {
-        group.wait(timeout: timeout)
+    // A sticky predicate is authoritative, not delivery of a wake alone.
+    // Bound each blocking wait to 20ms so a delayed notification can be
+    // rechecked independently; preserve the original absolute deadline.
+    func wait(timeout: DispatchTime, cancelled: () -> Bool) -> DispatchTimeoutResult {
+        while true {
+            if cancelled() { return .timedOut }
+            lock.lock()
+            let ready = signalled
+            lock.unlock()
+            if ready { return .success }
+            let now = DispatchTime.now()
+            if now >= timeout { return .timedOut }
+            _ = group.wait(timeout: min(timeout, now + .milliseconds(20)))
+        }
     }
 }
 
