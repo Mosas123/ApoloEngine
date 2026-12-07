@@ -91,9 +91,14 @@ jobs:
           assert increment_c8 == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, increment_c8
           assert subprocess.check_output(["git","rev-parse",prior_d+":Sources/ApoloEngine/ApoloEngine.swift"],text=True).strip() == "04ed5b675d47435781094051246c59741e89ba5d"
           print("G21C8_SCOPE_PASS")
-          increment_d = set(subprocess.check_output(["git","diff","--name-only",prior_d,"HEAD"],text=True).splitlines())
+          accepted_d = "c268e3f60a9fd009fe8cb61baedf9ed2e536987d"
+          subprocess.check_call(["git","merge-base","--is-ancestor",accepted_d,"HEAD"])
+          increment_d = set(subprocess.check_output(["git","diff","--name-only",prior_d,accepted_d],text=True).splitlines())
           assert increment_d == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Sources/ApoloEngine/ApoloEngine.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, increment_d
           print("G21D_SCOPE_PASS")
+          increment_owner = set(subprocess.check_output(["git","diff","--name-only",accepted_d,"HEAD"],text=True).splitlines())
+          assert increment_owner == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Sources/ApoloEngine/ApoloEngine.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, increment_owner
+          print("G21D_OWNER_SCOPE_PASS")
           engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
           native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
           e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]

@@ -352,8 +352,17 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     // no matching owner (never installed or already superseded); it must
     // not be interpreted as an acknowledgement for a newer source.
     @MainActor
-    func retireFiniteSourceAndWait() async -> Bool {
-        guard let retired = detachSubmittedLifetime() else { return false }
+    func retireFiniteSourceAndWait(
+        additionalCancellation: FiniteReadCancellation? = nil
+    ) async -> Bool {
+        guard let retired = detachSubmittedLifetime() else {
+            // A cold probe may have an engine token but no submitted host
+            // lifetime. Do not wait for that token on MainActor either.
+            await Task.detached(priority: .userInitiated) {
+                additionalCancellation?.cancel()
+            }.value
+            return false
+        }
         let epoch = currentPlaybackEpoch
         let (active, pending) = retired.takeRetiredTokens()
         diagnostics.emit("renderer.finiteAsyncRetirementStarted epoch=\(epoch)")
@@ -364,6 +373,11 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 // main actor and not on the decoder/renderer owner queue.
                 active?.cancel()
                 pending?.cancel()
+                if let additionalCancellation,
+                   additionalCancellation !== active,
+                   additionalCancellation !== pending {
+                    additionalCancellation.cancel()
+                }
                 self.diagnostics.emit("renderer.finiteAsyncCancelReturned epoch=\(epoch)")
                 self.queue.async {
                     guard self.finiteLifetime === retired else {
@@ -836,6 +850,21 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         finiteCommitObserver?(buffer, epoch)
         if let firstEvent { diagnostics.emit(firstEvent) }
         if successorFirst { diagnostics.emit("renderer.finiteSuccessorFirstPCM epoch=\(epoch)") }
+    }
+
+    // Owner-queue snapshot after a command, not a heap or acoustic oracle.
+    @MainActor
+    func finiteOwnerReleasedForAcceptance() async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning:
+                    self.decoder == nil && self.finiteLifetime == nil
+                    && self.finiteCancellation == nil && self.nextTrack == nil
+                    && !self.requesting && !self.started && !self.wantsToPlay
+                    && self.submittedSnapshot() == nil
+                    && self.publicationSnapshot().stamp == nil)
+            }
+        }
     }
 
     func setFiniteCommitObserver(_ observer: (@Sendable (CMSampleBuffer, UInt64) -> Void)?) {
