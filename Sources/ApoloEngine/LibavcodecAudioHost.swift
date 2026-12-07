@@ -128,6 +128,25 @@ final class FiniteReplayPreparation: @unchecked Sendable {
         }
     }
 
+    enum Outcome: String, Sendable {
+        case prepared, invalidInput, retired, expired, busy, fixtureMismatch
+        case endOfStream, timelineMismatch, unaligned, readLimit, ioOrDecoderError
+    }
+
+    struct Observation: Sendable {
+        let outcome: Outcome
+        let phase: String
+        let elapsedMs: Double
+        let queueMs: Double
+        let materializedMs: Double?
+        let openedMs: Double?
+        let adoptedMs: Double?
+        let decodedMs: Double?
+        let cleanupMs: Double?
+        let reads: Int
+        let errorType: String?
+    }
+
     private let queue = DispatchQueue(label: "com.apolo.engine.g22.prepare", qos: .userInitiated)
     private let lock = NSLock()
     private var busy = false
@@ -138,38 +157,75 @@ final class FiniteReplayPreparation: @unchecked Sendable {
     func prepare(
         verified: FiniteSourceIdentity.IdentityObservation, rate: Int32,
         boundary: Int64, stamp: FinitePublicationStamp, epoch: UInt64, deadline: DispatchTime,
+        observe: @escaping @Sendable (Observation) -> Void = { _ in },
         completion: @escaping @Sendable (Parcel?) -> Void
     ) -> Bool {
-        guard [44_100, 48_000].contains(rate), boundary >= 0, boundary <= 1_048_576,
-              stamp.isCurrent, DispatchTime.now() < deadline else { return false }
+        let submitted = DispatchTime.now()
+        func reject(_ outcome: Outcome) -> Bool {
+            observe(Observation(outcome: outcome, phase: "admission",
+                elapsedMs: Self.ms(submitted), queueMs: 0, materializedMs: nil,
+                openedMs: nil, adoptedMs: nil, decodedMs: nil, cleanupMs: nil,
+                reads: 0, errorType: nil))
+            return false
+        }
+        guard [44_100, 48_000].contains(rate), boundary >= 0,
+              boundary <= 1_048_576 else { return reject(.invalidInput) }
+        guard stamp.isCurrent else { return reject(.retired) }
+        guard DispatchTime.now() < deadline else { return reject(.expired) }
         lock.lock()
-        guard !busy else { lock.unlock(); return false }
+        guard !busy else { lock.unlock(); return reject(.busy) }
         busy = true
         lock.unlock()
         let limit = min(deadline, DispatchTime.now() + 2)
         queue.async {
-            let prepared = Self.replay(verified: verified, rate: rate, boundary: boundary,
-                                       stamp: stamp, epoch: epoch, deadline: limit)
+            let (prepared, observation) = Self.replay(verified: verified, rate: rate, boundary: boundary,
+                stamp: stamp, epoch: epoch, deadline: limit, submitted: submitted)
             self.lock.lock()
             self.busy = false
             self.lock.unlock()
+            observe(observation)
             completion(prepared)
         }
         return true
     }
 
+    private static func ms(_ start: DispatchTime) -> Double {
+        Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000
+    }
+
     private static func replay(
         verified: FiniteSourceIdentity.IdentityObservation, rate: Int32,
-        boundary: Int64, stamp: FinitePublicationStamp, epoch: UInt64, deadline: DispatchTime
-    ) -> Parcel? {
+        boundary: Int64, stamp: FinitePublicationStamp, epoch: UInt64, deadline: DispatchTime,
+        submitted: DispatchTime
+    ) -> (Parcel?, Observation) {
         let cancellation = stamp.token
-        func allowed() -> Bool { stamp.isCurrent && DispatchTime.now() < deadline }
-        guard allowed() else { return nil }
+        let entered = DispatchTime.now()
+        let queueMs = Double(entered.uptimeNanoseconds - submitted.uptimeNanoseconds) / 1_000_000
+        var outcome: Outcome = .ioOrDecoderError
+        var phase = "queue"
+        var materialized: Double?, opened: Double?, adopted: Double?, decoded: Double?, cleanup: Double?
+        var reads = 0
+        var errorType: String?
+        func allowed() -> Bool {
+            if !stamp.isCurrent { outcome = .retired; return false }
+            if DispatchTime.now() >= deadline { outcome = .expired; return false }
+            return true
+        }
+        func finish(_ parcel: Parcel?) -> (Parcel?, Observation) {
+            (parcel, Observation(outcome: outcome, phase: phase, elapsedMs: ms(submitted),
+                queueMs: queueMs, materializedMs: materialized, openedMs: opened,
+                adoptedMs: adopted, decodedMs: decoded, cleanupMs: cleanup,
+                reads: reads, errorType: errorType))
+        }
+        guard allowed() else { return finish(nil) }
         do {
+            phase = "materialize"
             let prepared: Parcel? = try FiniteSourceIdentity.withVerifiedLocalFile(
                 verified, ext: "flac", cancellation: cancellation
             ) { file in
+                materialized = ms(entered)
                 guard allowed() else { return nil }
+                phase = "open"
                 let fresh = AudioDecoder()
                 fresh.processingSettings = .flat
                 fresh.limiterEnabled = false
@@ -177,29 +233,54 @@ final class FiniteReplayPreparation: @unchecked Sendable {
                 defer { fresh.close() }
                 let source = try OpenedSource.open(url: file)
                 defer { source.close() }
-                guard allowed(), source.info.audioTracks.first?.sampleRate == Int(rate),
+                opened = ms(entered)
+                guard allowed() else { return nil }
+                guard source.info.audioTracks.first?.sampleRate == Int(rate),
                       source.info.audioTracks.first?.channels == 2,
-                      source.info.audioTracks.first?.codec == "flac" else { return nil }
+                      source.info.audioTracks.first?.codec == "flac" else {
+                    outcome = .fixtureMismatch
+                    return nil
+                }
+                phase = "adopt"
                 try fresh.adopt(source)
+                adopted = ms(entered)
+                phase = "decode"
                 var replayed: Int64 = 0
                 // Reuse the exact-frame replay rule and 1024-read cap from #304.
                 for _ in 0..<1024 {
-                    guard allowed(), let buffer = try fresh.readNextBuffer(), allowed() else { return nil }
+                    guard allowed() else { return nil }
+                    reads += 1
+                    let next = try fresh.readNextBuffer()
+                    decoded = ms(entered)
+                    guard allowed() else { return nil }
+                    guard let buffer = next else { outcome = .endOfStream; return nil }
                     let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
                     let frames = Int64(CMSampleBufferGetNumSamples(buffer))
                     guard frames > 0,
-                          CMTimeCompare(pts, CMTime(value: replayed, timescale: rate)) == 0 else { return nil }
+                          CMTimeCompare(pts, CMTime(value: replayed, timescale: rate)) == 0 else {
+                        outcome = .timelineMismatch
+                        return nil
+                    }
                     if replayed == boundary {
+                        outcome = .prepared
+                        phase = "cleanup"
                         return Parcel(first: buffer, boundary: boundary, rate: rate,
                                       stamp: stamp, epoch: epoch, expires: deadline)
                     }
-                    guard frames <= boundary - replayed else { return nil }
+                    guard frames <= boundary - replayed else { outcome = .unaligned; return nil }
                     replayed += frames
                 }
+                outcome = .readLimit
                 return nil
             }
-            return allowed() ? prepared : nil
-        } catch { return nil }
+            cleanup = ms(entered)
+            if prepared != nil { phase = "cleanup" }
+            return finish(allowed() ? prepared : nil)
+        } catch {
+            errorType = String(reflecting: type(of: error))
+            if allowed() { outcome = .ioOrDecoderError }
+            return finish(nil)
+        }
     }
 }
 

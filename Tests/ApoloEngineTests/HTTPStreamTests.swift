@@ -2169,6 +2169,13 @@ final class HTTPStreamTests: XCTestCase {
         print("G22_VERIFIED_HANDOFF_CLEANUP thrown=true cancelled=true retiredBody=false")
     }
 
+    private static func workerObserver(_ label: String) -> @Sendable (FiniteReplayPreparation.Observation) -> Void {
+        { o in
+            func value(_ n: Double?) -> String { n.map { String($0) } ?? "none" }
+            print("G22_WORKER_OBSERVATION label=\(label) outcome=\(o.outcome.rawValue) phase=\(o.phase) elapsedMs=\(o.elapsedMs) queueMs=\(o.queueMs) materializedMs=\(value(o.materializedMs)) openedMs=\(value(o.openedMs)) adoptedMs=\(value(o.adoptedMs)) decodedMs=\(value(o.decodedMs)) cleanupMs=\(value(o.cleanupMs)) reads=\(o.reads) errorType=\(o.errorType ?? "none")")
+        }
+    }
+
     func testIntegratedWorkerReplayExactFrontierAndOneShot() async throws {
         let original = makeRecoveryFLAC(rate: 48_000, blocks: 160)
         let url = try XCTUnwrap(URL(string: "https://mock.local/g22-worker.flac"))
@@ -2190,7 +2197,7 @@ final class HTTPStreamTests: XCTestCase {
         let deadline = DispatchTime.now() + 2
         let parcel: FiniteReplayPreparation.Parcel? = await withCheckedContinuation { continuation in
             let started = worker.prepare(verified: verified, rate: 48_000,
-                boundary: boundary, stamp: stamp, epoch: 7, deadline: deadline) {
+                boundary: boundary, stamp: stamp, epoch: 7, deadline: deadline, observe: Self.workerObserver("exact")) {
                     continuation.resume(returning: $0)
                 }
             if !started { continuation.resume(returning: nil) }
@@ -2229,7 +2236,7 @@ final class HTTPStreamTests: XCTestCase {
         let unaligned: FiniteReplayPreparation.Parcel? = await withCheckedContinuation { continuation in
             if !worker.prepare(verified: verified, rate: 44_100, boundary: 1,
                                stamp: stamp, epoch: 7, deadline: deadline,
-                               completion: { continuation.resume(returning: $0) }) {
+                               observe: Self.workerObserver("unaligned"), completion: { continuation.resume(returning: $0) }) {
                 continuation.resume(returning: nil)
             }
         }
@@ -2238,7 +2245,7 @@ final class HTTPStreamTests: XCTestCase {
         let parcel: FiniteReplayPreparation.Parcel? = await withCheckedContinuation { continuation in
             if !worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
                                stamp: stamp, epoch: 7, deadline: secondDeadline,
-                               completion: { continuation.resume(returning: $0) }) {
+                               observe: Self.workerObserver("retired-prepare"), completion: { continuation.resume(returning: $0) }) {
                 continuation.resume(returning: nil)
             }
         }
@@ -2247,7 +2254,7 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertNil(prepared.take(stamp: stamp, epoch: 7, expectedBoundary: 4096,
                                    expectedRate: 44_100, deadline: secondDeadline))
         XCTAssertFalse(worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
-                                      stamp: stamp, epoch: 7, deadline: secondDeadline) { _ in })
+                                      stamp: stamp, epoch: 7, deadline: secondDeadline, observe: Self.workerObserver("retired-admission")) { _ in })
         XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
         print("G22_WORKER_REJECT unaligned=true retired=true requests=0")
     }
@@ -2272,12 +2279,13 @@ final class HTTPStreamTests: XCTestCase {
         let aliasLifetime = FiniteSuccessorLifetime(initial: token)
         let aliasStamp = FinitePublicationStamp(lifetime: aliasLifetime, token: token)
         let mismatches: [(FinitePublicationStamp, UInt64)] = [(otherStamp, 7), (aliasStamp, 7), (stamp, 8)]
-        for (consumer, epoch) in mismatches {
+        for (index, mismatch) in mismatches.enumerated() {
+            let (consumer, epoch) = mismatch
             let deadline = DispatchTime.now() + 2
             let parcel: FiniteReplayPreparation.Parcel? = await withCheckedContinuation { continuation in
                 if !worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
                                    stamp: stamp, epoch: 7, deadline: deadline,
-                                   completion: { continuation.resume(returning: $0) }) {
+                                   observe: Self.workerObserver("mismatch-\(index)"), completion: { continuation.resume(returning: $0) }) {
                     continuation.resume(returning: nil)
                 }
             }
@@ -2291,12 +2299,12 @@ final class HTTPStreamTests: XCTestCase {
         let successor = try XCTUnwrap(lifetime.reserve())
         let successorStamp = FinitePublicationStamp(lifetime: lifetime, token: successor)
         XCTAssertFalse(worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
-                                      stamp: successorStamp, epoch: 7, deadline: .now() + 2) { _ in })
+                                      stamp: successorStamp, epoch: 7, deadline: .now() + 2, observe: Self.workerObserver("pending")) { _ in })
         let deadline = DispatchTime.now() + 2
         let parcel: FiniteReplayPreparation.Parcel? = await withCheckedContinuation { continuation in
             if !worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
                                stamp: stamp, epoch: 7, deadline: deadline,
-                               completion: { continuation.resume(returning: $0) }) {
+                               observe: Self.workerObserver("successor"), completion: { continuation.resume(returning: $0) }) {
                 continuation.resume(returning: nil)
             }
         }
