@@ -35,12 +35,17 @@ jobs:
           from pathlib import Path
           base = "ce6d6c32a87435a9e0cfdf3ddddc84257685d86a"
           changed = set(subprocess.check_output(["git","diff","--name-only",base,"HEAD","--","Sources","Tests"],text=True).splitlines())
-          assert changed == {"Sources/ApoloEngine/ApoloEngine.swift","Sources/ApoloEngine/AVPlayerHost.swift","Sources/ApoloEngine/HTTPStream.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, changed
+          assert changed == {"Sources/ApoloEngine/ApoloEngine.swift","Sources/ApoloEngine/AVPlayerHost.swift","Sources/ApoloEngine/HTTPStream.swift","Sources/ApoloEngine/OpenedSource.swift","Sources/ApoloEngine/AudioDecoder.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, changed
           frozen = "9d488d53a5c315e341232aeff3cc4ca54194707f"
           assert subprocess.check_output(["git","merge-base","--is-ancestor",frozen,"HEAD"]) == b""
           delta = set(subprocess.check_output(["git","diff","--name-only",frozen,"HEAD"],text=True).splitlines())
-          assert delta == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, delta
-          print("G21A_SCOPE_PASS")
+          assert delta == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Sources/ApoloEngine/ApoloEngine.swift","Sources/ApoloEngine/OpenedSource.swift","Sources/ApoloEngine/AudioDecoder.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, delta
+          prior = "0c8218f1f3e65d34d8f52e8531af53a3c4644213"
+          subprocess.check_call(["git","merge-base","--is-ancestor",prior,"HEAD"])
+          increment = set(subprocess.check_output(["git","diff","--name-only",prior,"HEAD"],text=True).splitlines())
+          assert increment == {".github/workflows/ci.yml","Sources/ApoloEngine/ApoloEngine.swift","Sources/ApoloEngine/OpenedSource.swift","Sources/ApoloEngine/AudioDecoder.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, increment
+          assert subprocess.check_output(["git","hash-object","Sources/ApoloEngine/HTTPStream.swift"],text=True).strip() == "3a8d89c930439567e76f2eb5ba89b1ff954b78c6"
+          print("G21B_SCOPE_PASS")
           engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
           native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
           e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]
