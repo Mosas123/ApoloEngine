@@ -1725,6 +1725,16 @@ final class HTTPStreamTests: XCTestCase {
     // Reuse the exact #321 FLAC generator, not another fixture factorial.
     @MainActor
     func testIntegratedPrefetchRendererPCMParity() async throws {
+        try await exerciseIntegratedPrefetchRendererPCMParity(bounded: false)
+    }
+
+    @MainActor
+    func testBoundedReceivePrefetchRendererPCMParity() async throws {
+        try await exerciseIntegratedPrefetchRendererPCMParity(bounded: true)
+    }
+
+    @MainActor
+    private func exerciseIntegratedPrefetchRendererPCMParity(bounded: Bool) async throws {
         let payload = makeRecoveryFLAC(rate: 48_000, blocks: 160)
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
@@ -1752,6 +1762,7 @@ final class HTTPStreamTests: XCTestCase {
         engine.finiteHTTPConfiguration = makeConfiguration()
         engine.finiteAsyncReplacementEnabled = true
         engine.finitePrefetchEnabled = true
+        engine.finiteBoundedReceiveEnabled = bounded
         engine.limiterEnabled = false
         engine.volume = 0
         let epoch = engine.loadEpoch &+ 1
@@ -1806,8 +1817,13 @@ final class HTTPStreamTests: XCTestCase {
     }
 
     func testIntegratedPrefetchCancellationWakesDemand() async {
+        await exerciseIntegratedPrefetchCancellation(bounded: false)
+    }
+
+    private func exerciseIntegratedPrefetchCancellation(bounded: Bool) async {
         let gate = CancellationReadGate()
-        let token = FiniteReadCancellation(prefetchEnabled: true, trace: { phase, ns in gate.trace(phase, ns: ns) })
+        let token = FiniteReadCancellation(prefetchEnabled: true, boundedReceiveEnabled: bounded,
+                                           trace: { phase, ns in gate.trace(phase, ns: ns) })
         let url = URL(string: "https://cancel.local/prefetch")!
         CancellationURLProtocol.install(gate, expectedURL: url)
         defer { token.cancel(); CancellationURLProtocol.remove(gate) }
@@ -1841,6 +1857,71 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertEqual(gate.requests(), 1)
         XCTAssertTrue(gate.traceReport().contains("prefetch.firstWindowExact="))
         print("G22_PREFETCH_CANCEL readMs=\(ms) speculativeRequests=\(gate.requests())")
+    }
+
+    // Reuse #257/#258's 8 MiB+137 fixture and 12 MiB shared budget.
+    // URLProtocol supplies body bytes, not a physical wire/RSS measurement.
+    func testBoundedReceiveDiskSpoolBudgetAndReuse() {
+        let count = (8 << 20) + 137
+        let budget = B06SpoolBudget(limit: 12 << 20)
+        let payload = Data(repeating: 0x5a, count: count - 137) + Data((0..<137).map { UInt8($0) })
+        MockURLProtocol.supportsRange = false
+        MockURLProtocol.payload = payload
+        func make(_ name: String) -> HTTPStream {
+            HTTPStream(url: URL(string: "https://mock.local/\(name)")!, headers: [:],
+                       configuration: makeConfiguration(),
+                       cancellation: FiniteReadCancellation(boundedReceiveEnabled: true),
+                       spoolBudget: budget)
+        }
+        var first: HTTPStream? = make("spool1")
+        var bytes = [UInt8](repeating: 0, count: 137)
+        XCTAssertEqual(first?.seek(offset: 0, whence: 0x10000), Int64(count))
+        XCTAssertEqual(budget.snapshot().used, count)
+        XCTAssertEqual(first?.seek(offset: Int64(count - 137), whence: 0), Int64(count - 137))
+        XCTAssertEqual(bytes.withUnsafeMutableBufferPointer { first?.read(into: $0.baseAddress!, count: $0.count) }, 137)
+        XCTAssertEqual(Data(bytes), Data(payload.suffix(137)))
+        XCTAssertEqual(bytes.withUnsafeMutableBufferPointer { first?.read(into: $0.baseAddress!, count: $0.count) }, 0)
+        XCTAssertEqual(first?.hasError, false)
+        var second: HTTPStream? = make("spool2")
+        XCTAssertEqual(bytes.withUnsafeMutableBufferPointer { second?.read(into: $0.baseAddress!, count: $0.count) }, 0)
+        XCTAssertEqual(second?.hasError, true)
+        XCTAssertEqual(budget.snapshot().used, count)
+        XCTAssertGreaterThan(budget.snapshot().denied, 0)
+        second = nil
+        first = nil
+        XCTAssertEqual(budget.snapshot().used, 0)
+        var third: HTTPStream? = make("spool3")
+        XCTAssertEqual(bytes.withUnsafeMutableBufferPointer { third?.read(into: $0.baseAddress!, count: $0.count) }, 137)
+        XCTAssertEqual(Data(bytes), Data(payload.prefix(137)))
+        third = nil
+        let final = budget.snapshot()
+        XCTAssertEqual(final.used, 0)
+        XCTAssertLessThanOrEqual(final.peak, budget.limit)
+        XCTAssertEqual(final.cleanupFailures, 0)
+        XCTAssertEqual(final.retired, 0)
+        print("G22_BOUNDED_SPOOL bytes=\(count) peak=\(final.peak) used=\(final.used) denied=\(final.denied) cleanup=\(final.cleanupFailures)")
+    }
+
+    func testBoundedReceiveRejectsOversizedFullBody() {
+        let budget = B06SpoolBudget(limit: 12 << 20)
+        MockURLProtocol.supportsRange = false
+        MockURLProtocol.payload = Data(repeating: 0x5a, count: (16 << 20) + 1)
+        let stream = HTTPStream(url: URL(string: "https://mock.local/oversize")!, headers: [:],
+                                configuration: makeConfiguration(),
+                                cancellation: FiniteReadCancellation(boundedReceiveEnabled: true),
+                                spoolBudget: budget)
+        var bytes = [UInt8](repeating: 0xee, count: 4)
+        XCTAssertEqual(bytes.withUnsafeMutableBufferPointer { stream.read(into: $0.baseAddress!, count: $0.count) }, 0)
+        XCTAssertTrue(stream.hasError)
+        XCTAssertEqual(bytes, [0xee, 0xee, 0xee, 0xee])
+        XCTAssertEqual(budget.snapshot().peak, 0)
+        XCTAssertEqual(budget.snapshot().used, 0)
+        XCTAssertEqual(MockURLProtocol.requests(at: 0), 1)
+        print("G22_BOUNDED_REJECT declared=\((16 << 20) + 1) peak=\(budget.snapshot().peak) error=\(stream.hasError)")
+    }
+
+    func testBoundedReceivePrefetchCancellationWakesDemand() async {
+        await exerciseIntegratedPrefetchCancellation(bounded: true)
     }
 
     private func makeConfiguration() -> URLSessionConfiguration {
