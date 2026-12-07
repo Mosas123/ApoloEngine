@@ -47,6 +47,10 @@ public final class ApoloEngine {
     private var metadata: NowPlayingMetadata?
     private var resumeAfterInterruption = false
     private var liveCancellation: LiveStreamCancellation?
+    @ObservationIgnored private var finiteCancellation: FiniteReadCancellation?
+    // Internal configuration seam for controlled finite-HTTP integration tests.
+    // Public callers retain the Foundation default.
+    @ObservationIgnored var finiteHTTPConfiguration: URLSessionConfiguration = .default
     private var livePlaylistResolverTask: Task<URL, Error>?
     private var livePlaylistPausedInFlight = false
     private var liveReconnectTask: Task<Void, Never>?
@@ -269,6 +273,10 @@ public final class ApoloEngine {
 
     private func startPlayback(_ track: ApoloTrack, epoch: UInt64) async throws {
         guard epoch == loadEpoch else { return }
+        // Retire the previous manually selected finite source before probing
+        // or queueing any host teardown. Pause and seek do not retire it.
+        finiteCancellation?.cancel()
+        finiteCancellation = nil
         // A stop or station switch cancels pending playlist fetches as well as
         // blocked FFmpeg reads. Old epochs cannot publish after cancellation.
         livePlaylistResolverTask?.cancel()
@@ -411,6 +419,11 @@ public final class ApoloEngine {
             return
         }
 
+        // Native Apple and live branches returned above. Only finite HTTP
+        // sources on the FFmpeg route receive a new one-shot token.
+        let finite = isRemote(track.url) ? FiniteReadCancellation() : nil
+        finiteCancellation = finite
+        let configuration = finiteHTTPConfiguration
         if let cached = MediaProbe.cachedInfo(
             url: track.url,
             httpHeaders: track.httpHeaders
@@ -420,7 +433,9 @@ public final class ApoloEngine {
                 track: track,
                 info: cached,
                 source: nil,
-                epoch: epoch
+                epoch: epoch,
+                finiteCancellation: finite,
+                sessionConfiguration: configuration
             )
             return
         }
@@ -432,18 +447,22 @@ public final class ApoloEngine {
                 try OpenedSource.open(
                     url: track.url,
                     httpHeaders: track.httpHeaders,
-                    diagnostics: diagnosticSink
+                    sessionConfiguration: configuration,
+                    diagnostics: diagnosticSink,
+                    finiteCancellation: finite
                 )
             }.value
         } catch {
+            if finite?.isCancelled == true { throw CancellationError() }
             if epoch == loadEpoch {
                 state = .failed("Could not open the source")
             }
             throw error
         }
 
-        guard epoch == loadEpoch else {
+        guard epoch == loadEpoch, finite?.isCancelled != true else {
             source.close()
+            if finite?.isCancelled == true { throw CancellationError() }
             return
         }
 
@@ -457,7 +476,9 @@ public final class ApoloEngine {
             track: track,
             info: source.info,
             source: source,
-            epoch: epoch
+            epoch: epoch,
+            finiteCancellation: finite,
+            sessionConfiguration: configuration
         )
     }
 
@@ -465,10 +486,13 @@ public final class ApoloEngine {
         track: ApoloTrack,
         info: MediaInfo,
         source: OpenedSource?,
-        epoch: UInt64
+        epoch: UInt64,
+        finiteCancellation: FiniteReadCancellation?,
+        sessionConfiguration: URLSessionConfiguration
     ) async throws {
-        guard epoch == loadEpoch else {
+        guard epoch == loadEpoch, finiteCancellation?.isCancelled != true else {
             source?.close()
+            if finiteCancellation?.isCancelled == true { throw CancellationError() }
             return
         }
 
@@ -501,12 +525,14 @@ public final class ApoloEngine {
             route = .libavcodec
             host.stop()
             if let source {
-                libavHost?.load(source: source, epoch: epoch)
+                libavHost?.load(source: source, epoch: epoch, finiteCancellation: finiteCancellation)
             } else {
                 libavHost?.load(
                     url: track.url,
                     httpHeaders: track.httpHeaders,
-                    epoch: epoch
+                    epoch: epoch,
+                    finiteCancellation: finiteCancellation,
+                    sessionConfiguration: sessionConfiguration
                 )
             }
         }
@@ -671,6 +697,8 @@ public final class ApoloEngine {
         liveRetryOpening = false
         livePlayingSince = nil
         loadEpoch &+= 1
+        finiteCancellation?.cancel()
+        finiteCancellation = nil
         liveCancellation?.cancel()
         liveCancellation = nil
         host.stop()
