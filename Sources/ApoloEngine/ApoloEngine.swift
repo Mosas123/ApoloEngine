@@ -56,6 +56,7 @@ public final class ApoloEngine {
     private var liveShouldPlay = true
 
     private var queue = PlayQueue()
+    private var upcomingGeneration: UInt64 = 0
 
     /// Sources queued after the current one. The hosts advance into them on
     /// their own; the engine only keeps the Now Playing card in sync.
@@ -584,7 +585,10 @@ public final class ApoloEngine {
     /// Queues a source to start when the current one ends, with no gap on the
     /// libavcodec route and no audible one on AVQueuePlayer.
     public func enqueueNext(_ track: ApoloTrack) async {
-        guard queue.current?.streamMode != .live else { return }
+        guard queue.current?.streamMode != .live, !Task.isCancelled else { return }
+        let reservationEpoch = loadEpoch
+        let reservationGeneration = upcomingGeneration
+        let reservationRoute = route
         queue.enqueue(track)
 
         var prepared = track
@@ -604,6 +608,10 @@ public final class ApoloEngine {
                     )
                 }.value
             }
+            guard reservationEpoch == loadEpoch,
+                  reservationGeneration == upcomingGeneration,
+                  reservationRoute == route,
+                  !Task.isCancelled else { return }
             if let info {
                 prepared.media = info
                 prepared.replayGainDB = info.trackGainDB
@@ -612,6 +620,10 @@ public final class ApoloEngine {
             }
         }
 
+        guard reservationEpoch == loadEpoch,
+              reservationGeneration == upcomingGeneration,
+              reservationRoute == route,
+              !Task.isCancelled else { return }
         switch route {
         case .avPlayer:
             await host.enqueueNext(prepared)
@@ -621,6 +633,7 @@ public final class ApoloEngine {
     }
 
     public func clearQueue() {
+        upcomingGeneration &+= 1
         queue.clearUpcoming()
         host.clearUpcoming()
         libavHost?.clearNext()
