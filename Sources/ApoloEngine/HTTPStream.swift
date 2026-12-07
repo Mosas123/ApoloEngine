@@ -1014,7 +1014,7 @@ enum FiniteSourceIdentity {
         let bytes: Int
         let snapshot: Data?
 
-        init(verdict: IdentityVerdict, bytes: Int, snapshot: Data? = nil) {
+        fileprivate init(verdict: IdentityVerdict, bytes: Int, snapshot: Data? = nil) {
             self.verdict = verdict
             self.bytes = bytes
             self.snapshot = snapshot
@@ -1074,6 +1074,43 @@ enum FiniteSourceIdentity {
         return .init(verdict: match ? .match : .mismatch, bytes: received,
                      snapshot: match ? snapshot : nil)
     }
+
+    // Reuse #299's scoped local handoff, for synchronous finite decoding only.
+    // Body must close decoder/source before returning; no escaping file owner.
+    // Private directory models remote mutation, not a hostile local writer.
+    static func withVerifiedLocalFile<T>(
+        _ observation: IdentityObservation, ext: String,
+        cancellation: FiniteReadCancellation,
+        _ body: (URL) throws -> T
+    ) throws -> T {
+        guard observation.verdict == .match, let bytes = observation.snapshot,
+              bytes.count == observation.bytes, !bytes.isEmpty, bytes.count <= 16 << 20,
+              ["flac", "wav"].contains(ext) else { throw ApoloError.readFailed(code: -5) }
+        guard !cancellation.isCancelled else { throw CancellationError() }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("g22-verified-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let file = directory.appendingPathComponent("snapshot").appendingPathExtension(ext)
+        let result: T
+        do {
+            try bytes.write(to: file, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: file.path)
+            guard try Data(contentsOf: file) == bytes else { throw ApoloError.readFailed(code: -5) }
+            guard !cancellation.isCancelled else { throw CancellationError() }
+            result = try body(file)
+            guard !cancellation.isCancelled else { throw CancellationError() }
+        } catch {
+            // Report cleanup failure rather than silently leaking the copy.
+            try FileManager.default.removeItem(at: directory)
+            throw error
+        }
+        try FileManager.default.removeItem(at: directory)
+        guard cancellation.beginActive() else { throw CancellationError() }
+        defer { cancellation.endActive() }
+        return result
+    }
+
 
 }
 
