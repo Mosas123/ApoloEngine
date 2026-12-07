@@ -63,10 +63,15 @@ jobs:
           print("G21C3_SCOPE_PASS")
           prior_c4 = "c8b3524444d78c365005b23c30ca9faaf9e07004"
           subprocess.check_call(["git","merge-base","--is-ancestor",prior_c4,"HEAD"])
-          increment_c4 = set(subprocess.check_output(["git","diff","--name-only",prior_c4,"HEAD"],text=True).splitlines())
+          prior_c5 = "f9ad00702a9968c1b37d2ed9654a2a80f7dbc3ec"
+          subprocess.check_call(["git","merge-base","--is-ancestor",prior_c5,"HEAD"])
+          increment_c4 = set(subprocess.check_output(["git","diff","--name-only",prior_c4,prior_c5],text=True).splitlines())
           assert increment_c4 == {".github/workflows/ci.yml","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, increment_c4
-          assert subprocess.check_output(["git","hash-object","Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True).strip() == "d47c4604d71f17dea8eb3b0cb88c5af1f14d5cc1"
+          assert subprocess.check_output(["git","rev-parse",prior_c5+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True).strip() == "d47c4604d71f17dea8eb3b0cb88c5af1f14d5cc1"
           print("G21C4_EVIDENCE_ONLY_SCOPE_PASS")
+          increment_c5 = set(subprocess.check_output(["git","diff","--name-only",prior_c5,"HEAD"],text=True).splitlines())
+          assert increment_c5 == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, increment_c5
+          print("G21C5_SCOPE_PASS")
           engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
           native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
           e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]
