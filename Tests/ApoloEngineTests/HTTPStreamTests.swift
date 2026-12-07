@@ -602,6 +602,17 @@ final class HTTPStreamTests: XCTestCase {
         // Match the production host: an owned serial user-initiated queue.
         // The test coordinator suspends rather than blocking an XCTest thread.
         let reader = DispatchQueue(label: "g21a.finite-reader", qos: .userInitiated)
+        // Paired, independent scheduler/waiter control: same runner and QoS,
+        // no URLSession, token, decoder or stream lock. Keep the HTTP gate red
+        // if its original deadline fails, regardless of the control outcome.
+        let control = CancellationWakeControl()
+        let controlQueue = DispatchQueue(label: "g21a.plain-waiter", qos: .userInitiated)
+        controlQueue.async { control.run() }
+        defer { control.signal() }
+        guard await awaitCancellationGate(seconds: 5, ready: { control.isReady() }) else {
+            XCTFail("Independent waiter did not enter its control")
+            return
+        }
         reader.async {
             gate.trace("worker.enter")
             var bytes = [UInt8](repeating: 0xee, count: 4)
@@ -619,6 +630,9 @@ final class HTTPStreamTests: XCTestCase {
             XCTFail("Blocked Range did not reach the isolated URLProtocol")
             return
         }
+        let controlCommand = DispatchTime.now().uptimeNanoseconds
+        control.signal()
+        let controlSignalReturned = DispatchTime.now().uptimeNanoseconds
         let command = DispatchTime.now().uptimeNanoseconds
         gate.trace("test.command", ns: command)
         token.cancel()
@@ -641,6 +655,20 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertEqual(result.bytes, [0xee, 0xee, 0xee, 0xee])
         XCTAssertTrue(result.error)
         XCTAssertEqual(gate.requests(), 1)
+
+        guard await awaitCancellationGate(seconds: 5, ready: { control.result() != nil }),
+              let observation = control.result() else {
+            XCTFail("Independent waiter did not return")
+            return
+        }
+        let controlMs = Double(observation.returned - min(controlCommand, observation.returned)) / 1_000_000
+        let controlSignalMs = Double(controlSignalReturned - controlCommand) / 1_000_000
+        print("G21A_PAIRED_WAKE controlMs=\(controlMs) controlSignalMs=\(controlSignalMs) httpReadMs=\(readMs) controlBeforeWaitNs=\(observation.beforeWait) controlCommandNs=\(controlCommand) controlSignalReturnedNs=\(controlSignalReturned) controlReturnedNs=\(observation.returned) httpCommandNs=\(command) signalled=\(observation.signalled)")
+        XCTAssertTrue(observation.signalled)
+        XCTAssertLessThanOrEqual(observation.beforeWait, controlCommand)
+        XCTAssertGreaterThanOrEqual(observation.returned, controlCommand)
+        // The plain waiter's latency is diagnostic, not an exemption or a
+        // replacement for the absolute HTTP deadline above.
     }
 
     // Nonblocking coordination only. The measured read-return timestamp is
@@ -748,6 +776,39 @@ private final class CancellationURLProtocol: URLProtocol {
     }
 
     override func stopLoading() {}
+}
+
+private final class CancellationWakeControl: @unchecked Sendable {
+    private let lock = NSLock()
+    private let waiter = DispatchSemaphore(value: 0)
+    private var beforeWait: UInt64?
+    private var observation: (beforeWait: UInt64, returned: UInt64, signalled: Bool)?
+
+    func run() {
+        let entered = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        beforeWait = entered
+        lock.unlock()
+        let signalled = waiter.wait(timeout: .now() + 15) == .success
+        let returned = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        observation = (entered, returned, signalled)
+        lock.unlock()
+    }
+
+    func signal() { waiter.signal() }
+
+    func isReady() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return beforeWait != nil
+    }
+
+    func result() -> (beforeWait: UInt64, returned: UInt64, signalled: Bool)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return observation
+    }
 }
 
 private final class CancellationReadGate: @unchecked Sendable {
