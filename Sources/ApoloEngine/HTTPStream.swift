@@ -474,12 +474,26 @@ final class HTTPStream: @unchecked Sendable {
         cancellation.tracePhase("prefetch.beforeWait")
         let ready = slot.waiter.wait(timeout: .now() + 5) == .success
         cancellation.tracePhase("prefetch.afterWait")
-        if !ready || cancellation.isCancelled { slot.task.cancel() }
+        // The token owns Foundation cancellation when it retires the source.
+        // Do not call task.cancel() again on the awakened AVIO reader.
+        // An independent speculative timeout still retires its own task.
+        if !ready && !cancellation.isCancelled {
+            cancellation.tracePhase("prefetch.beforeTimeoutCancel")
+            slot.task.cancel()
+            cancellation.tracePhase("prefetch.afterTimeoutCancel")
+        }
+        cancellation.tracePhase("prefetch.beforeFinish")
         cancellation.finish(slot.task)
+        cancellation.tracePhase("prefetch.afterFinish")
         let cancelled = cancellation.isCancelled
+        cancellation.tracePhase("prefetch.beforeRemove")
         removeRangeFetch(slot.task, result: slot.result,
                          abort: cancelled ? URLError(.cancelled) : (!ready ? URLError(.timedOut) : nil))
-        if cancelled { return false }
+        cancellation.tracePhase("prefetch.afterRemove")
+        if cancelled {
+            cancellation.tracePhase("prefetch.cancelObserved")
+            return false
+        }
         let fetched = slot.result.value()
         guard ready, fetched.error == nil,
               let http = fetched.response as? HTTPURLResponse,
