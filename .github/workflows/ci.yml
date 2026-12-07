@@ -131,16 +131,26 @@ jobs:
           wake_fix = set(subprocess.check_output(["git","diff","--name-only",replay_candidate,wake_candidate],text=True).splitlines())
           assert wake_fix == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift"}, wake_fix
           print("G22_WAKE_PREDICATE_SCOPE_PASS")
-          paired = set(subprocess.check_output(["git","diff","--name-only",wake_candidate,"HEAD"],text=True).splitlines())
+          paired_candidate = "3012020439f8132feb2867e783c927eb417aed73"
+          paired = set(subprocess.check_output(["git","diff","--name-only",wake_candidate,paired_candidate],text=True).splitlines())
           assert paired == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, paired
           old_http = subprocess.check_output(["git","show",wake_candidate+":Sources/ApoloEngine/HTTPStream.swift"],text=True)
-          assert Path("Sources/ApoloEngine/HTTPStream.swift").read_text() == old_http.replace("private final class B06SpeculativeWake: @unchecked Sendable {","// Internal only to permit a paired test of the exact wake primitive.\nfinal class B06SpeculativeWake: @unchecked Sendable {"), "runtime delta not permitted"
+          assert subprocess.check_output(["git","show",paired_candidate+":Sources/ApoloEngine/HTTPStream.swift"],text=True) == old_http.replace("private final class B06SpeculativeWake: @unchecked Sendable {","// Internal only to permit a paired test of the exact wake primitive.\nfinal class B06SpeculativeWake: @unchecked Sendable {"), "runtime delta not permitted"
           print("G22_PAIRED_WAKE_SCOPE_PASS")
           serial_base = "3012020439f8132feb2867e783c927eb417aed73"
           subprocess.check_call(["git","merge-base","--is-ancestor",serial_base,"HEAD"])
-          serial_delta = set(subprocess.check_output(["git","diff","--name-only",serial_base,"HEAD"],text=True).splitlines())
+          serial_candidate = "98471c28f275e3a490a765d3340cda7fb45061e9"
+          subprocess.check_call(["git","merge-base","--is-ancestor",serial_candidate,"HEAD"])
+          serial_delta = set(subprocess.check_output(["git","diff","--name-only",serial_base,serial_candidate],text=True).splitlines())
           assert serial_delta == {".github/workflows/ci.yml"}, serial_delta
           print("G22_SERIAL_CI_ONLY_SCOPE_PASS")
+          one_shot = set(subprocess.check_output(["git","diff","--name-only",serial_candidate,"HEAD"],text=True).splitlines())
+          assert one_shot == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, one_shot
+          old_source = subprocess.check_output(["git","show",serial_candidate+":Sources/ApoloEngine/HTTPStream.swift"],text=True)
+          new_source = Path("Sources/ApoloEngine/HTTPStream.swift").read_text()
+          assert old_source.split("// Experimental #337",1)[0] == new_source.split("// Single-reader, sticky one-shot wake",1)[0]
+          assert old_source.split("// Adapted from #252/#257",1)[1] == new_source.split("// Adapted from #252/#257",1)[1]
+          print("G22_ONE_SHOT_SCOPE_PASS")
           engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
           native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
           e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]
@@ -229,6 +239,7 @@ jobs:
             -disableAutomaticPackageResolution \
             -parallel-testing-enabled NO \
             -resultBundlePath "$RUNNER_TEMP/g22-focused-serial.xcresult" \
+            -only-testing:ApoloEngineTests/HTTPStreamTests/testOneShotSpeculativeWakeAdmissionAndCancellation \
             -only-testing:ApoloEngineTests/HTTPStreamTests/testBoundedReceivePrefetchCancellationWakesDemand \
             -only-testing:ApoloEngineTests/HTTPStreamTests/testIntegratedPrefetchCancellationWakesDemand \
             -only-testing:ApoloEngineTests/HTTPStreamTests/testFiniteCancellationDuringBlockedRange \

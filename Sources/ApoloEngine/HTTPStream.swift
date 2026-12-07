@@ -706,42 +706,35 @@ private struct PrefetchedRange {
     let task: URLSessionDataTask
 }
 
-// Experimental #337 bounded-prefetch wake: a sticky, one-shot group shared
-// by completion and cancellation. Unlike a counting semaphore, repeated
-// notifications cannot accumulate credits. No network calls under its lock.
-// Internal only to permit a paired test of the exact wake primitive.
+// Single-reader, sticky one-shot wake shared by completion and cancellation.
+// A pre-signal survives until the reader arrives; duplicate signals never
+// accumulate credits. No periodic wakeups or Foundation calls under the lock.
 final class B06SpeculativeWake: @unchecked Sendable {
-    private let group = DispatchGroup()
+    private let semaphore = DispatchSemaphore(value: 0)
     private let lock = NSLock()
     private var signalled = false
-
-    init() { group.enter() }
-
-    // Balance the enter even when a never-started task is discarded.
-    deinit { signal() }
+    private var admitted = false
 
     func signal() {
         lock.lock()
         guard !signalled else { lock.unlock(); return }
         signalled = true
         lock.unlock()
-        group.leave()
+        semaphore.signal()
     }
 
-    // A sticky predicate is authoritative, not delivery of a wake alone.
-    // Bound each blocking wait to 20ms so a delayed notification can be
-    // rechecked independently; preserve the original absolute deadline.
+    // One promoted range, one reader, one wait. Cancellation remains
+    // authoritative in the caller even if completion won the signal race.
     func wait(timeout: DispatchTime, cancelled: () -> Bool) -> DispatchTimeoutResult {
-        while true {
-            if cancelled() { return .timedOut }
-            lock.lock()
-            let ready = signalled
-            lock.unlock()
-            if ready { return .success }
-            let now = DispatchTime.now()
-            if now >= timeout { return .timedOut }
-            _ = group.wait(timeout: min(timeout, now + .milliseconds(20)))
-        }
+        lock.lock()
+        guard !admitted else { lock.unlock(); return .timedOut }
+        admitted = true
+        let ready = signalled
+        lock.unlock()
+        if cancelled() { return .timedOut }
+        if ready { return .success }
+        let result = semaphore.wait(timeout: timeout)
+        return cancelled() ? .timedOut : result
     }
 }
 

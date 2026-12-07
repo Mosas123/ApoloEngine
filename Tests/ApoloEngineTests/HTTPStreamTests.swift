@@ -1817,6 +1817,24 @@ final class HTTPStreamTests: XCTestCase {
         print("G22_PREFETCH_400 exact=true requests=\(MockURLProtocol.requests(at: window))")
     }
 
+    func testOneShotSpeculativeWakeAdmissionAndCancellation() {
+        let early = B06SpeculativeWake()
+        early.signal()
+        early.signal()
+        XCTAssertTrue(early.wait(timeout: .now(), cancelled: { false }) == .success)
+        XCTAssertTrue(early.wait(timeout: .now(), cancelled: { false }) == .timedOut)
+
+        let cancelled = B06SpeculativeWake()
+        cancelled.signal()
+        XCTAssertTrue(cancelled.wait(timeout: .now(), cancelled: { true }) == .timedOut)
+
+        let expired = B06SpeculativeWake()
+        XCTAssertTrue(expired.wait(timeout: .now(), cancelled: { false }) == .timedOut)
+        expired.signal()
+        XCTAssertTrue(expired.wait(timeout: .now(), cancelled: { false }) == .timedOut)
+        print("G22_ONE_SHOT_WAKE admission=true duplicate=true cancellation=true timeout=true")
+    }
+
     func testIntegratedPrefetchCancellationWakesDemand() async {
         await exerciseIntegratedPrefetchCancellation(bounded: false)
     }
