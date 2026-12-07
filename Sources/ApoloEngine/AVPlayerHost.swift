@@ -21,6 +21,8 @@ final class AVPlayerHost {
     private var liveMetadataHandler: LiveTimedMetadataHandler?
     private var lastLiveTitle: String?
     private(set) var loadGeneration: UInt64 = 0
+    // Clearing upcoming items invalidates preparation without invalidating the current load.
+    private var upcomingGeneration: UInt64 = 0
     private var lastState: PlaybackState = .idle
     private var tapProcessors: [AudioTapProcessor] = []
     private var endObservers: [NSObjectProtocol] = []
@@ -166,6 +168,7 @@ final class AVPlayerHost {
     }
 
     func clearUpcoming() {
+        upcomingGeneration &+= 1
         let items = player.items()
         guard items.count > 1 else { return }
         for item in items.dropFirst() {
@@ -174,14 +177,17 @@ final class AVPlayerHost {
     }
 
     func enqueueNext(_ track: ApoloTrack) async {
-        guard !isLiveStream else { return }
+        guard !isLiveStream, !Task.isCancelled else { return }
         let generation = loadGeneration
+        let reservationGeneration = upcomingGeneration
         let asset = makeAsset(track)
         let item = AVPlayerItem(asset: asset)
         let audioTrack = try? await asset
             .loadTracks(withMediaType: .audio)
             .first
-        guard generation == loadGeneration else { return }
+        guard generation == loadGeneration,
+              reservationGeneration == upcomingGeneration,
+              !Task.isCancelled else { return }
         guard let audioTrack else { return }
         observeEnd(of: item)
         observeFailure(of: item)
