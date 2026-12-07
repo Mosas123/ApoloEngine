@@ -613,9 +613,9 @@ final class HTTPStreamTests: XCTestCase {
             gate.record(count: count, bytes: bytes, error: stream.hasError, returned: returned)
         }
         defer { token.cancel() }
-        guard await awaitCancellationGate(gate.started, seconds: 5) else {
+        guard await awaitCancellationGate(seconds: 5, ready: { gate.requests() > 0 }) else {
             token.cancel()
-            _ = await awaitCancellationGate(gate.done, seconds: 5)
+            _ = await awaitCancellationGate(seconds: 5, ready: { gate.result() != nil })
             XCTFail("Blocked Range did not reach the isolated URLProtocol")
             return
         }
@@ -626,7 +626,7 @@ final class HTTPStreamTests: XCTestCase {
         gate.trace("test.cancelReturned", ns: cancelReturned)
         // Allow cleanup/reporting time, but enforce the original 1 s read
         // deadline against the recorded return instant, not XCTest scheduling.
-        guard await awaitCancellationGate(gate.done, seconds: 5),
+        guard await awaitCancellationGate(seconds: 5, ready: { gate.result() != nil }),
               let result = gate.result() else {
             XCTFail("Read did not return after cancellation")
             return
@@ -645,17 +645,17 @@ final class HTTPStreamTests: XCTestCase {
 
     // Nonblocking coordination only. The measured read-return timestamp is
     // still taken inside the synchronous reader, and the 1 s budget is intact.
-    private func awaitCancellationGate(_ signal: DispatchSemaphore, seconds: Double) async -> Bool {
+    private func awaitCancellationGate(seconds: Double, ready: @Sendable () -> Bool) async -> Bool {
         let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(seconds * 1_000_000_000)
         while DispatchTime.now().uptimeNanoseconds < deadline {
-            if signal.wait(timeout: .now()) == .success { return true }
+            if ready() { return true }
             do {
                 try await Task.sleep(nanoseconds: 5_000_000)
             } catch {
                 return false
             }
         }
-        return signal.wait(timeout: .now()) == .success
+        return ready()
     }
 
     private func makeCancellationConfiguration() -> URLSessionConfiguration {
@@ -751,8 +751,6 @@ private final class CancellationURLProtocol: URLProtocol {
 }
 
 private final class CancellationReadGate: @unchecked Sendable {
-    let started = DispatchSemaphore(value: 0)
-    let done = DispatchSemaphore(value: 0)
     private let lock = NSLock()
     private var count = 0
     private var observation: (count: Int, bytes: [UInt8], error: Bool, returned: UInt64)?
@@ -776,7 +774,6 @@ private final class CancellationReadGate: @unchecked Sendable {
         lock.lock()
         count += 1
         lock.unlock()
-        started.signal()
     }
 
     func requests() -> Int {
@@ -789,7 +786,6 @@ private final class CancellationReadGate: @unchecked Sendable {
         lock.lock()
         observation = (count, bytes, error, returned)
         lock.unlock()
-        done.signal()
     }
 
     func result() -> (count: Int, bytes: [UInt8], error: Bool, returned: UInt64)? {
