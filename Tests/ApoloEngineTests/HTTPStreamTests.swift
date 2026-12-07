@@ -760,6 +760,62 @@ final class HTTPStreamTests: XCTestCase {
         // test is unchanged; integrated absolute latency remains G2.1d.
     }
 
+    @MainActor
+    func testFinitePCMCommitRejectsCancellationBetweenPrepareAndEnqueue() async throws {
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = makeWAV(sampleRate: 48000, seconds: 1)
+        let events = DiagnosticEvents()
+        let cancelled = FiniteReadCancellation()
+        let replacement = FiniteReadCancellation()
+        let diagnostics = AudioDiagnostics()
+        diagnostics.setHandler { event in
+            events.append(event)
+            if event == "renderer.finitePCMPrepared epoch=901" {
+                cancelled.cancel()
+            }
+        }
+        let host = LibavcodecAudioHost(
+            onState: { state, epoch in events.append("test.state epoch=\(epoch) state=\(state)") },
+            onTime: { _, _ in },
+            onTrackChange: { _, _ in },
+            diagnostics: diagnostics
+        )
+        host.volume = 0
+        defer {
+            cancelled.cancel()
+            replacement.cancel()
+            host.stop()
+            diagnostics.setHandler(nil)
+        }
+        host.load(url: URL(string: "https://mock.local/g21c-old.wav")!,
+            httpHeaders: [:], epoch: 901, finiteCancellation: cancelled,
+            sessionConfiguration: makeConfiguration())
+        guard await Self.awaitCancellationGate(seconds: 10, ready: {
+            events.snapshot().contains("renderer.finitePCMRejected epoch=901")
+        }) else {
+            XCTFail("Did not observe cancellation at PCM commit: \(events.snapshot())")
+            return
+        }
+        XCTAssertTrue(cancelled.isCancelled)
+        XCTAssertFalse(events.snapshot().contains { $0.hasPrefix("renderer.firstPCM epoch=901 ") })
+        host.load(url: URL(string: "https://mock.local/g21c-new.wav")!,
+            httpHeaders: [:], epoch: 902, finiteCancellation: replacement,
+            sessionConfiguration: makeConfiguration())
+        guard await Self.awaitCancellationGate(seconds: 10, ready: {
+            events.snapshot().contains { $0.hasPrefix("renderer.firstPCM epoch=902 ") }
+        }) else {
+            XCTFail("Replacement did not commit PCM: \(events.snapshot())")
+            return
+        }
+        let snapshot = events.snapshot()
+        XCTAssertFalse(snapshot.contains { $0.hasPrefix("renderer.firstPCM epoch=901 ") })
+        XCTAssertFalse(snapshot.contains { $0.hasPrefix("renderer.decoderEOF epoch=901 ") })
+        XCTAssertFalse(snapshot.contains { $0.hasPrefix("renderer.decodeFailure epoch=901 ") })
+        XCTAssertFalse(snapshot.contains { $0.hasPrefix("renderer.finishFired epoch=901 ") })
+        XCTAssertFalse(replacement.isCancelled)
+        print("G21C_PCM_FENCE oldEpoch=901 rejected=true newEpoch=902 committed=true")
+    }
+
     // Nonblocking coordination only. The measured read-return timestamp is
     // still taken inside the synchronous reader, and the 1 s budget is intact.
     private nonisolated static func awaitCancellationGate(seconds: Double, ready: @Sendable () -> Bool) async -> Bool {
