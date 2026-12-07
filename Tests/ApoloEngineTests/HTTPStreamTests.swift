@@ -589,19 +589,24 @@ final class HTTPStreamTests: XCTestCase {
 
     // Stop a real synchronous read while the URLProtocol withholds delivery.
     func testFiniteCancellationDuringBlockedRange() {
-        let token = FiniteReadCancellation()
         let gate = CancellationReadGate()
+        let token = FiniteReadCancellation(trace: { phase, ns in
+            gate.trace(phase, ns: ns)
+        })
+        defer { print("G21A_PHASE_TRACE " + gate.traceReport()) }
         CancellationURLProtocol.install(gate)
         defer { CancellationURLProtocol.remove(gate) }
         let stream = HTTPStream(url: URL(string: "https://cancel.local/blocked")!,
                                 headers: [:], configuration: makeCancellationConfiguration(),
                                 cancellation: token)
         DispatchQueue.global(qos: .userInitiated).async {
+            gate.trace("worker.enter")
             var bytes = [UInt8](repeating: 0xee, count: 4)
             let count = bytes.withUnsafeMutableBufferPointer {
                 stream.read(into: $0.baseAddress!, count: $0.count)
             }
             let returned = DispatchTime.now().uptimeNanoseconds
+            gate.trace("worker.readReturned", ns: returned)
             gate.record(count: count, bytes: bytes, error: stream.hasError, returned: returned)
         }
         defer { token.cancel() }
@@ -612,8 +617,10 @@ final class HTTPStreamTests: XCTestCase {
             return
         }
         let command = DispatchTime.now().uptimeNanoseconds
+        gate.trace("test.command", ns: command)
         token.cancel()
         let cancelReturned = DispatchTime.now().uptimeNanoseconds
+        gate.trace("test.cancelReturned", ns: cancelReturned)
         // Allow cleanup/reporting time, but enforce the original 1 s read
         // deadline against the recorded return instant, not XCTest scheduling.
         guard gate.done.wait(timeout: .now() + 5) == .success,
@@ -731,8 +738,23 @@ private final class CancellationReadGate: @unchecked Sendable {
     private let lock = NSLock()
     private var count = 0
     private var observation: (count: Int, bytes: [UInt8], error: Bool, returned: UInt64)?
+    private var phases: [(String, UInt64)] = []
+
+    func trace(_ phase: String, ns: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        lock.lock()
+        phases.append((phase, ns))
+        lock.unlock()
+    }
+
+    func traceReport() -> String {
+        lock.lock()
+        let snapshot = phases.sorted { $0.1 < $1.1 }
+        lock.unlock()
+        return snapshot.map { "\($0.0)=\($0.1)" }.joined(separator: " ")
+    }
 
     func requestStarted() {
+        trace("protocol.started")
         lock.lock()
         count += 1
         lock.unlock()
