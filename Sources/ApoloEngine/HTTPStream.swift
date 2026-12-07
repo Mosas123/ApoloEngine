@@ -27,7 +27,6 @@ final class HTTPStream: @unchecked Sendable {
     private var previousResponseURL: URL?
     // Serial AVIO owner; only the private result crosses into completion.
     private var prefetched: PrefetchedRange?
-    private var prefetchSeekTarget: Int64?
 
     init(
         url: URL,
@@ -144,27 +143,22 @@ final class HTTPStream: @unchecked Sendable {
         let target = base + offset
         guard target >= 0 else { return -1 }
         if let cancellation, !cancellation.beginActive() { return -1 }
-        defer { cancellation?.endActive() }
         lock.lock()
         if let totalSize, target > totalSize {
             lock.unlock()
+            cancellation?.endActive()
             return -1
         }
         let changed = target != position
         position = target
         lock.unlock()
-        // The token lock must be released before finish/cancel of a slot.
-        // Defer is still installed above, so discard lazily at the next miss;
-        // a seek outside the slot cannot promote its bytes.
-        if changed { prefetchSeekTarget = target }
+        cancellation?.endActive()
+        // An unrelated seek retires the speculative task outside both locks.
+        if changed && prefetched?.offset != target { discardPrefetch() }
         return target
     }
 
     private func ensureData(at start: Int64, needed: Int) -> Bool {
-        if let target = prefetchSeekTarget {
-            prefetchSeekTarget = nil
-            if prefetched?.offset != target { discardPrefetch() }
-        }
         if cancellation?.isCancelled == true {
             discardPrefetch()
             fail(URLError(.cancelled))
