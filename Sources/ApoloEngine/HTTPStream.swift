@@ -419,7 +419,8 @@ final class HTTPStream: @unchecked Sendable {
     // One result per registered task, shared by demand and speculation.
     private func makeRangeFetch(start: Int64, end: Int64, speculative: Bool)
         -> (URLSessionDataTask, FetchResult, DispatchSemaphore) {
-        let result = FetchResult(start: start, end: end, speculative: speculative, budget: spoolBudget)
+        let result = FetchResult(start: start, end: end, speculative: speculative, budget: spoolBudget,
+                                 boundedSpeculative: boundedDelegate != nil && speculative)
         let request = rangeRequest(from: start, through: end)
         if let boundedDelegate {
             let task = session.dataTask(with: request)
@@ -445,7 +446,13 @@ final class HTTPStream: @unchecked Sendable {
               prefetched == nil, start >= 0, start < total, let responseURL else { return }
         let length = min(Int64(chunkSize), total - start)
         let (task, result, waiter) = makeRangeFetch(start: start, end: start + length - 1, speculative: true)
-        guard cancellation.start(task, waiter: waiter) else {
+        let started: Bool
+        if let wake = result.speculativeWake {
+            started = cancellation.start(task, wake: { wake.signal() })
+        } else {
+            started = cancellation.start(task, waiter: waiter)
+        }
+        guard started else {
             removeRangeFetch(task, result: result, abort: URLError(.cancelled))
             return
         }
@@ -472,7 +479,9 @@ final class HTTPStream: @unchecked Sendable {
         }
         prefetched = nil
         cancellation.tracePhase("prefetch.beforeWait")
-        let ready = slot.waiter.wait(timeout: .now() + 5) == .success
+        let deadline = DispatchTime.now() + 5
+        let ready = (slot.result.speculativeWake?.wait(timeout: deadline)
+                     ?? slot.waiter.wait(timeout: deadline)) == .success
         cancellation.tracePhase("prefetch.afterWait")
         // The token owns Foundation cancellation when it retires the source.
         // Do not call task.cancel() again on the awakened AVIO reader.
@@ -600,7 +609,7 @@ final class HTTPStream: @unchecked Sendable {
 final class FiniteReadCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
-    private var active: (task: URLSessionDataTask, waiter: DispatchSemaphore)?
+    private var active: (task: URLSessionDataTask, wake: @Sendable () -> Void)?
     private let trace: (@Sendable (String, UInt64) -> Void)?
 
     // Optional numeric phase observer for the focused cancellation regression.
@@ -636,7 +645,7 @@ final class FiniteReadCancellation: @unchecked Sendable {
         // Signal first so the reader does not depend on completion delivery.
         if let pending {
             tracePhase("cancel.beforeSignal")
-            pending.waiter.signal()
+            pending.wake()
             tracePhase("cancel.afterSignal")
             pending.task.cancel()
             tracePhase("cancel.afterTaskCancel")
@@ -644,13 +653,17 @@ final class FiniteReadCancellation: @unchecked Sendable {
     }
 
     func start(_ task: URLSessionDataTask, waiter: DispatchSemaphore) -> Bool {
+        start(task, wake: { waiter.signal() })
+    }
+
+    func start(_ task: URLSessionDataTask, wake: @escaping @Sendable () -> Void) -> Bool {
         lock.lock()
         guard !cancelled, active == nil else {
             lock.unlock()
             task.cancel()
             return false
         }
-        active = (task, waiter)
+        active = (task, wake)
         task.resume()
         lock.unlock()
         return true
@@ -686,10 +699,37 @@ private struct PrefetchedRange {
     let task: URLSessionDataTask
 }
 
+// Experimental #337 bounded-prefetch wake: a sticky, one-shot group shared
+// by completion and cancellation. Unlike a counting semaphore, repeated
+// notifications cannot accumulate credits. No network calls under its lock.
+private final class B06SpeculativeWake: @unchecked Sendable {
+    private let group = DispatchGroup()
+    private let lock = NSLock()
+    private var signalled = false
+
+    init() { group.enter() }
+
+    // Balance the enter even when a never-started task is discarded.
+    deinit { signal() }
+
+    func signal() {
+        lock.lock()
+        guard !signalled else { lock.unlock(); return }
+        signalled = true
+        lock.unlock()
+        group.leave()
+    }
+
+    func wait(timeout: DispatchTime) -> DispatchTimeoutResult {
+        group.wait(timeout: timeout)
+    }
+}
+
 // Adapted from #252/#257: application-owned incremental accumulator.
 // The default completion-body path remains unchanged unless opted in.
 private final class FetchResult: @unchecked Sendable {
     let done = DispatchSemaphore(value: 0)
+    let speculativeWake: B06SpeculativeWake?
     private let lock = NSLock()
     private let start: Int64
     private let end: Int64
@@ -705,8 +745,9 @@ private final class FetchResult: @unchecked Sendable {
     private var limit = 0
     private var accepted = 0
 
-    init(start: Int64, end: Int64, speculative: Bool, budget: B06SpoolBudget) {
+    init(start: Int64, end: Int64, speculative: Bool, budget: B06SpoolBudget, boundedSpeculative: Bool) {
         self.start = start; self.end = end; self.speculative = speculative; self.budget = budget
+        speculativeWake = boundedSpeculative ? B06SpeculativeWake() : nil
     }
 
     // Completion handler for the unchanged, non-opt-in path.
@@ -718,6 +759,7 @@ private final class FetchResult: @unchecked Sendable {
         self.error = error ?? (data == nil ? URLError(.badServerResponse) : nil)
         completed = true
         lock.unlock()
+        speculativeWake?.signal()
         done.signal()
     }
 
@@ -794,6 +836,7 @@ private final class FetchResult: @unchecked Sendable {
         if rejected { self.error = self.error ?? URLError(.badServerResponse) }
         if self.error != nil { body = Data(); spool = nil }
         lock.unlock()
+        speculativeWake?.signal()
         done.signal()
     }
 
