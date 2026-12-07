@@ -436,18 +436,24 @@ final class AudioDecoder {
 
     private func makeResampler(from frame: UnsafeMutablePointer<AVFrame>) -> Bool {
         var inputLayout = AVChannelLayout()
-        if frame.pointee.ch_layout.nb_channels > 0 {
-            av_channel_layout_copy(&inputLayout, &frame.pointee.ch_layout)
-        } else {
-            av_channel_layout_default(&inputLayout, channels)
+        traceReplayCall("inputLayout") {
+            if frame.pointee.ch_layout.nb_channels > 0 {
+                av_channel_layout_copy(&inputLayout, &frame.pointee.ch_layout)
+            } else {
+                av_channel_layout_default(&inputLayout, channels)
+            }
         }
 
         var outputLayout = AVChannelLayout()
-        Self.makeResamplerOutputLayout(channels: channels, into: &outputLayout)
+        traceReplayCall("outputLayout") {
+            Self.makeResamplerOutputLayout(channels: channels, into: &outputLayout)
+        }
 
         defer {
-            av_channel_layout_uninit(&inputLayout)
-            av_channel_layout_uninit(&outputLayout)
+            traceReplayCall("layoutCleanup") {
+                av_channel_layout_uninit(&inputLayout)
+                av_channel_layout_uninit(&outputLayout)
+            }
         }
 
         let inputFormat = AVSampleFormat(rawValue: frame.pointee.format)
@@ -455,38 +461,48 @@ final class AudioDecoder {
             ? frame.pointee.sample_rate
             : sampleRate
 
-        let result = swr_alloc_set_opts2(
-            &resampler,
-            &outputLayout,
-            AV_SAMPLE_FMT_FLT,
-            sampleRate,
-            &inputLayout,
-            inputFormat,
-            inputRate,
-            0,
-            nil
-        )
+        let result = traceReplayCall("swrAlloc") {
+            swr_alloc_set_opts2(
+                &resampler,
+                &outputLayout,
+                AV_SAMPLE_FMT_FLT,
+                sampleRate,
+                &inputLayout,
+                inputFormat,
+                inputRate,
+                0,
+                nil
+            )
+        }
         guard result >= 0, let resampler else { return false }
 
-        guard swr_init(resampler) >= 0 else {
+        guard traceReplayCall("swrInit", { swr_init(resampler) }) >= 0 else {
             swr_free(&self.resampler)
             return false
         }
 
-        do {
-            try createFormatDescription()
-        } catch {
+        let formatReady = traceReplayCall("coreMediaFormat") {
+            do {
+                try createFormatDescription()
+                return true
+            } catch {
+                return false
+            }
+        }
+        guard formatReady else {
             swr_free(&self.resampler)
             return false
         }
 
-        processingChain = AudioProcessingChain(
-            sampleRate: Double(sampleRate),
-            channels: Int(channels),
-            settings: processingSettings,
-            limiterEnabled: limiterEnabled,
-            trackGainDB: trackGainDB
-        )
+        processingChain = traceReplayCall("dspInit") {
+            AudioProcessingChain(
+                sampleRate: Double(sampleRate),
+                channels: Int(channels),
+                settings: processingSettings,
+                limiterEnabled: limiterEnabled,
+                trackGainDB: trackGainDB
+            )
+        }
         return true
     }
 
