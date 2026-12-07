@@ -33,7 +33,8 @@ final class OpenedSource: @unchecked Sendable {
         isLive: Bool = false,
         onICYTitle: (@Sendable (String) -> Void)? = nil,
         liveCancellation: LiveStreamCancellation? = nil,
-        diagnostics: AudioDiagnostics? = nil
+        diagnostics: AudioDiagnostics? = nil,
+        finiteCancellation: FiniteReadCancellation? = nil
     ) throws -> OpenedSource {
         var options: OpaquePointer?
         // Music headers resolve well within this; the defaults (5 MB / 5 s)
@@ -49,6 +50,12 @@ final class OpenedSource: @unchecked Sendable {
 
         let scheme = url.scheme?.lowercased()
         if scheme == "http" || scheme == "https" {
+            let finite = isLive ? nil : finiteCancellation
+            if finite?.isCancelled == true {
+                av_dict_free(&options)
+                diagnostics?.emit("probe.finiteCancelled")
+                throw CancellationError()
+            }
             let transport: any AudioTransport
             if isLive {
                 let liveStream = LiveHTTPStream(
@@ -73,7 +80,8 @@ final class OpenedSource: @unchecked Sendable {
                     url: url,
                     headers: httpHeaders,
                     configuration: sessionConfiguration,
-                    diagnostics: diagnostics
+                    diagnostics: diagnostics,
+                    cancellation: finite
                 )
                 guard let file = HTTPTransport(stream: fileStream) else {
                     av_dict_free(&options)
@@ -100,12 +108,17 @@ final class OpenedSource: @unchecked Sendable {
                     avformat_close_input(&context)
                 }
                 transport.close()
+                if finite?.isCancelled == true {
+                    diagnostics?.emit("probe.finiteCancelled")
+                    throw CancellationError()
+                }
                 throw ApoloError.openFailed(code: openCode)
             }
 
             do {
                 let probeStarted = DispatchTime.now().uptimeNanoseconds
                 let info = try buildInfo(context)
+                if finite?.isCancelled == true { throw CancellationError() }
                 diagnostics?.emit(
                     "probe.streamInfo ms=\(AudioDiagnostics.elapsedMs(since: probeStarted)) "
                         + "container=\(info.container) codec=\(info.audioTracks.first?.codec ?? "unknown") "
@@ -120,6 +133,10 @@ final class OpenedSource: @unchecked Sendable {
                 var closing: UnsafeMutablePointer<AVFormatContext>? = context
                 avformat_close_input(&closing)
                 transport.close()
+                if finite?.isCancelled == true {
+                    diagnostics?.emit("probe.finiteCancelled")
+                    throw CancellationError()
+                }
                 throw error
             }
         }
