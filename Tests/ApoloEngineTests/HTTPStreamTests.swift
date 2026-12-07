@@ -939,6 +939,96 @@ final class HTTPStreamTests: XCTestCase {
         print("G21C2_BLOCKED_SUCCESSOR replace=\(replace) requests=\(gate.requests()) cancelled=true")
     }
 
+    @MainActor
+    func testFiniteSuccessorClearQueueDuringBlockedOpen() async throws {
+        let gate = CancellationReadGate()
+        let events = DiagnosticEvents()
+        let blocked = URL(string: "https://cancel.local/blocked?clear=\(UUID().uuidString)")!
+        CancellationURLProtocol.install(gate, expectedURL: blocked)
+        defer { CancellationURLProtocol.remove(gate) }
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = makeWAV(sampleRate: 48000, seconds: 0.25)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CancellationURLProtocol.self, MockURLProtocol.self]
+        let engine = ApoloEngine(managesSystemMediaControls: false, managesAudioSession: false)
+        engine.finiteHTTPConfiguration = config
+        engine.volume = 0
+        engine.setDiagnosticHandler { events.append($0) }
+        defer { engine.stop(); engine.setDiagnosticHandler(nil) }
+        let first = URL(string: "https://mock.local/clear-first-\(UUID().uuidString).flac")!
+        let next = URL(string: "https://mock.local/clear-next-\(UUID().uuidString).flac")!
+        try await engine.load(url: first, sourceMIMEType: "audio/flac")
+        let epoch = engine.loadEpoch
+        await engine.enqueueNext(ApoloTrack(url: blocked, sourceMIMEType: "audio/flac"))
+        guard await Self.awaitCancellationGate(seconds: 10, ready: { gate.requests() > 0 }) else {
+            XCTFail("Successor did not reach blocked Range: \(events.snapshot())")
+            return
+        }
+        engine.clearQueue()
+        guard await Self.awaitCancellationGate(seconds: 10, ready: {
+            events.snapshot().contains("probe.finiteCancelled")
+                && events.snapshot().contains { $0.hasPrefix("renderer.decoderEOF epoch=\(epoch) ") }
+        }) else {
+            XCTFail("Clear Queue did not return to active EOF: \(events.snapshot())")
+            return
+        }
+        XCTAssertEqual(engine.currentTrack?.url, first)
+        XCTAssertEqual(engine.loadEpoch, epoch)
+        XCTAssertFalse(events.snapshot().contains("renderer.finiteSuccessorCommitted epoch=\(epoch)"))
+        XCTAssertEqual(gate.requests(), 1)
+        await engine.enqueueNext(ApoloTrack(url: next, sourceMIMEType: "audio/flac"))
+        guard await Self.awaitCancellationGate(seconds: 10, ready: {
+            events.snapshot().contains("renderer.finiteSuccessorFirstPCM epoch=\(epoch)")
+        }) else {
+            XCTFail("Fresh reservation failed after Clear Queue: \(events.snapshot())")
+            return
+        }
+        let deadline = DispatchTime.now().uptimeNanoseconds + 10_000_000_000
+        while engine.currentTrack?.url != next && DispatchTime.now().uptimeNanoseconds < deadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(engine.currentTrack?.url, next)
+        XCTAssertEqual(engine.loadEpoch, epoch)
+        XCTAssertEqual(gate.requests(), 1)
+        print("G21C3_CLEAR_QUEUE oldPreserved=true cancelledRequest=1 freshPCM=true")
+    }
+
+    @MainActor
+    func testFinitePauseSeekPlayKeepsSourceTokenReusable() async throws {
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = makeWAV(sampleRate: 48000, seconds: 2)
+        let events = DiagnosticEvents()
+        let token = FiniteReadCancellation()
+        let diagnostics = AudioDiagnostics()
+        diagnostics.setHandler { events.append($0) }
+        let host = LibavcodecAudioHost(
+            onState: { state, epoch in events.append("test.control epoch=\(epoch) state=\(state)") },
+            onTime: { _, _ in }, onTrackChange: { _, _ in }, diagnostics: diagnostics)
+        host.volume = 0
+        defer { host.stop(); diagnostics.setHandler(nil) }
+        host.load(url: URL(string: "https://mock.local/control.wav")!, httpHeaders: [:],
+                  epoch: 903, finiteCancellation: token, sessionConfiguration: makeConfiguration())
+        guard await Self.awaitCancellationGate(seconds: 10, ready: {
+            events.snapshot().contains { $0.hasPrefix("renderer.firstPCM epoch=903 ") }
+        }) else { XCTFail("Initial PCM not observed"); return }
+        host.pause()
+        host.seek(to: 0.5)
+        guard await Self.awaitCancellationGate(seconds: 10, ready: {
+            let snapshot = events.snapshot()
+            return snapshot.contains("test.control epoch=903 state=paused")
+                && snapshot.contains { $0.hasPrefix("renderer.seek epoch=903 ") && $0.contains("wantsPlay=false") }
+                && snapshot.filter { $0.hasPrefix("renderer.firstPCM epoch=903 ") }.count >= 2
+        }) else { XCTFail("Paused seek did not commit new PCM: \(events.snapshot())"); return }
+        XCTAssertFalse(token.isCancelled)
+        host.play()
+        guard await Self.awaitCancellationGate(seconds: 10, ready: {
+            events.snapshot().contains("test.control epoch=903 state=playing")
+        }) else { XCTFail("Play did not resume control path"); return }
+        XCTAssertFalse(token.isCancelled)
+        XCTAssertFalse(events.snapshot().contains { $0.hasPrefix("renderer.finitePCMRejected epoch=903") })
+        print("G21C3_REUSABLE_CONTROL pause=true seekPCM=true play=true tokenActive=true")
+    }
+
     // Nonblocking coordination only. The measured read-return timestamp is
     // still taken inside the synchronous reader, and the 1 s budget is intact.
     private nonisolated static func awaitCancellationGate(seconds: Double, ready: @Sendable () -> Bool) async -> Bool {
