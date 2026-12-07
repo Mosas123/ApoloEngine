@@ -55,6 +55,7 @@ public final class ApoloEngine {
     // Internal opt-in for the consolidated acceptance branch. Public
     // playback uses the unchanged synchronous retirement by default.
     @ObservationIgnored var finiteAsyncReplacementEnabled = false
+    @ObservationIgnored private var finiteRetirementCommandEpoch: UInt64?
     private var livePlaylistResolverTask: Task<URL, Error>?
     private var livePlaylistPausedInFlight = false
     private var liveReconnectTask: Task<Void, Never>?
@@ -283,15 +284,19 @@ public final class ApoloEngine {
            finiteCancellation != nil, track.streamMode != .live,
            isRemote(track.url), isExoticRemote(track.url, hint: track.sourceMIMEType),
            let libavHost {
-            _ = await libavHost.retireFiniteSourceAndWait()
-            // Awaiting retirement permits a newer public command. Never
-            // cancel its token or change its route/state after suspension.
+            let retiringToken = finiteCancellation
+            finiteCancellation = nil
+            finiteRetirementCommandEpoch = epoch
+            _ = await libavHost.retireFiniteSourceAndWait(additionalCancellation: retiringToken)
+            if finiteRetirementCommandEpoch == epoch { finiteRetirementCommandEpoch = nil }
+            // A newer command must not inherit the old token or be mutated
+            // by this completion. The host independently checks its owner.
             guard epoch == loadEpoch else { return }
         } else {
             libavHost?.invalidateFiniteSources()
+            finiteCancellation?.cancel()
+            finiteCancellation = nil
         }
-        finiteCancellation?.cancel()
-        finiteCancellation = nil
         // A stop or station switch cancels pending playlist fetches as well as
         // blocked FFmpeg reads. Old epochs cannot publish after cancellation.
         livePlaylistResolverTask?.cancel()
@@ -613,7 +618,8 @@ public final class ApoloEngine {
     }
 
     public func seek(to seconds: TimeInterval) async {
-        guard queue.current?.streamMode != .live else { return }
+        guard queue.current?.streamMode != .live,
+              finiteRetirementCommandEpoch != loadEpoch else { return }
         switch route {
         case .avPlayer:
             await host.seek(to: seconds)
@@ -627,7 +633,8 @@ public final class ApoloEngine {
     /// Queues a source to start when the current one ends, with no gap on the
     /// libavcodec route and no audible one on AVQueuePlayer.
     public func enqueueNext(_ track: ApoloTrack) async {
-        guard queue.current?.streamMode != .live, !Task.isCancelled else { return }
+        guard queue.current?.streamMode != .live, !Task.isCancelled,
+              finiteRetirementCommandEpoch != loadEpoch else { return }
         let reservationEpoch = loadEpoch
         let reservationGeneration = upcomingGeneration
         let reservationRoute = route
@@ -710,10 +717,19 @@ public final class ApoloEngine {
               finiteCancellation != nil, queue.current?.streamMode != .live,
               let libavHost else { return false }
         let epoch = loadEpoch
-        let acknowledged = await libavHost.retireFiniteSourceAndWait()
+        let retiringToken = finiteCancellation
+        finiteCancellation = nil
+        finiteRetirementCommandEpoch = epoch
+        let acknowledged = await libavHost.retireFiniteSourceAndWait(additionalCancellation: retiringToken)
+        if finiteRetirementCommandEpoch == epoch { finiteRetirementCommandEpoch = nil }
         guard epoch == loadEpoch else { return false }
         stop()
         return acknowledged
+    }
+
+    func finiteOwnerReleasedForAcceptance() async -> Bool {
+        guard let libavHost else { return false }
+        return await libavHost.finiteOwnerReleasedForAcceptance()
     }
 
     func setFiniteCommitObserver(_ observer: (@Sendable (CMSampleBuffer, UInt64) -> Void)?) {
