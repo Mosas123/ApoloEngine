@@ -90,6 +90,109 @@ struct FinitePublicationStamp: Sendable {
     var isCurrent: Bool { lifetime.isCurrent(token) }
 }
 
+// G2.2: recover #304–314's independent replay worker without replacing the
+// current finite host owner. First increment returns only a scoped PCM parcel;
+// a live decoder/file lease must be integrated separately before host adoption.
+final class FiniteReplayPreparation: @unchecked Sendable {
+    final class Parcel: @unchecked Sendable {
+        private let lock = NSLock()
+        private var first: CMSampleBuffer?
+        let boundary: Int64
+        let rate: Int32
+
+        fileprivate init(first: CMSampleBuffer, boundary: Int64, rate: Int32) {
+            self.first = first
+            self.boundary = boundary
+            self.rate = rate
+        }
+
+        // A stale parcel is consumed and discarded, never published.
+        // The owner must still use its final PCM commit fence at enqueue.
+        func take(stamp: FinitePublicationStamp, expectedBoundary: Int64,
+                  expectedRate: Int32, deadline: DispatchTime) -> CMSampleBuffer? {
+            lock.lock()
+            let value = first
+            first = nil
+            lock.unlock()
+            guard boundary == expectedBoundary, rate == expectedRate,
+                  DispatchTime.now() < deadline, stamp.isCurrent else { return nil }
+            return value
+        }
+    }
+
+    private let queue = DispatchQueue(label: "com.apolo.engine.g22.prepare", qos: .userInitiated)
+    private let lock = NSLock()
+    private var busy = false
+
+    // One active preparation per worker; no unbounded pending queue.
+    // Deadline begins at submission, cancellation cooperative between FFmpeg calls.
+    @discardableResult
+    func prepare(
+        verified: FiniteSourceIdentity.IdentityObservation, rate: Int32,
+        boundary: Int64, cancellation: FiniteReadCancellation, deadline: DispatchTime,
+        completion: @escaping @Sendable (Parcel?) -> Void
+    ) -> Bool {
+        guard [44_100, 48_000].contains(rate), boundary >= 0, boundary <= 1_048_576,
+              !cancellation.isCancelled, DispatchTime.now() < deadline else { return false }
+        lock.lock()
+        guard !busy else { lock.unlock(); return false }
+        busy = true
+        lock.unlock()
+        let limit = min(deadline, DispatchTime.now() + 2)
+        queue.async {
+            let prepared = Self.replay(verified: verified, rate: rate, boundary: boundary,
+                                       cancellation: cancellation, deadline: limit)
+            self.lock.lock()
+            self.busy = false
+            self.lock.unlock()
+            completion(prepared)
+        }
+        return true
+    }
+
+    private static func replay(
+        verified: FiniteSourceIdentity.IdentityObservation, rate: Int32,
+        boundary: Int64, cancellation: FiniteReadCancellation, deadline: DispatchTime
+    ) -> Parcel? {
+        func allowed() -> Bool { !cancellation.isCancelled && DispatchTime.now() < deadline }
+        guard allowed() else { return nil }
+        do {
+            let prepared: Parcel? = try FiniteSourceIdentity.withVerifiedLocalFile(
+                verified, ext: "flac", cancellation: cancellation
+            ) { file in
+                guard allowed() else { return nil }
+                let fresh = AudioDecoder()
+                fresh.processingSettings = .flat
+                fresh.limiterEnabled = false
+                fresh.trackGainDB = 0
+                defer { fresh.close() }
+                let source = try OpenedSource.open(url: file)
+                defer { source.close() }
+                guard allowed(), source.info.audioTracks.first?.sampleRate == Int(rate),
+                      source.info.audioTracks.first?.channels == 2,
+                      source.info.audioTracks.first?.codec == "flac" else { return nil }
+                try fresh.adopt(source)
+                var replayed: Int64 = 0
+                // Reuse the exact-frame replay rule and 1024-read cap from #304.
+                for _ in 0..<1024 {
+                    guard allowed(), let buffer = try fresh.readNextBuffer(), allowed() else { return nil }
+                    let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
+                    let frames = Int64(CMSampleBufferGetNumSamples(buffer))
+                    guard frames > 0,
+                          CMTimeCompare(pts, CMTime(value: replayed, timescale: rate)) == 0 else { return nil }
+                    if replayed == boundary {
+                        return Parcel(first: buffer, boundary: boundary, rate: rate)
+                    }
+                    guard frames <= boundary - replayed else { return nil }
+                    replayed += frames
+                }
+                return nil
+            }
+            return allowed() ? prepared : nil
+        } catch { return nil }
+    }
+}
+
 /// libavcodec -> `AVSampleBufferAudioRenderer` playback host.
 ///
 /// The decoder and the renderer plumbing live on one serial queue; the public

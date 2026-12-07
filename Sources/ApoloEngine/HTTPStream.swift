@@ -487,7 +487,7 @@ final class HTTPStream: @unchecked Sendable {
         prefetched = nil
         cancellation.tracePhase("prefetch.beforeWait")
         let deadline = DispatchTime.now() + 5
-        let ready = (slot.result.speculativeWake?.wait(timeout: deadline)
+        let ready = (slot.result.speculativeWake?.wait(timeout: deadline, cancelled: { cancellation.isCancelled })
                      ?? slot.waiter.wait(timeout: deadline)) == .success
         cancellation.tracePhase("prefetch.afterWait")
         // The token owns Foundation cancellation when it retires the source.
@@ -706,29 +706,35 @@ private struct PrefetchedRange {
     let task: URLSessionDataTask
 }
 
-// Experimental #337 bounded-prefetch wake: a sticky, one-shot group shared
-// by completion and cancellation. Unlike a counting semaphore, repeated
-// notifications cannot accumulate credits. No network calls under its lock.
-private final class B06SpeculativeWake: @unchecked Sendable {
-    private let group = DispatchGroup()
+// Single-reader, sticky one-shot wake shared by completion and cancellation.
+// A pre-signal survives until the reader arrives; duplicate signals never
+// accumulate credits. No periodic wakeups or Foundation calls under the lock.
+final class B06SpeculativeWake: @unchecked Sendable {
+    private let semaphore = DispatchSemaphore(value: 0)
     private let lock = NSLock()
     private var signalled = false
-
-    init() { group.enter() }
-
-    // Balance the enter even when a never-started task is discarded.
-    deinit { signal() }
+    private var admitted = false
 
     func signal() {
         lock.lock()
         guard !signalled else { lock.unlock(); return }
         signalled = true
         lock.unlock()
-        group.leave()
+        semaphore.signal()
     }
 
-    func wait(timeout: DispatchTime) -> DispatchTimeoutResult {
-        group.wait(timeout: timeout)
+    // One promoted range, one reader, one wait. Cancellation remains
+    // authoritative in the caller even if completion won the signal race.
+    func wait(timeout: DispatchTime, cancelled: () -> Bool) -> DispatchTimeoutResult {
+        lock.lock()
+        guard !admitted else { lock.unlock(); return .timedOut }
+        admitted = true
+        let ready = signalled
+        lock.unlock()
+        if cancelled() { return .timedOut }
+        if ready { return .success }
+        let result = semaphore.wait(timeout: timeout)
+        return cancelled() ? .timedOut : result
     }
 }
 

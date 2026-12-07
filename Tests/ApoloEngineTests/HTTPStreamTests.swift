@@ -1817,6 +1817,24 @@ final class HTTPStreamTests: XCTestCase {
         print("G22_PREFETCH_400 exact=true requests=\(MockURLProtocol.requests(at: window))")
     }
 
+    func testOneShotSpeculativeWakeAdmissionAndCancellation() {
+        let early = B06SpeculativeWake()
+        early.signal()
+        early.signal()
+        XCTAssertTrue(early.wait(timeout: .now(), cancelled: { false }) == .success)
+        XCTAssertTrue(early.wait(timeout: .now(), cancelled: { false }) == .timedOut)
+
+        let cancelled = B06SpeculativeWake()
+        cancelled.signal()
+        XCTAssertTrue(cancelled.wait(timeout: .now(), cancelled: { true }) == .timedOut)
+
+        let expired = B06SpeculativeWake()
+        XCTAssertTrue(expired.wait(timeout: .now(), cancelled: { false }) == .timedOut)
+        expired.signal()
+        XCTAssertTrue(expired.wait(timeout: .now(), cancelled: { false }) == .timedOut)
+        print("G22_ONE_SHOT_WAKE admission=true duplicate=true cancellation=true timeout=true")
+    }
+
     func testIntegratedPrefetchCancellationWakesDemand() async {
         await exerciseIntegratedPrefetchCancellation(bounded: false)
     }
@@ -1831,6 +1849,14 @@ final class HTTPStreamTests: XCTestCase {
         defer { token.cancel(); CancellationURLProtocol.remove(gate) }
         let stream = HTTPStream(url: url, headers: [:], configuration: makeCancellationConfiguration(), cancellation: token)
         let reader = DispatchQueue(label: "g22.prefetch-reader", qos: .userInitiated)
+        let plain = CancellationWakeControl()
+        let sticky = CancellationWakeControl(sticky: true)
+        DispatchQueue(label: "g22.control.semaphore", qos: .userInitiated).async { plain.run() }
+        DispatchQueue(label: "g22.control.sticky", qos: .userInitiated).async { sticky.run() }
+        defer { plain.signal(); sticky.signal() }
+        guard await Self.awaitCancellationGate(seconds: 5, ready: { plain.isReady() && sticky.isReady() }) else {
+            XCTFail("Paired wake controls not ready"); return
+        }
         reader.async {
             gate.trace("worker.enter")
             var first = [UInt8](repeating: 0, count: 1 << 20)
@@ -1848,6 +1874,20 @@ final class HTTPStreamTests: XCTestCase {
             token.cancel()
             _ = await Self.awaitCancellationGate(seconds: 5, ready: { gate.result() != nil })
             XCTFail("Speculative waiter not registered"); return
+        }
+        let controlCommand = DispatchTime.now().uptimeNanoseconds
+        plain.signal()
+        sticky.signal()
+        let controlSignalReturned = DispatchTime.now().uptimeNanoseconds
+        defer {
+            for (name, control) in [("semaphore", plain), ("sticky", sticky)] {
+                if let observation = control.result() {
+                    let ms = Double(observation.returned - min(controlCommand, observation.returned)) / 1e6
+                    print("G22_PAIRED_WAKE bounded=\(bounded) kind=\(name) ms=\(ms) beforeWait=\(observation.beforeWait) command=\(controlCommand) signalReturned=\(controlSignalReturned) returned=\(observation.returned) signalled=\(observation.signalled)")
+                } else {
+                    print("G22_PAIRED_WAKE bounded=\(bounded) kind=\(name) censored=true command=\(controlCommand) signalReturned=\(controlSignalReturned)")
+                }
+            }
         }
         let command = DispatchTime.now().uptimeNanoseconds
         gate.trace("test.command", ns: command)
@@ -2129,6 +2169,89 @@ final class HTTPStreamTests: XCTestCase {
         print("G22_VERIFIED_HANDOFF_CLEANUP thrown=true cancelled=true retiredBody=false")
     }
 
+    func testIntegratedWorkerReplayExactFrontierAndOneShot() async throws {
+        let original = makeRecoveryFLAC(rate: 48_000, blocks: 160)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-worker.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let reference = try decodeIntegratedHandoffPCM(url)
+        MockURLProtocol.resetFailures()
+        let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+        XCTAssertEqual(verified.verdict, .match)
+        MockURLProtocol.resetFailures()
+        MockURLProtocol.configureFailure(offset: 0, remaining: 5, status: 400)
+        let worker = FiniteReplayPreparation()
+        let lifetime = FiniteSuccessorLifetime(initial: token)
+        let stamp = FinitePublicationStamp(lifetime: lifetime, token: token)
+        let boundary: Int64 = 520_192
+        let deadline = DispatchTime.now() + 2
+        let parcel: FiniteReplayPreparation.Parcel? = await withCheckedContinuation { continuation in
+            let started = worker.prepare(verified: verified, rate: 48_000,
+                boundary: boundary, cancellation: token, deadline: deadline) {
+                    continuation.resume(returning: $0)
+                }
+            if !started { continuation.resume(returning: nil) }
+        }
+        let prepared = try XCTUnwrap(parcel)
+        let buffer = try XCTUnwrap(prepared.take(stamp: stamp, expectedBoundary: boundary,
+                                                  expectedRate: 48_000, deadline: deadline))
+        let frames = CMSampleBufferGetNumSamples(buffer)
+        XCTAssertEqual(frames, 4096)
+        XCTAssertEqual(CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(buffer),
+                                    CMTime(value: boundary, timescale: 48_000)), 0)
+        let bytes = try XCTUnwrap(FiniteAcceptanceCapture.bytes(buffer))
+        let start = Int(boundary) * 8
+        XCTAssertEqual(bytes, reference.bytes.subdata(in: start..<(start + frames * 8)))
+        XCTAssertNil(prepared.take(stamp: stamp, expectedBoundary: boundary,
+                                   expectedRate: 48_000, deadline: deadline))
+        XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+        print("G22_WORKER_REPLAY boundary=\(boundary) frames=\(frames) bytes=\(bytes.count) exact=true oneShot=true requests=0")
+    }
+
+    func testIntegratedWorkerReplayRejectsRetiredAndUnaligned() async throws {
+        let original = makeRecoveryFLAC(rate: 44_100, blocks: 4)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-worker-control.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+        XCTAssertEqual(verified.verdict, .match)
+        MockURLProtocol.resetFailures()
+        let worker = FiniteReplayPreparation()
+        let lifetime = FiniteSuccessorLifetime(initial: token)
+        let stamp = FinitePublicationStamp(lifetime: lifetime, token: token)
+        let deadline = DispatchTime.now() + 2
+        let unaligned: FiniteReplayPreparation.Parcel? = await withCheckedContinuation { continuation in
+            if !worker.prepare(verified: verified, rate: 44_100, boundary: 1,
+                               cancellation: token, deadline: deadline,
+                               completion: { continuation.resume(returning: $0) }) {
+                continuation.resume(returning: nil)
+            }
+        }
+        XCTAssertNil(unaligned)
+        let secondDeadline = DispatchTime.now() + 2
+        let parcel: FiniteReplayPreparation.Parcel? = await withCheckedContinuation { continuation in
+            if !worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
+                               cancellation: token, deadline: secondDeadline,
+                               completion: { continuation.resume(returning: $0) }) {
+                continuation.resume(returning: nil)
+            }
+        }
+        let prepared = try XCTUnwrap(parcel)
+        lifetime.invalidate()
+        XCTAssertNil(prepared.take(stamp: stamp, expectedBoundary: 4096,
+                                   expectedRate: 44_100, deadline: secondDeadline))
+        XCTAssertFalse(worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
+                                      cancellation: token, deadline: secondDeadline) { _ in })
+        XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+        print("G22_WORKER_REJECT unaligned=true retired=true requests=0")
+    }
+
     private func makeConfiguration() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [MockURLProtocol.self]
@@ -2231,6 +2354,8 @@ private final class CancellationURLProtocol: URLProtocol {
 private final class CancellationWakeControl: @unchecked Sendable {
     private let lock = NSLock()
     private let waiter = DispatchSemaphore(value: 0)
+    private let stickyWake: B06SpeculativeWake?
+    init(sticky: Bool = false) { stickyWake = sticky ? B06SpeculativeWake() : nil }
     private var beforeWait: UInt64?
     private var observation: (beforeWait: UInt64, returned: UInt64, signalled: Bool)?
 
@@ -2239,14 +2364,17 @@ private final class CancellationWakeControl: @unchecked Sendable {
         lock.lock()
         beforeWait = entered
         lock.unlock()
-        let signalled = waiter.wait(timeout: .now() + 15) == .success
+        let deadline = DispatchTime.now() + 15
+        let signalled = (stickyWake?.wait(timeout: deadline, cancelled: { false }) ?? waiter.wait(timeout: deadline)) == .success
         let returned = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         observation = (entered, returned, signalled)
         lock.unlock()
     }
 
-    func signal() { waiter.signal() }
+    func signal() {
+        if let stickyWake { stickyWake.signal() } else { waiter.signal() }
+    }
 
     func isReady() -> Bool {
         lock.lock()

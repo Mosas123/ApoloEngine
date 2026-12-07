@@ -116,9 +116,41 @@ jobs:
           verified = set(subprocess.check_output(["git","diff","--name-only",accepted_bounded,accepted_verified],text=True).splitlines())
           assert verified == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, verified
           print("G22_VERIFIED_SNAPSHOT_SCOPE_PASS")
-          handoff = set(subprocess.check_output(["git","diff","--name-only",accepted_verified,"HEAD"],text=True).splitlines())
+          accepted_handoff = "4bcc60e264e2b0fff0e73cf4f8aca120f050df58"
+          subprocess.check_call(["git","merge-base","--is-ancestor",accepted_handoff,"HEAD"])
+          handoff = set(subprocess.check_output(["git","diff","--name-only",accepted_verified,accepted_handoff],text=True).splitlines())
           assert handoff == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, handoff
           print("G22_VERIFIED_HANDOFF_SCOPE_PASS")
+          replay_candidate = "1ea0ae6f07a75522b22755c10009fbbf84376fb8"
+          subprocess.check_call(["git","merge-base","--is-ancestor",replay_candidate,"HEAD"])
+          replay = set(subprocess.check_output(["git","diff","--name-only",accepted_handoff,replay_candidate],text=True).splitlines())
+          assert replay == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, replay
+          print("G22_WORKER_REPLAY_SCOPE_PASS")
+          wake_candidate = "547672e2b4c6f5a7baa29d8aad23b7979673e2eb"
+          subprocess.check_call(["git","merge-base","--is-ancestor",wake_candidate,"HEAD"])
+          wake_fix = set(subprocess.check_output(["git","diff","--name-only",replay_candidate,wake_candidate],text=True).splitlines())
+          assert wake_fix == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift"}, wake_fix
+          print("G22_WAKE_PREDICATE_SCOPE_PASS")
+          paired_candidate = "3012020439f8132feb2867e783c927eb417aed73"
+          paired = set(subprocess.check_output(["git","diff","--name-only",wake_candidate,paired_candidate],text=True).splitlines())
+          assert paired == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, paired
+          old_http = subprocess.check_output(["git","show",wake_candidate+":Sources/ApoloEngine/HTTPStream.swift"],text=True)
+          assert subprocess.check_output(["git","show",paired_candidate+":Sources/ApoloEngine/HTTPStream.swift"],text=True) == old_http.replace("private final class B06SpeculativeWake: @unchecked Sendable {","// Internal only to permit a paired test of the exact wake primitive.\nfinal class B06SpeculativeWake: @unchecked Sendable {"), "runtime delta not permitted"
+          print("G22_PAIRED_WAKE_SCOPE_PASS")
+          serial_base = "3012020439f8132feb2867e783c927eb417aed73"
+          subprocess.check_call(["git","merge-base","--is-ancestor",serial_base,"HEAD"])
+          serial_candidate = "98471c28f275e3a490a765d3340cda7fb45061e9"
+          subprocess.check_call(["git","merge-base","--is-ancestor",serial_candidate,"HEAD"])
+          serial_delta = set(subprocess.check_output(["git","diff","--name-only",serial_base,serial_candidate],text=True).splitlines())
+          assert serial_delta == {".github/workflows/ci.yml"}, serial_delta
+          print("G22_SERIAL_CI_ONLY_SCOPE_PASS")
+          one_shot = set(subprocess.check_output(["git","diff","--name-only",serial_candidate,"HEAD"],text=True).splitlines())
+          assert one_shot == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, one_shot
+          old_source = subprocess.check_output(["git","show",serial_candidate+":Sources/ApoloEngine/HTTPStream.swift"],text=True)
+          new_source = Path("Sources/ApoloEngine/HTTPStream.swift").read_text()
+          assert old_source.split("// Experimental #337",1)[0] == new_source.split("// Single-reader, sticky one-shot wake",1)[0]
+          assert old_source.split("// Adapted from #252/#257",1)[1] == new_source.split("// Adapted from #252/#257",1)[1]
+          print("G22_ONE_SHOT_SCOPE_PASS")
           engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
           native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
           e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]
@@ -195,7 +227,8 @@ jobs:
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
           echo "Testing on: $NAME"
 
-      - name: Test
+      - name: Focused cancellation serial
+        id: focused
         run: |
           set -o pipefail
           xcodebuild test \
@@ -204,6 +237,31 @@ jobs:
             -derivedDataPath .build/DerivedData \
             -clonedSourcePackagesDirPath "$RUNNER_TEMP/a2-full-packages" \
             -disableAutomaticPackageResolution \
+            -parallel-testing-enabled NO \
+            -resultBundlePath "$RUNNER_TEMP/g22-focused-serial.xcresult" \
+            -only-testing:ApoloEngineTests/HTTPStreamTests/testOneShotSpeculativeWakeAdmissionAndCancellation \
+            -only-testing:ApoloEngineTests/HTTPStreamTests/testBoundedReceivePrefetchCancellationWakesDemand \
+            -only-testing:ApoloEngineTests/HTTPStreamTests/testIntegratedPrefetchCancellationWakesDemand \
+            -only-testing:ApoloEngineTests/HTTPStreamTests/testFiniteCancellationDuringBlockedRange \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 120 \
+            -maximum-test-execution-time-allowance 300
+
+      - name: Full suite serial
+        if: ${{ !cancelled() && steps.focused.outcome != 'skipped' }}
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -scheme ApoloEngine \
+            -destination "platform=iOS Simulator,name=${{ steps.sim.outputs.name }}" \
+            -derivedDataPath .build/DerivedData \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/a2-full-packages" \
+            -disableAutomaticPackageResolution \
+            -parallel-testing-enabled NO \
+            -resultBundlePath "$RUNNER_TEMP/g22-full-serial.xcresult" \
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=YES \
             CODE_SIGNING_ALLOWED=NO \
