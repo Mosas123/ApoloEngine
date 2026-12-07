@@ -1160,6 +1160,128 @@ final class HTTPStreamTests: XCTestCase {
         print("G21C6_MODEL_OVERLAP requestNs=\(requestNs) admittedCallAfterRequest=true ackBeforeDrain=\(acknowledgedBeforeRelease) ackAfterFlush=\(model.isAcknowledged) lateAdmissionRejected=\(laterAdmission == nil)")
     }
 
+    @MainActor
+    func testFiniteStopAroundPCMCommitReportsRetirement() async throws {
+        try await exercisePCMRetirement(replace: false)
+    }
+
+    @MainActor
+    func testFiniteReplaceAroundPCMCommitReportsRetirement() async throws {
+        try await exercisePCMRetirement(replace: true)
+    }
+
+    // Real public API and real renderer; the prepared event only schedules
+    // an independent MainActor command. No injected wait inside the gate.
+    // Classify observed overlap rather than claiming deterministic contention.
+    @MainActor
+    private func exercisePCMRetirement(replace: Bool) async throws {
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = makeWAV(sampleRate: 48000, seconds: 2)
+        let engine = ApoloEngine(managesSystemMediaControls: false, managesAudioSession: false)
+        engine.finiteHTTPConfiguration = makeConfiguration()
+        let events = DiagnosticEvents()
+        let epoch = engine.loadEpoch &+ 1
+        let original = URL(string: "https://mock.local/g21c7-old-\(UUID().uuidString).flac")!
+        let replacement = URL(string: "https://mock.local/g21c7-new-\(UUID().uuidString).flac")!
+        let prepared = "renderer.finitePCMPrepared epoch=\(epoch)"
+        engine.setDiagnosticHandler { [weak engine] event in
+            events.append(event)
+            guard event == prepared, events.claimOnce() else { return }
+            let scheduled = DispatchTime.now().uptimeNanoseconds
+            events.append("g21c7.scheduled ns=\(scheduled)")
+            DispatchQueue.global(qos: .userInitiated).async {
+                events.append("g21c7.control ns=\(DispatchTime.now().uptimeNanoseconds)")
+            }
+            Task { @MainActor [weak engine] in
+                guard let engine else { return }
+                events.append("g21c7.commandBegin ns=\(DispatchTime.now().uptimeNanoseconds)")
+                do {
+                    if replace {
+                        try await engine.load(url: replacement, sourceMIMEType: "audio/flac")
+                    } else {
+                        engine.stop()
+                    }
+                    events.append("g21c7.commandEnd ns=\(DispatchTime.now().uptimeNanoseconds)")
+                } catch {
+                    events.append("g21c7.commandFailed")
+                }
+            }
+        }
+        defer { engine.setDiagnosticHandler(nil); engine.stop() }
+        try await engine.load(url: original, sourceMIMEType: "audio/flac")
+        let newEpoch = epoch &+ 1
+        guard await Self.awaitCancellationGate(seconds: 15, ready: {
+            let rows = events.snapshot()
+            return rows.contains { $0.hasPrefix("g21c7.commandEnd ") || $0 == "g21c7.commandFailed" }
+                && rows.contains { $0.hasPrefix("renderer.finiteReset epoch=\(epoch) ") }
+                && rows.contains { $0.hasPrefix("g21c7.control ") }
+                && (!replace || rows.contains { $0.hasPrefix("renderer.firstPCM epoch=\(newEpoch) ") })
+        }) else {
+            XCTFail("Missing public retirement evidence: \(events.snapshot())")
+            return
+        }
+        let rows = events.snapshot()
+        XCTAssertFalse(rows.contains("g21c7.commandFailed"))
+        XCTAssertEqual(engine.loadEpoch, newEpoch)
+        if replace {
+            XCTAssertEqual(engine.currentTrack?.url, replacement)
+        } else {
+            XCTAssertNil(engine.currentTrack)
+            XCTAssertEqual(engine.state, .idle)
+        }
+        func fields(_ prefix: String) throws -> [String: UInt64] {
+            let row = try XCTUnwrap(rows.first { $0.hasPrefix(prefix) }, "Missing \(prefix)")
+            var values: [String: UInt64] = [:]
+            for field in row.split(separator: " ") {
+                let pair = field.split(separator: "=", maxSplits: 1)
+                if pair.count == 2, let value = UInt64(pair[1]) { values[String(pair[0])] = value }
+            }
+            return values
+        }
+        let scheduled = try XCTUnwrap(fields("g21c7.scheduled ")["ns"])
+        let begin = try XCTUnwrap(fields("g21c7.commandBegin ")["ns"])
+        let end = try XCTUnwrap(fields("g21c7.commandEnd ")["ns"])
+        let control = try XCTUnwrap(fields("g21c7.control ")["ns"])
+        let invalidation = try fields("renderer.finiteInvalidation epoch=\(epoch) ")
+        let invalidBegin = try XCTUnwrap(invalidation["beginNs"])
+        let invalidEnd = try XCTUnwrap(invalidation["endNs"])
+        let reset = try fields("renderer.finiteReset epoch=\(epoch) ")
+        let resetBegin = try XCTUnwrap(reset["beginNs"])
+        let flush = try XCTUnwrap(reset["flushReturnedNs"])
+        let close = try XCTUnwrap(reset["closeReturnedNs"])
+        let resetEnd = try XCTUnwrap(reset["endNs"])
+        guard scheduled <= begin, scheduled <= control, begin <= invalidBegin,
+              invalidBegin <= invalidEnd, invalidEnd <= end,
+              invalidEnd <= resetBegin, resetBegin <= flush,
+              flush <= close, close <= resetEnd else {
+            XCTFail("Nonmonotonic retirement timestamps: \(rows)")
+            return
+        }
+        XCTAssertEqual(reset["hadDecoder"], 1)
+        let windows = rows.filter { $0.hasPrefix("renderer.finiteCommitWindow epoch=\(epoch) ") }
+        XCTAssertLessThanOrEqual(windows.count, 1)
+        var overlap = "notAdmitted"
+        if !windows.isEmpty {
+            let window = try fields("renderer.finiteCommitWindow epoch=\(epoch) ")
+            let acquired = try XCTUnwrap(window["acquiredNs"])
+            let committed = try XCTUnwrap(window["committedNs"])
+            let released = try XCTUnwrap(window["releasedNs"])
+            XCTAssertLessThanOrEqual(acquired, committed)
+            XCTAssertLessThanOrEqual(committed, released)
+            // A diagnostic may be delivered late; compare actual clock
+            // boundaries, not append ordering. Released timestamp may be
+            // delayed after unlock, so committed is the conservative bound.
+            XCTAssertLessThanOrEqual(committed, invalidEnd)
+            overlap = invalidBegin < acquired ? "cancelStartedBeforeAdmission"
+                : (invalidBegin < committed ? "insideCommitWindow" : "afterCommitWindow")
+            print("G21C7_PCM_WINDOW replace=\(replace) epoch=\(epoch) acquiredNs=\(acquired) committedNs=\(committed) releasedNs=\(released)")
+        } else {
+            XCTAssertTrue(rows.contains("renderer.finitePCMRejected epoch=\(epoch)"))
+        }
+        XCTAssertFalse(rows.contains { $0.hasPrefix("renderer.decodeFailure epoch=\(epoch) ") })
+        print("G21C7_RETIRE replace=\(replace) epoch=\(epoch) overlap=\(overlap) scheduledNs=\(scheduled) commandBeginNs=\(begin) commandEndNs=\(end) invalidBeginNs=\(invalidBegin) invalidEndNs=\(invalidEnd) resetBeginNs=\(resetBegin) flushReturnedNs=\(flush) closeReturnedNs=\(close) resetEndNs=\(resetEnd) controlNs=\(control) dispatchNs=\(begin - scheduled) commandElapsedNs=\(end - begin) invalidateNs=\(invalidEnd - invalidBegin) resetNs=\(resetEnd - resetBegin) controlDispatchNs=\(control - scheduled)")
+    }
+
     // Export only sanitized, immutable snapshots from the test coordinator.
     // The renderer callback never prints or performs I/O under the token lock.
     private func reportFiniteCommitTiming(
@@ -1441,6 +1563,15 @@ private final class FiniteRetirementModel: @unchecked Sendable {
 private final class DiagnosticEvents: @unchecked Sendable {
     private let lock = NSLock()
     private var events: [String] = []
+    private var claimed = false
+
+    func claimOnce() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !claimed else { return false }
+        claimed = true
+        return true
+    }
 
     func append(_ event: String) {
         lock.lock()

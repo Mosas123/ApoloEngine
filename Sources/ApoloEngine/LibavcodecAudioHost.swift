@@ -328,7 +328,16 @@ final class LibavcodecAudioHost: @unchecked Sendable {
 
     // Called synchronously by the engine before probing a replacement.
     // A blocked successor is reachable even while the owner queue is busy.
-    func invalidateFiniteSources() { installLifetime(nil) }
+    func invalidateFiniteSources() {
+        let measured = submittedSnapshot() != nil
+        let epoch = measured ? currentPlaybackEpoch : 0
+        let begin = measured ? DispatchTime.now().uptimeNanoseconds : 0
+        installLifetime(nil)
+        if measured {
+            let end = DispatchTime.now().uptimeNanoseconds
+            diagnostics.emit("renderer.finiteInvalidation epoch=\(epoch) beginNs=\(begin) endNs=\(end)")
+        }
+    }
 
     private func acceptsControl(lifetime: FiniteSuccessorLifetime?) -> Bool {
         finiteLifetime === lifetime && finiteCancellation?.isCancelled != true
@@ -770,6 +779,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         let committed = measured ? DispatchTime.now().uptimeNanoseconds : 0
         token.endActive()
         if measured {
+            let released = DispatchTime.now().uptimeNanoseconds
+            diagnostics.emit("renderer.finiteCommitWindow epoch=\(epoch) acquiredNs=\(acquired) committedNs=\(committed) releasedNs=\(released)")
             diagnostics.emit("renderer.finiteCommitTiming epoch=\(epoch) waitNs=\(acquired - beforeCommit) holdNs=\(committed - acquired)"
                 + " rateNs=\(rateNs) enqueueNs=\(afterEnqueue - beforeEnqueue)"
                 + " first=\(first ? 1 : 0) successor=\(successorFirst ? 1 : 0)")
@@ -849,13 +860,19 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     }
 
     private func reset() {
+        let measured = finiteCancellation != nil
+        let epoch = measured ? currentPlaybackEpoch : 0
+        let hadDecoder = decoder != nil
+        let begin = measured ? DispatchTime.now().uptimeNanoseconds : 0
         isLive = false
         requesting = false
         renderer.stopRequestingMediaData()
         renderer.flush()
+        let flushed = measured ? DispatchTime.now().uptimeNanoseconds : 0
         synchronizer.setRate(0, time: .zero)
         decoder?.close()
         decoder = nil
+        let closed = measured ? DispatchTime.now().uptimeNanoseconds : 0
         finiteCancellation = nil
         finiteLifetime = nil
         awaitingSuccessorPCM = false
@@ -868,6 +885,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         timelineEnd = 0
         setTrackStart(0)
         finishToken &+= 1
+        if measured {
+            let end = DispatchTime.now().uptimeNanoseconds
+            diagnostics.emit("renderer.finiteReset epoch=\(epoch) beginNs=\(begin) flushReturnedNs=\(flushed) closeReturnedNs=\(closed) endNs=\(end) hadDecoder=\(hadDecoder ? 1 : 0)")
+        }
     }
 
     private static func endSeconds(of buffer: CMSampleBuffer) -> TimeInterval {
