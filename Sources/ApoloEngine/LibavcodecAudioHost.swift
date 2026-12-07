@@ -114,6 +114,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private var finiteCancellation: FiniteReadCancellation?
     private var finiteLifetime: FiniteSuccessorLifetime?
     private var finiteConfiguration: URLSessionConfiguration = .default
+    private var awaitingSuccessorPCM = false
     private var timeObserver: Any?
     private var automaticFlushObserver: NSObjectProtocol?
     // A route flush can leave the timebase playing without any enqueued PCM.
@@ -704,6 +705,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     // No network, decoder close, diagnostics or client callback under lock.
     private func enqueueFiniteDecoded(_ buffer: CMSampleBuffer, token: FiniteReadCancellation) {
         let first = !started
+        let successorFirst = awaitingSuccessorPCM
         let epoch = currentPlaybackEpoch
         let end = Self.endSeconds(of: buffer)
         let start = CMSampleBufferGetPresentationTimeStamp(buffer)
@@ -735,8 +737,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         }
         timelineEnd = max(timelineEnd, end)
         renderer.enqueue(buffer)
+        awaitingSuccessorPCM = false
         token.endActive()
         if let firstEvent { diagnostics.emit(firstEvent) }
+        if successorFirst { diagnostics.emit("renderer.finiteSuccessorFirstPCM epoch=\(epoch)") }
     }
 
     func enqueueNext(_ track: ApoloTrack) {
@@ -799,6 +803,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             self.finishToken &+= 1
             let stamp = FinitePublicationStamp(lifetime: lifetime, token: reservation)
             self.setPublicationStamp(stamp)
+            self.awaitingSuccessorPCM = true
             guard stamp.isCurrent else { return false }
             diagnostics.emit("renderer.finiteSuccessorCommitted epoch=\(currentPlaybackEpoch)")
             if stamp.isCurrent { onTrackChange(track, currentPlaybackEpoch, stamp) }
@@ -818,6 +823,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         decoder = nil
         finiteCancellation = nil
         finiteLifetime = nil
+        awaitingSuccessorPCM = false
         setPublicationStamp(nil)
         started = false
         wantsToPlay = false
