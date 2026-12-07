@@ -218,6 +218,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     /// flush stranded buffers, and ask for fresh PCM. Do not restart at zero.
     private func handleAutomaticFlush(observedEpoch: UInt64) {
         guard observedEpoch == currentPlaybackEpoch,
+              finiteCancellation?.isCancelled != true,
+              publicationSnapshot().stamp?.isCurrent != false,
               !isLive, decoder != nil, started else { return }
 
         let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
@@ -248,7 +250,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
 
     @discardableResult
     private func reprimeAtCurrentClock(reason: String) -> Bool {
-        guard !isLive, let decoder,
+        let lifetime = finiteLifetime
+        guard acceptsControl(lifetime: lifetime), !isLive, let decoder,
               let relative = RendererRouteRecoveryPolicy.recoveryPosition(
                   clock: synchronizer.currentTime().seconds,
                   trackStart: currentTrackStart
@@ -259,6 +262,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         requesting = false
         do {
             try decoder.seek(to: relative)
+            guard acceptsControl(lifetime: lifetime) else { return false }
             // Apple recommends an explicit flush on the enqueue queue after
             // an automatic flush to discard any stranded future samples.
             renderer.flush()
@@ -279,6 +283,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             startRequesting()
             return true
         } catch {
+            guard acceptsControl(lifetime: lifetime) else { return false }
             awaitingManualRouteRecovery = false
             diagnostics.emit(
                 "renderer.routeRecovery failed reason=\(reason) "
@@ -324,6 +329,11 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     // Called synchronously by the engine before probing a replacement.
     // A blocked successor is reachable even while the owner queue is busy.
     func invalidateFiniteSources() { installLifetime(nil) }
+
+    private func acceptsControl(lifetime: FiniteSuccessorLifetime?) -> Bool {
+        finiteLifetime === lifetime && finiteCancellation?.isCancelled != true
+            && publicationSnapshot().stamp?.isCurrent != false
+    }
 
     private func setPlaybackEpoch(_ epoch: UInt64) {
         epochLock.lock()
@@ -441,8 +451,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     }
 
     func play() {
+        let lifetime = submittedSnapshot()
         queue.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.acceptsControl(lifetime: lifetime) else { return }
             self.wantsToPlay = true
             if self.awaitingManualRouteRecovery {
                 guard self.reprimeAtCurrentClock(reason: "manualPlay") else {
@@ -457,8 +468,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     }
 
     func pause() {
+        let lifetime = submittedSnapshot()
         queue.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.acceptsControl(lifetime: lifetime) else { return }
             self.wantsToPlay = false
             if self.started {
                 self.synchronizer.setRate(0, time: self.synchronizer.currentTime())
@@ -468,12 +480,20 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     }
 
     func seek(to seconds: TimeInterval) {
+        let lifetime = submittedSnapshot()
+        let observed = publicationSnapshot().stamp
+        // During initial load there may not yet be a published stamp. The
+        // submitted lifetime still identifies that queued source. Once a
+        // stamp exists, a relative seek belongs to that exact track.
+        let stamp = observed?.lifetime === lifetime ? observed : nil
         queue.async { [weak self] in
-            guard let self, let decoder = self.decoder else { return }
+            guard let self, self.acceptsControl(lifetime: lifetime),
+                  stamp?.isCurrent != false, let decoder = self.decoder else { return }
             do {
                 let relativeTarget = max(0, seconds)
                 let target = self.currentTrackStart + relativeTarget
                 try decoder.seek(to: relativeTarget)
+                guard self.acceptsControl(lifetime: lifetime), stamp?.isCurrent != false else { return }
                 self.awaitingManualRouteRecovery = false
                 // Never run the synchronizer across an empty flushed renderer:
                 // the old code resumed rate=1 here, before the first new PCM.
@@ -496,6 +516,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 // paused; setRate(0) keeps it silent until Play.
                 self.startRequesting()
             } catch {
+                guard self.acceptsControl(lifetime: lifetime), stamp?.isCurrent != false else { return }
                 self.publish(.failed("Seek failed"))
             }
         }
@@ -725,11 +746,14 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             // below, rather than the earlier cooperative check, decides.
             diagnostics.emit("renderer.finitePCMPrepared epoch=\(epoch)")
         }
+        let measured = first || successorFirst
+        let beforeCommit = measured ? DispatchTime.now().uptimeNanoseconds : 0
         guard finiteCancellation === token, token.beginActive() else {
             diagnostics.emit("renderer.finitePCMRejected epoch=\(epoch)")
             _ = stopCancelledFiniteRead()
             return
         }
+        let acquired = measured ? DispatchTime.now().uptimeNanoseconds : 0
         if first {
             started = true
             lastPCMRouteWasExternal = external
@@ -738,7 +762,11 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         timelineEnd = max(timelineEnd, end)
         renderer.enqueue(buffer)
         awaitingSuccessorPCM = false
+        let committed = measured ? DispatchTime.now().uptimeNanoseconds : 0
         token.endActive()
+        if measured {
+            diagnostics.emit("renderer.finiteCommitTiming epoch=\(epoch) waitNs=\(acquired - beforeCommit) holdNs=\(committed - acquired)")
+        }
         if let firstEvent { diagnostics.emit(firstEvent) }
         if successorFirst { diagnostics.emit("renderer.finiteSuccessorFirstPCM epoch=\(epoch)") }
     }
