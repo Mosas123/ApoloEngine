@@ -1822,6 +1822,7 @@ final class HTTPStreamTests: XCTestCase {
 
     private func exerciseIntegratedPrefetchCancellation(bounded: Bool) async {
         let gate = CancellationReadGate()
+        defer { print("G22_PREFETCH_PHASE_TRACE bounded=\(bounded) " + gate.traceReport()) }
         let token = FiniteReadCancellation(prefetchEnabled: true, boundedReceiveEnabled: bounded,
                                            trace: { phase, ns in gate.trace(phase, ns: ns) })
         let url = URL(string: "https://cancel.local/prefetch")!
@@ -1830,12 +1831,15 @@ final class HTTPStreamTests: XCTestCase {
         let stream = HTTPStream(url: url, headers: [:], configuration: makeCancellationConfiguration(), cancellation: token)
         let reader = DispatchQueue(label: "g22.prefetch-reader", qos: .userInitiated)
         reader.async {
+            gate.trace("worker.enter")
             var first = [UInt8](repeating: 0, count: 1 << 20)
             let n = first.withUnsafeMutableBufferPointer { stream.read(into: $0.baseAddress!, count: $0.count) }
             gate.trace(n == (1 << 20) ? "prefetch.firstWindowExact" : "prefetch.firstWindowFailed")
             var next = [UInt8](repeating: 0xee, count: 4)
             let count = next.withUnsafeMutableBufferPointer { stream.read(into: $0.baseAddress!, count: $0.count) }
-            gate.record(count: count, bytes: next, error: stream.hasError, returned: DispatchTime.now().uptimeNanoseconds)
+            let returned = DispatchTime.now().uptimeNanoseconds
+            gate.trace("worker.readReturned", ns: returned)
+            gate.record(count: count, bytes: next, error: stream.hasError, returned: returned)
         }
         guard await Self.awaitCancellationGate(seconds: 5, ready: {
             gate.requests() == 1 && gate.traceReport().contains("prefetch.beforeWait=")
@@ -1845,18 +1849,23 @@ final class HTTPStreamTests: XCTestCase {
             XCTFail("Speculative waiter not registered"); return
         }
         let command = DispatchTime.now().uptimeNanoseconds
+        gate.trace("test.command", ns: command)
         token.cancel()
+        let cancelReturned = DispatchTime.now().uptimeNanoseconds
+        gate.trace("test.cancelReturned", ns: cancelReturned)
         guard await Self.awaitCancellationGate(seconds: 5, ready: { gate.result() != nil }),
               let result = gate.result() else { XCTFail("Speculative waiter not released"); return }
         let ms = Double(result.returned - min(command, result.returned)) / 1e6
         XCTAssertLessThanOrEqual(ms, 1000)
+        let cancelMs = Double(cancelReturned - command) / 1e6
+        XCTAssertLessThanOrEqual(cancelMs, 1000)
         XCTAssertGreaterThanOrEqual(result.returned, command)
         XCTAssertEqual(result.count, 0)
         XCTAssertEqual(result.bytes, [0xee, 0xee, 0xee, 0xee])
         XCTAssertTrue(result.error)
         XCTAssertEqual(gate.requests(), 1)
         XCTAssertTrue(gate.traceReport().contains("prefetch.firstWindowExact="))
-        print("G22_PREFETCH_CANCEL readMs=\(ms) speculativeRequests=\(gate.requests())")
+        print("G22_PREFETCH_CANCEL readMs=\(ms) speculativeRequests=\(gate.requests()) bounded=\(bounded) cancelMs=\(cancelMs)")
     }
 
     // Reuse #257/#258's 8 MiB+137 fixture and 12 MiB shared budget.
