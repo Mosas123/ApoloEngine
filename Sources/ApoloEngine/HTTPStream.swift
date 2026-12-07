@@ -709,7 +709,8 @@ private struct PrefetchedRange {
 // Experimental #337 bounded-prefetch wake: a sticky, one-shot group shared
 // by completion and cancellation. Unlike a counting semaphore, repeated
 // notifications cannot accumulate credits. No network calls under its lock.
-private final class B06SpeculativeWake: @unchecked Sendable {
+// Internal only to permit a paired test of the exact wake primitive.
+final class B06SpeculativeWake: @unchecked Sendable {
     private let group = DispatchGroup()
     private let lock = NSLock()
     private var signalled = false

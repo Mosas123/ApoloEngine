@@ -1831,6 +1831,14 @@ final class HTTPStreamTests: XCTestCase {
         defer { token.cancel(); CancellationURLProtocol.remove(gate) }
         let stream = HTTPStream(url: url, headers: [:], configuration: makeCancellationConfiguration(), cancellation: token)
         let reader = DispatchQueue(label: "g22.prefetch-reader", qos: .userInitiated)
+        let plain = CancellationWakeControl()
+        let sticky = CancellationWakeControl(sticky: true)
+        DispatchQueue(label: "g22.control.semaphore", qos: .userInitiated).async { plain.run() }
+        DispatchQueue(label: "g22.control.sticky", qos: .userInitiated).async { sticky.run() }
+        defer { plain.signal(); sticky.signal() }
+        guard await Self.awaitCancellationGate(seconds: 5, ready: { plain.isReady() && sticky.isReady() }) else {
+            XCTFail("Paired wake controls not ready"); return
+        }
         reader.async {
             gate.trace("worker.enter")
             var first = [UInt8](repeating: 0, count: 1 << 20)
@@ -1848,6 +1856,20 @@ final class HTTPStreamTests: XCTestCase {
             token.cancel()
             _ = await Self.awaitCancellationGate(seconds: 5, ready: { gate.result() != nil })
             XCTFail("Speculative waiter not registered"); return
+        }
+        let controlCommand = DispatchTime.now().uptimeNanoseconds
+        plain.signal()
+        sticky.signal()
+        let controlSignalReturned = DispatchTime.now().uptimeNanoseconds
+        defer {
+            for (name, control) in [("semaphore", plain), ("sticky", sticky)] {
+                if let observation = control.result() {
+                    let ms = Double(observation.returned - min(controlCommand, observation.returned)) / 1e6
+                    print("G22_PAIRED_WAKE bounded=\(bounded) kind=\(name) ms=\(ms) beforeWait=\(observation.beforeWait) command=\(controlCommand) signalReturned=\(controlSignalReturned) returned=\(observation.returned) signalled=\(observation.signalled)")
+                } else {
+                    print("G22_PAIRED_WAKE bounded=\(bounded) kind=\(name) censored=true command=\(controlCommand) signalReturned=\(controlSignalReturned)")
+                }
+            }
         }
         let command = DispatchTime.now().uptimeNanoseconds
         gate.trace("test.command", ns: command)
@@ -2314,6 +2336,8 @@ private final class CancellationURLProtocol: URLProtocol {
 private final class CancellationWakeControl: @unchecked Sendable {
     private let lock = NSLock()
     private let waiter = DispatchSemaphore(value: 0)
+    private let stickyWake: B06SpeculativeWake?
+    init(sticky: Bool = false) { stickyWake = sticky ? B06SpeculativeWake() : nil }
     private var beforeWait: UInt64?
     private var observation: (beforeWait: UInt64, returned: UInt64, signalled: Bool)?
 
@@ -2322,14 +2346,17 @@ private final class CancellationWakeControl: @unchecked Sendable {
         lock.lock()
         beforeWait = entered
         lock.unlock()
-        let signalled = waiter.wait(timeout: .now() + 15) == .success
+        let deadline = DispatchTime.now() + 15
+        let signalled = (stickyWake?.wait(timeout: deadline, cancelled: { false }) ?? waiter.wait(timeout: deadline)) == .success
         let returned = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         observation = (entered, returned, signalled)
         lock.unlock()
     }
 
-    func signal() { waiter.signal() }
+    func signal() {
+        if let stickyWake { stickyWake.signal() } else { waiter.signal() }
+    }
 
     func isReady() -> Bool {
         lock.lock()

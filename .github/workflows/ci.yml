@@ -126,9 +126,16 @@ jobs:
           replay = set(subprocess.check_output(["git","diff","--name-only",accepted_handoff,replay_candidate],text=True).splitlines())
           assert replay == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, replay
           print("G22_WORKER_REPLAY_SCOPE_PASS")
-          wake_fix = set(subprocess.check_output(["git","diff","--name-only",replay_candidate,"HEAD"],text=True).splitlines())
+          wake_candidate = "547672e2b4c6f5a7baa29d8aad23b7979673e2eb"
+          subprocess.check_call(["git","merge-base","--is-ancestor",wake_candidate,"HEAD"])
+          wake_fix = set(subprocess.check_output(["git","diff","--name-only",replay_candidate,wake_candidate],text=True).splitlines())
           assert wake_fix == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift"}, wake_fix
           print("G22_WAKE_PREDICATE_SCOPE_PASS")
+          paired = set(subprocess.check_output(["git","diff","--name-only",wake_candidate,"HEAD"],text=True).splitlines())
+          assert paired == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, paired
+          old_http = subprocess.check_output(["git","show",wake_candidate+":Sources/ApoloEngine/HTTPStream.swift"],text=True)
+          assert Path("Sources/ApoloEngine/HTTPStream.swift").read_text() == old_http.replace("private final class B06SpeculativeWake: @unchecked Sendable {","// Internal only to permit a paired test of the exact wake primitive.\nfinal class B06SpeculativeWake: @unchecked Sendable {"), "runtime delta not permitted"
+          print("G22_PAIRED_WAKE_SCOPE_PASS")
           engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
           native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
           e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]
