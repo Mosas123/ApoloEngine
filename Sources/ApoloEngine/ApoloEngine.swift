@@ -1,3 +1,4 @@
+import CoreMedia
 import Foundation
 import Observation
 
@@ -51,6 +52,9 @@ public final class ApoloEngine {
     // Internal configuration seam for controlled finite-HTTP integration tests.
     // Public callers retain the Foundation default.
     @ObservationIgnored var finiteHTTPConfiguration: URLSessionConfiguration = .default
+    // Internal opt-in for the consolidated acceptance branch. Public
+    // playback uses the unchanged synchronous retirement by default.
+    @ObservationIgnored var finiteAsyncReplacementEnabled = false
     private var livePlaylistResolverTask: Task<URL, Error>?
     private var livePlaylistPausedInFlight = false
     private var liveReconnectTask: Task<Void, Never>?
@@ -275,7 +279,17 @@ public final class ApoloEngine {
         guard epoch == loadEpoch else { return }
         // Retire the previous manually selected finite source before probing
         // or queueing any host teardown. Pause and seek do not retire it.
-        libavHost?.invalidateFiniteSources()
+        if finiteAsyncReplacementEnabled, route == .libavcodec,
+           finiteCancellation != nil, track.streamMode != .live,
+           isRemote(track.url), isExoticRemote(track.url, hint: track.sourceMIMEType),
+           let libavHost {
+            _ = await libavHost.retireFiniteSourceAndWait()
+            // Awaiting retirement permits a newer public command. Never
+            // cancel its token or change its route/state after suspension.
+            guard epoch == loadEpoch else { return }
+        } else {
+            libavHost?.invalidateFiniteSources()
+        }
         finiteCancellation?.cancel()
         finiteCancellation = nil
         // A stop or station switch cancels pending playlist fetches as well as
@@ -687,6 +701,23 @@ public final class ApoloEngine {
         liveShouldPlay = true
         loadEpoch &+= 1
         try await startPlayback(previous, epoch: loadEpoch)
+    }
+
+    // Internal acceptance entrypoint; the existing public synchronous Stop
+    // contract is unchanged. A false acknowledgement is not success.
+    func stopFiniteAndWaitForAcceptance() async -> Bool {
+        guard finiteAsyncReplacementEnabled, route == .libavcodec,
+              finiteCancellation != nil, queue.current?.streamMode != .live,
+              let libavHost else { return false }
+        let epoch = loadEpoch
+        let acknowledged = await libavHost.retireFiniteSourceAndWait()
+        guard epoch == loadEpoch else { return false }
+        stop()
+        return acknowledged
+    }
+
+    func setFiniteCommitObserver(_ observer: (@Sendable (CMSampleBuffer, UInt64) -> Void)?) {
+        libavHost?.setFiniteCommitObserver(observer)
     }
 
     public func stop() {

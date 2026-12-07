@@ -1393,6 +1393,114 @@ final class HTTPStreamTests: XCTestCase {
         print("G21C8_ASYNC_RETIRE supersede=\(supersede) mainProgressBeforeCancelReturn=\(progressed) oldCancelled=\(original.isCancelled) ownerAcknowledged=\(acknowledged) replacementPreserved=\(supersede && !replacement.isCancelled)")
     }
 
+    @MainActor
+    func testConsolidatedFiniteAsyncReplaceFLACPCMParity() async throws {
+        let fixture = try XCTUnwrap(Bundle.module.url(forResource: "tone", withExtension: "flac", subdirectory: "Fixtures"))
+        let source = try OpenedSource.open(url: fixture)
+        let reference = AudioDecoder()
+        reference.limiterEnabled = false
+        reference.trackGainDB = source.info.trackGainDB ?? 0
+        try reference.adopt(source)
+        defer { reference.close() }
+        var expected = Data()
+        var expectedFrames = 0
+        var count = 0
+        while let buffer = try reference.readNextBuffer() {
+            count += 1
+            guard count <= 2000, let bytes = FiniteAcceptanceCapture.bytes(buffer),
+                  bytes.count <= (8 << 20) - expected.count else {
+                XCTFail("Reference PCM exceeds acceptance bound"); return
+            }
+            expected.append(bytes)
+            expectedFrames += CMSampleBufferGetNumSamples(buffer)
+        }
+        XCTAssertGreaterThan(expectedFrames, 0)
+        XCTAssertFalse(expected.isEmpty)
+
+        MockURLProtocol.supportsRange = true
+        let original = URL(string: "https://mock.local/g21d-old-\(UUID().uuidString).flac")!
+        let replacement = URL(string: "https://mock.local/g21d-new-\(UUID().uuidString).flac")!
+        MockURLProtocol.setScopedPayload(makeWAV(sampleRate: 48000, seconds: 2), for: original)
+        MockURLProtocol.setScopedPayload(try Data(contentsOf: fixture), for: replacement)
+        defer {
+            MockURLProtocol.removeScopedPayload(for: original)
+            MockURLProtocol.removeScopedPayload(for: replacement)
+        }
+        let engine = ApoloEngine(managesSystemMediaControls: false, managesAudioSession: false)
+        engine.finiteHTTPConfiguration = makeConfiguration()
+        engine.finiteAsyncReplacementEnabled = true
+        engine.limiterEnabled = false
+        engine.volume = 0
+        let oldEpoch = engine.loadEpoch &+ 1
+        let newEpoch = oldEpoch &+ 1
+        let events = DiagnosticEvents()
+        let capture = FiniteAcceptanceCapture(oldEpoch: oldEpoch, newEpoch: newEpoch)
+        engine.setFiniteCommitObserver { buffer, epoch in capture.record(buffer, epoch: epoch) }
+        engine.setDiagnosticHandler { event in
+            if event.hasPrefix("renderer.finiteReset epoch=\(oldEpoch) ") { capture.markRetired() }
+            events.append(event)
+        }
+        defer {
+            engine.setFiniteCommitObserver(nil)
+            engine.setDiagnosticHandler(nil)
+            engine.stop()
+        }
+        try await engine.load(url: original, sourceMIMEType: "audio/flac")
+        guard await Self.awaitCancellationGate(seconds: 15, ready: {
+            events.snapshot().contains { $0.hasPrefix("renderer.firstPCM epoch=\(oldEpoch) ") }
+        }) else { XCTFail("Old source never committed PCM"); return }
+        try await engine.load(url: replacement, sourceMIMEType: "audio/flac")
+        guard await Self.awaitCancellationGate(seconds: 15, ready: {
+            events.snapshot().contains { $0.hasPrefix("renderer.decoderEOF epoch=\(newEpoch) ") }
+        }) else { XCTFail("Replacement did not decode to EOF: \(events.snapshot())"); return }
+        let snapshot = events.snapshot()
+        let result = capture.snapshot()
+        XCTAssertEqual(engine.loadEpoch, newEpoch)
+        XCTAssertEqual(engine.currentTrack?.url, replacement)
+        XCTAssertTrue(snapshot.contains("renderer.finiteAsyncCancelReturned epoch=\(oldEpoch)"))
+        XCTAssertEqual(snapshot.filter { $0.hasPrefix("renderer.finiteReset epoch=\(oldEpoch) ") }.count, 1)
+        XCTAssertTrue(result.retired)
+        XCTAssertGreaterThan(result.oldFrames, 0)
+        XCTAssertEqual(result.stale, 0)
+        XCTAssertFalse(result.invalid)
+        XCTAssertEqual(result.frames, expectedFrames)
+        XCTAssertEqual(result.pcm.count, expected.count)
+        XCTAssertTrue(result.pcm == expected, "Actual replacement enqueue PCM differs from local sequential reference")
+        XCTAssertFalse(snapshot.contains { $0.hasPrefix("renderer.decodeFailure epoch=\(newEpoch) ") })
+        print("G21D_PCM oldEpoch=\(oldEpoch) newEpoch=\(newEpoch) oldFrames=\(result.oldFrames) referenceFrames=\(expectedFrames) committedFrames=\(result.frames) pcmBytes=\(result.pcm.count) exact=\(result.pcm == expected) staleAfterReset=\(result.stale)")
+    }
+
+    @MainActor
+    func testConsolidatedFiniteAsyncStopAcknowledgesReset() async throws {
+        let fixture = try XCTUnwrap(Bundle.module.url(forResource: "tone", withExtension: "flac", subdirectory: "Fixtures"))
+        MockURLProtocol.supportsRange = true
+        let url = URL(string: "https://mock.local/g21d-stop-\(UUID().uuidString).flac")!
+        MockURLProtocol.setScopedPayload(try Data(contentsOf: fixture), for: url)
+        defer { MockURLProtocol.removeScopedPayload(for: url) }
+        let engine = ApoloEngine(managesSystemMediaControls: false, managesAudioSession: false)
+        engine.finiteHTTPConfiguration = makeConfiguration()
+        engine.finiteAsyncReplacementEnabled = true
+        engine.volume = 0
+        let events = DiagnosticEvents()
+        let epoch = engine.loadEpoch &+ 1
+        engine.setDiagnosticHandler { events.append($0) }
+        defer { engine.setDiagnosticHandler(nil); engine.stop() }
+        try await engine.load(url: url, sourceMIMEType: "audio/flac")
+        guard await Self.awaitCancellationGate(seconds: 15, ready: {
+            events.snapshot().contains { $0.hasPrefix("renderer.firstPCM epoch=\(epoch) ") }
+        }) else { XCTFail("Initial FLAC PCM missing"); return }
+        let acknowledged = await engine.stopFiniteAndWaitForAcceptance()
+        XCTAssertTrue(acknowledged)
+        XCTAssertEqual(engine.loadEpoch, epoch &+ 1)
+        XCTAssertEqual(engine.state, .idle)
+        XCTAssertNil(engine.currentTrack)
+        let snapshot = events.snapshot()
+        XCTAssertTrue(snapshot.contains("renderer.finiteAsyncCancelReturned epoch=\(epoch)"))
+        XCTAssertEqual(snapshot.filter { $0.hasPrefix("renderer.finiteReset epoch=\(epoch) ") }.count, 1)
+        XCTAssertTrue(snapshot.contains { $0.hasPrefix("renderer.finiteReset epoch=\(epoch) ") && $0.hasSuffix("hadDecoder=1") })
+        print("G21D_STOP epoch=\(epoch) acknowledged=\(acknowledged) idle=\(engine.state == .idle) cleared=\(engine.currentTrack == nil)")
+    }
+
     // Export only sanitized, immutable snapshots from the test coordinator.
     // The renderer callback never prints or performs I/O under the token lock.
     private func reportFiniteCommitTiming(
@@ -1671,6 +1779,65 @@ private final class FiniteRetirementModel: @unchecked Sendable {
     }
 }
 
+// Bounded test-only capture of the actual enqueued PCM, not of speaker
+// output. No audio bytes are logged. All shared state is lock-protected.
+private final class FiniteAcceptanceCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private let oldEpoch: UInt64
+    private let newEpoch: UInt64
+    private var pcm = Data()
+    private var frames = 0
+    private var oldFrames = 0
+    private var retired = false
+    private var stale = 0
+    private var invalid = false
+
+    init(oldEpoch: UInt64, newEpoch: UInt64) {
+        self.oldEpoch = oldEpoch
+        self.newEpoch = newEpoch
+    }
+
+    static func bytes(_ buffer: CMSampleBuffer) -> Data? {
+        guard let block = CMSampleBufferGetDataBuffer(buffer) else { return nil }
+        let length = CMBlockBufferGetDataLength(block)
+        guard length > 0, length <= 8 << 20 else { return nil }
+        var data = Data(count: length)
+        let status = data.withUnsafeMutableBytes {
+            CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: $0.baseAddress!)
+        }
+        return status == 0 ? data : nil
+    }
+
+    func record(_ buffer: CMSampleBuffer, epoch: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        if epoch == oldEpoch {
+            oldFrames += CMSampleBufferGetNumSamples(buffer)
+            if retired { stale += 1 }
+        } else if epoch == newEpoch {
+            guard let bytes = Self.bytes(buffer), bytes.count <= (8 << 20) - pcm.count else {
+                invalid = true; return
+            }
+            frames += CMSampleBufferGetNumSamples(buffer)
+            pcm.append(bytes)
+        } else {
+            invalid = true
+        }
+    }
+
+    func markRetired() {
+        lock.lock()
+        retired = true
+        lock.unlock()
+    }
+
+    func snapshot() -> (pcm: Data, frames: Int, oldFrames: Int, retired: Bool, stale: Int, invalid: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (pcm, frames, oldFrames, retired, stale, invalid)
+    }
+}
+
 private final class DiagnosticEvents: @unchecked Sendable {
     private let lock = NSLock()
     private var events: [String] = []
@@ -1707,6 +1874,19 @@ private final class MockURLProtocol: URLProtocol {
     nonisolated(unsafe) private static var failureStatus: Int?
     nonisolated(unsafe) private static var requestOffsets: [Int] = []
     nonisolated(unsafe) private static var requestEnds: [(Int, Int)] = []
+    nonisolated(unsafe) private static var scopedPayloads: [URL: Data] = [:]
+
+    static func setScopedPayload(_ payload: Data, for url: URL) {
+        failureLock.lock()
+        scopedPayloads[url] = payload
+        failureLock.unlock()
+    }
+
+    static func removeScopedPayload(for url: URL) {
+        failureLock.lock()
+        scopedPayloads.removeValue(forKey: url)
+        failureLock.unlock()
+    }
 
     static func resetFailures() {
         failureLock.lock()
@@ -1753,7 +1933,9 @@ private final class MockURLProtocol: URLProtocol {
             return
         }
 
-        let full = Self.payload
+        Self.failureLock.lock()
+        let full = Self.scopedPayloads[url] ?? Self.payload
+        Self.failureLock.unlock()
         let requestedOffset = request.value(forHTTPHeaderField: "Range")
             .flatMap { Self.parseRange($0, total: full.count) }?
             .lowerBound ?? 0
