@@ -754,18 +754,25 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             return
         }
         let acquired = measured ? DispatchTime.now().uptimeNanoseconds : 0
+        var rateNs: UInt64 = 0
         if first {
             started = true
             lastPCMRouteWasExternal = external
+            let beforeRate = DispatchTime.now().uptimeNanoseconds
             synchronizer.setRate(wantsToPlay ? 1 : 0, time: start)
+            rateNs = DispatchTime.now().uptimeNanoseconds - beforeRate
         }
         timelineEnd = max(timelineEnd, end)
+        let beforeEnqueue = measured ? DispatchTime.now().uptimeNanoseconds : 0
         renderer.enqueue(buffer)
+        let afterEnqueue = measured ? DispatchTime.now().uptimeNanoseconds : 0
         awaitingSuccessorPCM = false
         let committed = measured ? DispatchTime.now().uptimeNanoseconds : 0
         token.endActive()
         if measured {
-            diagnostics.emit("renderer.finiteCommitTiming epoch=\(epoch) waitNs=\(acquired - beforeCommit) holdNs=\(committed - acquired)")
+            diagnostics.emit("renderer.finiteCommitTiming epoch=\(epoch) waitNs=\(acquired - beforeCommit) holdNs=\(committed - acquired)"
+                + " rateNs=\(rateNs) enqueueNs=\(afterEnqueue - beforeEnqueue)"
+                + " first=\(first ? 1 : 0) successor=\(successorFirst ? 1 : 0)")
         }
         if let firstEvent { diagnostics.emit(firstEvent) }
         if successorFirst { diagnostics.emit("renderer.finiteSuccessorFirstPCM epoch=\(epoch)") }

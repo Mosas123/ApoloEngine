@@ -1034,6 +1034,52 @@ final class HTTPStreamTests: XCTestCase {
         print("G21C3_REUSABLE_CONTROL pause=true seekPCM=true play=true tokenActive=true")
     }
 
+    // A deterministic ordering control for the exact token primitive used
+    // by the PCM commit. No Apple API, real PCM, network, or client callback
+    // inside this synthetic critical section. The announcement is before
+    // cancel(), so it does not prove the worker has reached the OS mutex.
+    func testFiniteCommitCancellationOrderingControl() {
+        let token = FiniteReadCancellation()
+        let attempt = DispatchSemaphore(value: 0)
+        let done = DispatchSemaphore(value: 0)
+        let events = DiagnosticEvents()
+        guard token.beginActive() else { XCTFail("Fresh token not active"); return }
+        let heldFrom = DispatchTime.now().uptimeNanoseconds
+        let worker = DispatchQueue(label: "g21c5.cancel-control", qos: .userInitiated)
+        worker.async {
+            events.append("attempt=\(DispatchTime.now().uptimeNanoseconds)")
+            attempt.signal()
+            token.cancel()
+            events.append("returned=\(DispatchTime.now().uptimeNanoseconds)")
+            done.signal()
+        }
+        // Always release on the acquiring thread, even on timeout. Never
+        // assert from the worker, and never call isCancelled while locked.
+        let announced = attempt.wait(timeout: .now() + 10) == .success
+        let prematureReturn = done.wait(timeout: .now()) == .success
+        let releaseBoundary = DispatchTime.now().uptimeNanoseconds
+        token.endActive()
+        let finished = prematureReturn || done.wait(timeout: .now() + 10) == .success
+        XCTAssertTrue(announced)
+        XCTAssertFalse(prematureReturn)
+        guard finished else { XCTFail("Cancellation did not return after release"); return }
+        let rows = events.snapshot()
+        guard let startRow = rows.first(where: { $0.hasPrefix("attempt=") }),
+              let endRow = rows.first(where: { $0.hasPrefix("returned=") }),
+              let started = UInt64(startRow.dropFirst("attempt=".count)),
+              let returned = UInt64(endRow.dropFirst("returned=".count)),
+              started >= heldFrom, returned >= started else {
+            XCTFail("Missing or invalid ordering timestamps"); return
+        }
+        XCTAssertLessThanOrEqual(started, releaseBoundary)
+        XCTAssertGreaterThanOrEqual(returned, releaseBoundary)
+        XCTAssertTrue(token.isCancelled)
+        let laterCommit = token.beginActive()
+        if laterCommit { token.endActive() }
+        XCTAssertFalse(laterCommit)
+        print("G21C5_TOKEN_ORDER announcedWhileHeld=\(announced && started <= releaseBoundary) returnedBeforeRelease=\(prematureReturn) laterCommit=\(laterCommit) attemptNs=\(started) releaseBoundaryNs=\(releaseBoundary) returnedNs=\(returned) cancelElapsedNs=\(returned - started)")
+    }
+
     // Export only sanitized, immutable snapshots from the test coordinator.
     // The renderer callback never prints or performs I/O under the token lock.
     private func reportFiniteCommitTiming(
@@ -1046,16 +1092,26 @@ final class HTTPStreamTests: XCTestCase {
         var valid = 0
         for (index, row) in rows.enumerated() {
             let fields = row.dropFirst(prefix.count).split(separator: " ")
-            guard fields.count == 2,
+            guard fields.count == 6,
                   fields[0].hasPrefix("waitNs="),
                   fields[1].hasPrefix("holdNs="),
+                  fields[2].hasPrefix("rateNs="),
+                  fields[3].hasPrefix("enqueueNs="),
                   let wait = UInt64(fields[0].dropFirst("waitNs=".count)),
-                  let hold = UInt64(fields[1].dropFirst("holdNs=".count)) else {
-                XCTFail("Malformed finite commit timing", file: file, line: line)
+                  let hold = UInt64(fields[1].dropFirst("holdNs=".count)),
+                  let rate = UInt64(fields[2].dropFirst("rateNs=".count)),
+                  let enqueue = UInt64(fields[3].dropFirst("enqueueNs=".count)),
+                  fields[4] == "first=0" || fields[4] == "first=1",
+                  fields[5] == "successor=0" || fields[5] == "successor=1",
+                  fields[4] == "first=1" || fields[5] == "successor=1",
+                  rate <= hold, enqueue <= hold - rate,
+                  fields[4] == "first=1" || rate == 0 else {
+                XCTFail("Malformed or inconsistent finite commit timing", file: file, line: line)
                 continue
             }
             valid += 1
             print("G21C4_COMMIT_TIMING scenario=\(scenario) epoch=\(epoch) sample=\(index + 1) waitNs=\(wait) holdNs=\(hold)")
+            print("G21C5_COMMIT_BREAKDOWN scenario=\(scenario) epoch=\(epoch) sample=\(index + 1) holdNs=\(hold) rateNs=\(rate) enqueueNs=\(enqueue) otherNs=\(hold - rate - enqueue) \(fields[4]) \(fields[5])")
         }
         XCTAssertEqual(valid, rows.count, file: file, line: line)
         XCTAssertGreaterThanOrEqual(valid, minimum, file: file, line: line)
