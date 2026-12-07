@@ -391,8 +391,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         }
     }
 
-    // Cancellation is not EOF or a decoder failure. This is a cooperative
-    // check only; atomic PCM/publication fencing belongs to G2.1c.
+    // Cancellation is not EOF or a decoder failure. These cooperative checks
+    // are complemented by the final finite PCM commit fence below.
     private func stopCancelledFiniteRead() -> Bool {
         guard finiteCancellation?.isCancelled == true else { return false }
         requesting = false
@@ -458,6 +458,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             return
         }
 
+        if stopCancelledFiniteRead() { return }
         if let next = nextTrack, start(next: next) {
             nextTrack = nil
             if let newDecoder = self.decoder,
@@ -467,6 +468,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             return
         }
 
+        if stopCancelledFiniteRead() { return }
         diagnostics.emit(
             "renderer.decoderEOF epoch=\(currentPlaybackEpoch) "
                 + "clock=\(String(format: "%.3f", synchronizer.currentTime().seconds)) "
@@ -485,12 +487,17 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         )
         finishToken &+= 1
         let token = finishToken
+        let finiteAtEOF = finiteCancellation
+        let epochAtEOF = currentPlaybackEpoch
         diagnostics.emit(
             "renderer.finishScheduled epoch=\(currentPlaybackEpoch) "
                 + "remaining=\(String(format: "%.3f", remaining)) token=\(token)"
         )
         queue.asyncAfter(deadline: .now() + remaining + 0.3) { [weak self] in
-            guard let self, self.finishToken == token else { return }
+            guard let self, self.finishToken == token,
+                  self.currentPlaybackEpoch == epochAtEOF,
+                  self.finiteCancellation === finiteAtEOF,
+                  finiteAtEOF?.isCancelled != true else { return }
             self.diagnostics.emit(
                 "renderer.finishFired epoch=\(self.currentPlaybackEpoch) "
                     + "clock=\(String(format: "%.3f", self.synchronizer.currentTime().seconds)) "
@@ -498,12 +505,23 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                     + "ahead=\(String(format: "%.3f", max(0, self.timelineEnd - self.synchronizer.currentTime().seconds))) "
                     + "wantsPlay=\(self.wantsToPlay)"
             )
-            self.synchronizer.setRate(0, time: self.synchronizer.currentTime())
+            if let finiteAtEOF {
+                let clock = self.synchronizer.currentTime()
+                guard finiteAtEOF.beginActive() else { return }
+                self.synchronizer.setRate(0, time: clock)
+                finiteAtEOF.endActive()
+            } else {
+                self.synchronizer.setRate(0, time: self.synchronizer.currentTime())
+            }
             self.publish(.finished)
         }
     }
 
     private func enqueueDecoded(_ buffer: CMSampleBuffer) {
+        if let finite = finiteCancellation {
+            enqueueFiniteDecoded(buffer, token: finite)
+            return
+        }
         if !started {
             started = true
             // Snapshot only when a new renderer timeline starts; avoid
@@ -529,6 +547,47 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         }
         timelineEnd = max(timelineEnd, Self.endSeconds(of: buffer))
         renderer.enqueue(buffer)
+    }
+
+    // The source token is the identity owned by this serial decoder queue.
+    // Cancel and PCM commit linearize on the same lock. Prepare everything
+    // outside it; only the synchronous renderer/timeline commit is inside.
+    // No network, decoder close, diagnostics or client callback under lock.
+    private func enqueueFiniteDecoded(_ buffer: CMSampleBuffer, token: FiniteReadCancellation) {
+        let first = !started
+        let epoch = currentPlaybackEpoch
+        let end = Self.endSeconds(of: buffer)
+        let start = CMSampleBufferGetPresentationTimeStamp(buffer)
+        var external = false
+        var firstEvent: String?
+        if first {
+            let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+            external = !outputs.isEmpty && outputs.contains {
+                $0.portType != .builtInSpeaker && $0.portType != .builtInReceiver
+            }
+            firstEvent = "renderer.firstPCM epoch=\(epoch) "
+                + "pts=\(String(format: "%.3f", start.seconds)) "
+                + "clockBefore=\(String(format: "%.3f", synchronizer.currentTime().seconds)) "
+                + "wantsPlay=\(wantsToPlay) "
+                + "prerollGate=\(synchronizer.delaysRateChangeUntilHasSufficientMediaData)"
+            // A diagnostic observer may request cancellation here. The gate
+            // below, rather than the earlier cooperative check, decides.
+            diagnostics.emit("renderer.finitePCMPrepared epoch=\(epoch)")
+        }
+        guard finiteCancellation === token, token.beginActive() else {
+            diagnostics.emit("renderer.finitePCMRejected epoch=\(epoch)")
+            _ = stopCancelledFiniteRead()
+            return
+        }
+        if first {
+            started = true
+            lastPCMRouteWasExternal = external
+            synchronizer.setRate(wantsToPlay ? 1 : 0, time: start)
+        }
+        timelineEnd = max(timelineEnd, end)
+        renderer.enqueue(buffer)
+        token.endActive()
+        if let firstEvent { diagnostics.emit(firstEvent) }
     }
 
     func enqueueNext(_ track: ApoloTrack) {
@@ -624,6 +683,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     }
 
     private func publish(_ state: PlaybackState) {
+        // The engine also validates the epoch on MainActor delivery. Do not
+        // invoke external callbacks while the cancellation lock is held.
+        guard finiteCancellation?.isCancelled != true else { return }
         onState(state, currentPlaybackEpoch)
     }
 
