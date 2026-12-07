@@ -50,7 +50,14 @@ final class HTTPStream: @unchecked Sendable {
         if cancellation?.boundedReceiveEnabled == true {
             let delegate = B06BoundedDelegate()
             boundedDelegate = delegate
-            session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+            // #286/#303: avoid a default-QoS delegate feeding a user-initiated
+            // synchronous AVIO reader. Preserve serial delegate delivery.
+            let delegateQueue = OperationQueue()
+            delegateQueue.name = "apolo.http.bounded.delegate"
+            delegateQueue.maxConcurrentOperationCount = 1
+            delegateQueue.qualityOfService = .userInitiated
+            session = URLSession(configuration: configuration, delegate: delegate,
+                                 delegateQueue: delegateQueue)
         } else {
             boundedDelegate = nil
             session = URLSession(configuration: configuration)
