@@ -26,6 +26,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private var playbackEpoch: UInt64 = 0
 
     private var decoder: AudioDecoder?
+    // Owned only on the decoder queue; the engine may cancel the token,
+    // never the decoder or AVIO context, from its main actor.
+    private var finiteCancellation: FiniteReadCancellation?
     private var timeObserver: Any?
     private var automaticFlushObserver: NSObjectProtocol?
     // A route flush can leave the timebase playing without any enqueued PCM.
@@ -220,24 +223,35 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         set { renderer.volume = newValue }
     }
 
-    func load(url: URL, httpHeaders: [String: String], epoch: UInt64 = 0) {
+    func load(url: URL, httpHeaders: [String: String], epoch: UInt64 = 0,
+              finiteCancellation: FiniteReadCancellation? = nil,
+              sessionConfiguration: URLSessionConfiguration = .default) {
         queue.async { [weak self] in
             guard let self else { return }
             self.setPlaybackEpoch(epoch)
             self.reset()
+            self.finiteCancellation = finiteCancellation
+            guard finiteCancellation?.isCancelled != true else { return }
             do {
                 let decoder = AudioDecoder()
                 decoder.processingSettings = self.equalizer
                 decoder.limiterEnabled = self.limiterEnabled
                 decoder.trackGainDB = self.trackGainDB
                 try decoder.open(
-                    url: url, httpHeaders: httpHeaders, diagnostics: self.diagnostics
+                    url: url, httpHeaders: httpHeaders, diagnostics: self.diagnostics,
+                    finiteCancellation: finiteCancellation,
+                    sessionConfiguration: sessionConfiguration
                 )
+                guard finiteCancellation?.isCancelled != true else {
+                    decoder.close()
+                    return
+                }
                 self.decoder = decoder
                 self.wantsToPlay = true
                 self.publish(.loading)
                 self.startRequesting()
             } catch {
+                guard self.finiteCancellation?.isCancelled != true else { return }
                 self.publish(.failed(Self.describe(error)))
             }
         }
@@ -247,24 +261,35 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     func load(
         source: OpenedSource,
         isLive: Bool = false,
-        epoch: UInt64 = 0
+        epoch: UInt64 = 0,
+        finiteCancellation: FiniteReadCancellation? = nil
     ) {
         queue.async { [weak self] in
             guard let self else { return }
             self.setPlaybackEpoch(epoch)
             self.reset()
             self.isLive = isLive
+            self.finiteCancellation = isLive ? nil : finiteCancellation
+            guard self.finiteCancellation?.isCancelled != true else {
+                source.close()
+                return
+            }
             do {
                 let decoder = AudioDecoder()
                 decoder.processingSettings = self.equalizer
                 decoder.limiterEnabled = self.limiterEnabled
                 decoder.trackGainDB = self.trackGainDB
                 try decoder.adopt(source)
+                guard self.finiteCancellation?.isCancelled != true else {
+                    decoder.close()
+                    return
+                }
                 self.decoder = decoder
                 self.wantsToPlay = true
                 self.publish(.loading)
                 self.startRequesting()
             } catch {
+                guard self.finiteCancellation?.isCancelled != true else { return }
                 self.publish(.failed(Self.describe(error)))
             }
         }
@@ -358,11 +383,21 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     }
 
     private func startRequesting() {
-        guard !requesting, decoder != nil else { return }
+        guard !requesting, decoder != nil,
+              finiteCancellation?.isCancelled != true else { return }
         requesting = true
         renderer.requestMediaDataWhenReady(on: queue) { [weak self] in
             self?.provideMoreMedia()
         }
+    }
+
+    // Cancellation is not EOF or a decoder failure. This is a cooperative
+    // check only; atomic PCM/publication fencing belongs to G2.1c.
+    private func stopCancelledFiniteRead() -> Bool {
+        guard finiteCancellation?.isCancelled == true else { return false }
+        requesting = false
+        renderer.stopRequestingMediaData()
+        return true
     }
 
     private func provideMoreMedia() {
@@ -370,7 +405,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         // it wants more, so control commands queued on this serial queue
         // (pause, seek, load) run between refill steps instead of waiting for
         // a long burst to finish.
-        guard renderer.isReadyForMoreMediaData else { return }
+        guard !stopCancelledFiniteRead(), renderer.isReadyForMoreMediaData else { return }
         guard let decoder else {
             requesting = false
             return
@@ -383,6 +418,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         do {
             buffer = try decoder.readNextBuffer()
         } catch {
+            if stopCancelledFiniteRead() { return }
             diagnostics.emit(
                 "renderer.decodeFailure epoch=\(currentPlaybackEpoch) "
                     + "readMs=\(AudioDiagnostics.elapsedMs(since: readStarted)) "
@@ -396,6 +432,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             return
         }
 
+        if stopCancelledFiniteRead() { return }
         let readMs = AudioDiagnostics.elapsedMs(since: readStarted)
         if readMs >= 120, !isLive {
             let afterClock = synchronizer.currentTime().seconds
@@ -536,6 +573,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             )
             self.decoder?.close()
             self.decoder = decoder
+            // Automatic successor lifetime is not enrolled in G2.1b.
+            self.finiteCancellation = nil
             self.setTrackStart(decoder.startOffsetSeconds)
             self.finishToken &+= 1
             onTrackChange(track, currentPlaybackEpoch)
@@ -553,6 +592,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         synchronizer.setRate(0, time: .zero)
         decoder?.close()
         decoder = nil
+        finiteCancellation = nil
         started = false
         wantsToPlay = false
         lastPCMRouteWasExternal = false
