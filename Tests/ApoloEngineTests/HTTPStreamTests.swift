@@ -1669,6 +1669,180 @@ final class HTTPStreamTests: XCTestCase {
         return configuration
     }
 
+    private func makeRecoveryFLAC(rate: Int, blocks: Int = 832, changed: Bool = false) -> Data {
+        let block = 4096
+        let crc8Table = (0..<256).map { n -> UInt8 in
+            var x = UInt8(n)
+            for _ in 0..<8 { x = (x & 0x80) != 0 ? (x << 1) ^ 0x07 : x << 1 }
+            return x
+        }
+        let crc16Table = (0..<256).map { n -> UInt16 in
+            var x = UInt16(n) << 8
+            for _ in 0..<8 { x = (x & 0x8000) != 0 ? (x << 1) ^ 0x8005 : x << 1 }
+            return x
+        }
+        var data = Data([0x66,0x4c,0x61,0x43,0x80,0,0,34,0x10,0,0x10,0,0,0,0,0,0,0])
+        let packed = (UInt64(rate) << 44) | (UInt64(1) << 41) | (UInt64(15) << 36) | UInt64(block * blocks)
+        for shift in stride(from: 56, through: 0, by: -8) {
+            data.append(UInt8(truncatingIfNeeded: packed >> shift))
+        }
+        data.append(Data(repeating: 0, count: 16))
+        var state: UInt32 = 0x13579bdf
+        var samples = [UInt16](repeating: 0, count: block * 2)
+        for number in 0..<blocks {
+            for i in samples.indices {
+                state ^= state << 13; state ^= state >> 17; state ^= state << 5
+                samples[i] = UInt16(bitPattern: Int16(Int(state & 0x1fff) - 4096))
+            }
+            if changed && number == blocks - 1 { samples[samples.count - 2] ^= 1 }
+            var frame: [UInt8] = [0xff,0xf8,0xc0,0x18]
+            if number < 128 { frame.append(UInt8(number)) }
+            else {
+                frame.append(UInt8(0xc0 | (number >> 6)))
+                frame.append(UInt8(0x80 | (number & 63)))
+            }
+            var crc8: UInt8 = 0
+            for b in frame { crc8 = crc8Table[Int(crc8 ^ b)] }
+            frame.append(crc8)
+            frame.reserveCapacity(block * 4 + 10)
+            for channel in 0..<2 {
+                frame.append(0x02)
+                for i in 0..<block {
+                    let v = samples[i * 2 + channel]
+                    frame.append(UInt8(v >> 8))
+                    frame.append(UInt8(truncatingIfNeeded: v))
+                }
+            }
+            var crc: UInt16 = 0
+            for b in frame { crc = (crc << 8) ^ crc16Table[Int(UInt8(crc >> 8) ^ b)] }
+            frame.append(UInt8(crc >> 8))
+            frame.append(UInt8(truncatingIfNeeded: crc))
+            data.append(contentsOf: frame)
+        }
+        return data
+    }
+
+    // Reuse the exact #321 FLAC generator, not another fixture factorial.
+    @MainActor
+    func testIntegratedPrefetchRendererPCMParity() async throws {
+        let payload = makeRecoveryFLAC(rate: 48_000, blocks: 160)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("reference.flac")
+        try payload.write(to: file)
+        let reference = AudioDecoder()
+        reference.limiterEnabled = false
+        try reference.adopt(OpenedSource.open(url: file))
+        defer { reference.close() }
+        var expected = Data()
+        var frames = 0
+        while let buffer = try reference.readNextBuffer() {
+            let data = try XCTUnwrap(FiniteAcceptanceCapture.bytes(buffer))
+            guard data.count <= (8 << 20) - expected.count else { XCTFail("PCM bound"); return }
+            expected.append(data)
+            frames += CMSampleBufferGetNumSamples(buffer)
+        }
+        XCTAssertEqual(frames, 655_360)
+        let url = URL(string: "https://mock.local/g22-\(UUID().uuidString).flac")!
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.setScopedPayload(payload, for: url)
+        defer { MockURLProtocol.removeScopedPayload(for: url) }
+        let engine = ApoloEngine(managesSystemMediaControls: false, managesAudioSession: false)
+        engine.finiteHTTPConfiguration = makeConfiguration()
+        engine.finiteAsyncReplacementEnabled = true
+        engine.finitePrefetchEnabled = true
+        engine.limiterEnabled = false
+        engine.volume = 0
+        let epoch = engine.loadEpoch &+ 1
+        let events = DiagnosticEvents()
+        let capture = FiniteAcceptanceCapture(oldEpoch: epoch &- 1, newEpoch: epoch)
+        engine.setDiagnosticHandler { events.append($0) }
+        engine.setFiniteCommitObserver { buffer, epoch in capture.record(buffer, epoch: epoch) }
+        defer { engine.setFiniteCommitObserver(nil); engine.setDiagnosticHandler(nil); engine.stop() }
+        try await engine.load(url: url, sourceMIMEType: "audio/flac")
+        guard await Self.awaitCancellationGate(seconds: 25, ready: {
+            events.snapshot().contains { $0.hasPrefix("renderer.decoderEOF epoch=\(epoch) ") }
+        }) else { XCTFail("Missing decoder EOF"); return }
+        let got = capture.snapshot()
+        let log = events.snapshot()
+        let hits = log.filter { $0.hasPrefix("http.prefetch.hit ") }.count
+        XCTAssertGreaterThan(hits, 0)
+        XCTAssertEqual(got.frames, frames)
+        XCTAssertEqual(got.pcm, expected)
+        XCTAssertFalse(got.invalid)
+        XCTAssertFalse(log.contains { $0.hasPrefix("renderer.decodeFailure") })
+        let ack = await engine.stopFiniteAndWaitForAcceptance()
+        XCTAssertTrue(ack)
+        let released = await engine.finiteOwnerReleasedForAcceptance()
+        XCTAssertTrue(released)
+        print("G22_PREFETCH_PCM frames=\(got.frames) bytes=\(got.pcm.count) hits=\(hits) exact=\(got.pcm == expected) released=\(released)")
+    }
+
+    func testIntegratedPrefetch400FallsBackToDemand() throws {
+        let window = 1 << 20
+        let payload = Data(repeating: 0x11, count: window) + Data(repeating: 0x82, count: window)
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = payload
+        MockURLProtocol.configureFailure(offset: window, remaining: 1, status: 400)
+        let token = FiniteReadCancellation(prefetchEnabled: true)
+        let events = DiagnosticEvents()
+        let diagnostics = AudioDiagnostics()
+        diagnostics.setHandler { events.append($0) }
+        let stream = HTTPStream(url: URL(string: "https://mock.local/g22-fallback")!, headers: [:],
+                                configuration: makeConfiguration(), diagnostics: diagnostics, cancellation: token)
+        defer { token.cancel() }
+        var bytes = [UInt8](repeating: 0, count: window)
+        let first = bytes.withUnsafeMutableBufferPointer { stream.read(into: $0.baseAddress!, count: $0.count) }
+        XCTAssertEqual(first, window)
+        XCTAssertEqual(Data(bytes), Data(payload.prefix(window)))
+        let second = bytes.withUnsafeMutableBufferPointer { stream.read(into: $0.baseAddress!, count: $0.count) }
+        XCTAssertEqual(second, window)
+        XCTAssertEqual(Data(bytes), Data(payload.suffix(window)))
+        XCTAssertEqual(MockURLProtocol.requests(at: window), 2)
+        XCTAssertTrue(events.snapshot().contains("http.prefetch.fallback start=\(window)"))
+        XCTAssertFalse(stream.hasError)
+        print("G22_PREFETCH_400 exact=true requests=\(MockURLProtocol.requests(at: window))")
+    }
+
+    func testIntegratedPrefetchCancellationWakesDemand() async {
+        let gate = CancellationReadGate()
+        let token = FiniteReadCancellation(prefetchEnabled: true, trace: { phase, ns in gate.trace(phase, ns: ns) })
+        let url = URL(string: "https://cancel.local/prefetch")!
+        CancellationURLProtocol.install(gate, expectedURL: url)
+        defer { token.cancel(); CancellationURLProtocol.remove(gate) }
+        let stream = HTTPStream(url: url, headers: [:], configuration: makeCancellationConfiguration(), cancellation: token)
+        let reader = DispatchQueue(label: "g22.prefetch-reader", qos: .userInitiated)
+        reader.async {
+            var first = [UInt8](repeating: 0, count: 1 << 20)
+            let n = first.withUnsafeMutableBufferPointer { stream.read(into: $0.baseAddress!, count: $0.count) }
+            gate.trace(n == (1 << 20) ? "prefetch.firstWindowExact" : "prefetch.firstWindowFailed")
+            var next = [UInt8](repeating: 0xee, count: 4)
+            let count = next.withUnsafeMutableBufferPointer { stream.read(into: $0.baseAddress!, count: $0.count) }
+            gate.record(count: count, bytes: next, error: stream.hasError, returned: DispatchTime.now().uptimeNanoseconds)
+        }
+        guard await Self.awaitCancellationGate(seconds: 5, ready: {
+            gate.requests() == 1 && gate.traceReport().contains("prefetch.beforeWait=")
+        }) else {
+            token.cancel()
+            _ = await Self.awaitCancellationGate(seconds: 5, ready: { gate.result() != nil })
+            XCTFail("Speculative waiter not registered"); return
+        }
+        let command = DispatchTime.now().uptimeNanoseconds
+        token.cancel()
+        guard await Self.awaitCancellationGate(seconds: 5, ready: { gate.result() != nil }),
+              let result = gate.result() else { XCTFail("Speculative waiter not released"); return }
+        let ms = Double(result.returned - min(command, result.returned)) / 1e6
+        XCTAssertLessThanOrEqual(ms, 1000)
+        XCTAssertGreaterThanOrEqual(result.returned, command)
+        XCTAssertEqual(result.count, 0)
+        XCTAssertEqual(result.bytes, [0xee, 0xee, 0xee, 0xee])
+        XCTAssertTrue(result.error)
+        XCTAssertEqual(gate.requests(), 1)
+        XCTAssertTrue(gate.traceReport().contains("prefetch.firstWindowExact="))
+        print("G22_PREFETCH_CANCEL readMs=\(ms) speculativeRequests=\(gate.requests())")
+    }
+
     private func makeConfiguration() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [MockURLProtocol.self]
@@ -1745,7 +1919,18 @@ private final class CancellationURLProtocol: URLProtocol {
     }
 
     override func startLoading() {
-        guard request.url?.path == "/blocked" else { return }
+        let path = request.url?.path
+        guard path == "/blocked" || path == "/prefetch" else { return }
+        if path == "/prefetch", request.value(forHTTPHeaderField: "Range")?.hasPrefix("bytes=0-") == true,
+           let url = request.url {
+            let window = 1 << 20
+            let response = HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1",
+                                           headerFields: ["Content-Range": "bytes 0-1048575/2097152"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(repeating: 0x11, count: window))
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
         Self.gateLock.lock()
         let current = Self.expectedURL == nil || Self.expectedURL == request.url ? Self.gate : nil
         Self.gateLock.unlock()
