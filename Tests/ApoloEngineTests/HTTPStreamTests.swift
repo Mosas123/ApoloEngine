@@ -813,6 +813,8 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertFalse(snapshot.contains { $0.hasPrefix("renderer.decodeFailure epoch=901 ") })
         XCTAssertFalse(snapshot.contains { $0.hasPrefix("renderer.finishFired epoch=901 ") })
         XCTAssertFalse(replacement.isCancelled)
+        reportFiniteCommitTiming(snapshot, scenario: "replacement", epoch: 902, minimum: 1)
+        reportFiniteCommitTiming(snapshot, scenario: "rejected", epoch: 901, minimum: 0, maximum: 0)
         print("G21C_PCM_FENCE oldEpoch=901 rejected=true newEpoch=902 committed=true")
     }
 
@@ -872,6 +874,7 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertEqual(engine.currentTrack?.url, next)
         XCTAssertEqual(engine.loadEpoch, epoch)
         XCTAssertTrue(events.snapshot().contains("renderer.finiteSuccessorCommitted epoch=\(epoch)"))
+        reportFiniteCommitTiming(events.snapshot(), scenario: "successor", epoch: epoch, minimum: 2)
         print("G21C2_SUCCESSOR sameEpoch=true promoted=true pcmCommitted=true")
     }
 
@@ -990,6 +993,7 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertEqual(engine.currentTrack?.url, next)
         XCTAssertEqual(engine.loadEpoch, epoch)
         XCTAssertEqual(gate.requests(), 1)
+        reportFiniteCommitTiming(events.snapshot(), scenario: "clearQueue", epoch: epoch, minimum: 2)
         print("G21C3_CLEAR_QUEUE oldPreserved=true cancelledRequest=1 freshPCM=true")
     }
 
@@ -1026,7 +1030,39 @@ final class HTTPStreamTests: XCTestCase {
         }) else { XCTFail("Play did not resume control path"); return }
         XCTAssertFalse(token.isCancelled)
         XCTAssertFalse(events.snapshot().contains { $0.hasPrefix("renderer.finitePCMRejected epoch=903") })
+        reportFiniteCommitTiming(events.snapshot(), scenario: "pauseSeekPlay", epoch: 903, minimum: 2)
         print("G21C3_REUSABLE_CONTROL pause=true seekPCM=true play=true tokenActive=true")
+    }
+
+    // Export only sanitized, immutable snapshots from the test coordinator.
+    // The renderer callback never prints or performs I/O under the token lock.
+    private func reportFiniteCommitTiming(
+        _ events: [String], scenario: String, epoch: UInt64,
+        minimum: Int, maximum: Int? = nil,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        let prefix = "renderer.finiteCommitTiming epoch=\(epoch) "
+        let rows = events.filter { $0.hasPrefix(prefix) }
+        var valid = 0
+        for (index, row) in rows.enumerated() {
+            let fields = row.dropFirst(prefix.count).split(separator: " ")
+            guard fields.count == 2,
+                  fields[0].hasPrefix("waitNs="),
+                  fields[1].hasPrefix("holdNs="),
+                  let wait = UInt64(fields[0].dropFirst("waitNs=".count)),
+                  let hold = UInt64(fields[1].dropFirst("holdNs=".count)) else {
+                XCTFail("Malformed finite commit timing", file: file, line: line)
+                continue
+            }
+            valid += 1
+            print("G21C4_COMMIT_TIMING scenario=\(scenario) epoch=\(epoch) sample=\(index + 1) waitNs=\(wait) holdNs=\(hold)")
+        }
+        XCTAssertEqual(valid, rows.count, file: file, line: line)
+        XCTAssertGreaterThanOrEqual(valid, minimum, file: file, line: line)
+        if let maximum {
+            XCTAssertLessThanOrEqual(valid, maximum, file: file, line: line)
+        }
+        print("G21C4_COMMIT_COUNT scenario=\(scenario) epoch=\(epoch) observed=\(valid) minimum=\(minimum) maximum=\(maximum.map { String($0) } ?? "none")")
     }
 
     // Nonblocking coordination only. The measured read-return timestamp is
