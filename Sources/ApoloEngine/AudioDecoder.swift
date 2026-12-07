@@ -48,6 +48,25 @@ final class AudioDecoder {
     /// monotonic across tracks.
     var startOffsetSeconds: Double = 0
 
+    // Opt-in, queue-confined first-read trace. Production hosts leave this nil.
+    var replayReadTrace: ((String, UInt64, UInt64, UInt64, UInt64) -> Void)?
+    private func traceReplayCall<T>(_ stage: String, _ body: () -> T) -> T {
+        guard let trace = replayReadTrace else { return body() }
+        let wallStart = DispatchTime.now().uptimeNanoseconds
+        let cpuStart = Self.replayThreadCPU()
+        let value = body()
+        let cpuEnd = Self.replayThreadCPU()
+        let wallEnd = DispatchTime.now().uptimeNanoseconds
+        trace(stage, wallStart, wallEnd, cpuStart, cpuEnd)
+        return value
+    }
+
+    private static func replayThreadCPU() -> UInt64 {
+        var time = timespec()
+        guard clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time) == 0 else { return 0 }
+        return UInt64(time.tv_sec) * 1_000_000_000 + UInt64(time.tv_nsec)
+    }
+
     private var runningSamples: Int64 = 0
     private var decoderDrained = false
     private var resamplerFlushed = false
@@ -179,7 +198,7 @@ final class AudioDecoder {
 
     private func readDecodedBuffer() throws -> CMSampleBuffer? {
         guard let formatContext, let codecContext else { return nil }
-        guard let packet = ensurePacket() else { return nil }
+        guard let packet = traceReplayCall("packet", { ensurePacket() }) else { return nil }
 
         while true {
             if !readyBuffers.isEmpty {
@@ -199,7 +218,7 @@ final class AudioDecoder {
                 return nil
             }
 
-            let read = av_read_frame(formatContext, packet)
+            let read = traceReplayCall("demux") { av_read_frame(formatContext, packet) }
             if read < 0 {
                 if read == Self.avErrorEOF {
                     reachedEnd = true
@@ -227,14 +246,14 @@ final class AudioDecoder {
         _ packet: UnsafePointer<AVPacket>,
         to context: UnsafeMutablePointer<AVCodecContext>
     ) -> Bool {
-        let first = avcodec_send_packet(context, packet)
+        let first = traceReplayCall("send") { avcodec_send_packet(context, packet) }
         if first >= 0 {
             drain(context)
             return true
         }
 
         drain(context)
-        let second = avcodec_send_packet(context, packet)
+        let second = traceReplayCall("sendRetry") { avcodec_send_packet(context, packet) }
         if second < 0 {
             return false
         }
@@ -405,13 +424,13 @@ final class AudioDecoder {
     }
 
     private func drain(_ context: UnsafeMutablePointer<AVCodecContext>) {
-        guard let frame = ensureFrame() else { return }
+        guard let frame = traceReplayCall("frame", { ensureFrame() }) else { return }
 
-        while avcodec_receive_frame(context, frame) >= 0 {
-            if resampler == nil, !makeResampler(from: frame) {
+        while traceReplayCall("receive", { avcodec_receive_frame(context, frame) }) >= 0 {
+            if resampler == nil, !traceReplayCall("resamplerInit", { makeResampler(from: frame) }) {
                 continue
             }
-            append(frame)
+            traceReplayCall("append") { append(frame) }
         }
     }
 
@@ -505,7 +524,7 @@ final class AudioDecoder {
         }
         var output: UnsafeMutablePointer<UInt8>? = memory
             .assumingMemoryBound(to: UInt8.self)
-        let converted: Int32 = withUnsafeMutablePointer(to: &output) {
+        let converted: Int32 = traceReplayCall("convert") { withUnsafeMutablePointer(to: &output) {
             outputPointer in
             let source = UnsafePointer<UnsafePointer<UInt8>?>(
                 OpaquePointer(frame.pointee.extended_data)
@@ -517,7 +536,7 @@ final class AudioDecoder {
                 source,
                 samples
             )
-        }
+        } }
         guard converted > 0 else {
             free(memory)
             return

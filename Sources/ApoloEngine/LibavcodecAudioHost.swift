@@ -250,8 +250,23 @@ final class FiniteReplayPreparation: @unchecked Sendable {
                 for _ in 0..<1024 {
                     guard allowed() else { return nil }
                     reads += 1
+                    // Trace only the first read of this experimental worker.
+                    // Buffer a bounded number of events and print after the call.
+                    var events: [(String, UInt64, UInt64, UInt64, UInt64)] = []
+                    if reads == 1 {
+                        fresh.replayReadTrace = { stage, start, end, cpuStart, cpuEnd in
+                            if events.count < 64 { events.append((stage, start, end, cpuStart, cpuEnd)) }
+                        }
+                    }
+                    defer { fresh.replayReadTrace = nil }
                     let next = try fresh.readNextBuffer()
+                    fresh.replayReadTrace = nil
                     decoded = ms(entered)
+                    for (stage, start, end, cpuStart, cpuEnd) in events {
+                        let wall = Double(end - start) / 1_000_000
+                        let cpu = cpuStart > 0 && cpuEnd >= cpuStart ? String(Double(cpuEnd - cpuStart) / 1_000_000) : "unavailable"
+                        print("G22_NATIVE_READ stage=\(stage) wallMs=\(wall) threadCpuMs=\(cpu) startNs=\(start) endNs=\(end)")
+                    }
                     guard allowed() else { return nil }
                     guard let buffer = next else { outcome = .endOfStream; return nil }
                     let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
