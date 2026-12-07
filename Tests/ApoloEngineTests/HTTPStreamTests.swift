@@ -1080,6 +1080,86 @@ final class HTTPStreamTests: XCTestCase {
         print("G21C5_TOKEN_ORDER announcedWhileHeld=\(announced && started <= releaseBoundary) returnedBeforeRelease=\(prematureReturn) laterCommit=\(laterCommit) attemptNs=\(started) releaseBoundaryNs=\(releaseBoundary) returnedNs=\(returned) cancelElapsedNs=\(returned - started)")
     }
 
+    // Test-only architecture study: retirement request and renderer drain
+    // acknowledgement are distinct. Never wire this model into playback
+    // until the public API/owner queue contract has been independently proven.
+    func testFiniteRetirementModelRejectsNewAdmissionAndEarlyAck() throws {
+        let retiredFirst = FiniteRetirementModel()
+        XCTAssertTrue(retiredFirst.requestRetirement())
+        XCTAssertNil(retiredFirst.admit())
+        XCTAssertFalse(retiredFirst.isAcknowledged)
+        XCTAssertTrue(retiredFirst.ownerDidFlush())
+        XCTAssertTrue(retiredFirst.isAcknowledged)
+        XCTAssertFalse(retiredFirst.requestRetirement())
+        XCTAssertNil(retiredFirst.admit())
+
+        let inFlight = FiniteRetirementModel()
+        let ticket = try XCTUnwrap(inFlight.admit())
+        XCTAssertNil(inFlight.admit())
+        XCTAssertTrue(inFlight.requestRetirement())
+        XCTAssertNil(inFlight.admit())
+        XCTAssertFalse(inFlight.ownerDidFlush())
+        XCTAssertFalse(inFlight.isAcknowledged)
+        XCTAssertFalse(inFlight.finish(ticket + 1))
+        XCTAssertTrue(inFlight.finish(ticket))
+        XCTAssertFalse(inFlight.finish(ticket))
+        XCTAssertFalse(inFlight.isAcknowledged)
+        XCTAssertTrue(inFlight.ownerDidFlush())
+        XCTAssertTrue(inFlight.isAcknowledged)
+        XCTAssertNil(inFlight.admit())
+        print("G21C6_MODEL_ORDER retireFirst=true singleAdmission=true lateAdmissionRejected=true earlyAckRejected=true staleTicketRejected=true flushRequired=true")
+    }
+
+    func testFiniteRetirementModelRequestReturnsBeforeAdmittedWorkDrains() {
+        let model = FiniteRetirementModel()
+        let admitted = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let done = DispatchSemaphore(value: 0)
+        let events = DiagnosticEvents()
+        let owner = DispatchQueue(label: "g21c6.synthetic-owner", qos: .userInitiated)
+        owner.async {
+            defer { done.signal() }
+            guard let ticket = model.admit() else { return }
+            events.append("admitted")
+            admitted.signal()
+            // Stand-in for a slow external operation, outside model lock.
+            guard release.wait(timeout: .now() + 10) == .success else {
+                events.append("ownerTimeout")
+                _ = model.finish(ticket)
+                return
+            }
+            // Explicit counterexample to treating request return as drain:
+            // an already admitted operation can execute AFTER retirement.
+            events.append("syntheticExternalCall")
+            if model.finish(ticket) { events.append("finished") }
+            if model.ownerDidFlush() { events.append("flushedAndAcknowledged") }
+        }
+        guard admitted.wait(timeout: .now() + 10) == .success else {
+            release.signal()
+            _ = done.wait(timeout: .now() + 10)
+            XCTFail("Owner did not acquire synthetic admission"); return
+        }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let requested = model.requestRetirement()
+        let requestNs = DispatchTime.now().uptimeNanoseconds - start
+        let acknowledgedBeforeRelease = model.isAcknowledged
+        let laterAdmission = model.admit()
+        let earlyFlush = model.ownerDidFlush()
+        events.append("requestReturned")
+        release.signal()
+        guard done.wait(timeout: .now() + 10) == .success else {
+            XCTFail("Synthetic owner did not drain"); return
+        }
+        XCTAssertTrue(requested)
+        XCTAssertFalse(acknowledgedBeforeRelease)
+        XCTAssertNil(laterAdmission)
+        XCTAssertFalse(earlyFlush)
+        XCTAssertEqual(events.snapshot(), ["admitted", "requestReturned", "syntheticExternalCall", "finished", "flushedAndAcknowledged"])
+        XCTAssertTrue(model.isAcknowledged)
+        XCTAssertNil(model.admit())
+        print("G21C6_MODEL_OVERLAP requestNs=\(requestNs) admittedCallAfterRequest=true ackBeforeDrain=\(acknowledgedBeforeRelease) ackAfterFlush=\(model.isAcknowledged) lateAdmissionRejected=\(laterAdmission == nil)")
+    }
+
     // Export only sanitized, immutable snapshots from the test coordinator.
     // The renderer callback never prints or performs I/O under the token lock.
     private func reportFiniteCommitTiming(
@@ -1305,6 +1385,56 @@ private final class CancellationReadGate: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return observation
+    }
+}
+
+// Laboratory-only single-owner admission model. No real renderer, PCM,
+// token replacement, callbacks or I/O. Acknowledgement here means only that
+// the synthetic owner reported cleanup after completing its admitted work.
+private final class FiniteRetirementModel: @unchecked Sendable {
+    private let lock = NSLock()
+    private var retired = false
+    private var inFlight: UInt64?
+    private var sequence: UInt64 = 0
+    private var acknowledged = false
+
+    func admit() -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !retired, inFlight == nil else { return nil }
+        sequence += 1
+        inFlight = sequence
+        return sequence
+    }
+
+    func requestRetirement() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !retired else { return false }
+        retired = true
+        return true
+    }
+
+    func finish(_ ticket: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard inFlight == ticket else { return false }
+        inFlight = nil
+        return true
+    }
+
+    func ownerDidFlush() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard retired, inFlight == nil, !acknowledged else { return false }
+        acknowledged = true
+        return true
+    }
+
+    var isAcknowledged: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return acknowledged
     }
 }
 
