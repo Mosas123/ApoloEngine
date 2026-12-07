@@ -1498,7 +1498,113 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertTrue(snapshot.contains("renderer.finiteAsyncCancelReturned epoch=\(epoch)"))
         XCTAssertEqual(snapshot.filter { $0.hasPrefix("renderer.finiteReset epoch=\(epoch) ") }.count, 1)
         XCTAssertTrue(snapshot.contains { $0.hasPrefix("renderer.finiteReset epoch=\(epoch) ") && $0.hasSuffix("hadDecoder=1") })
-        print("G21D_STOP epoch=\(epoch) acknowledged=\(acknowledged) idle=\(engine.state == .idle) cleared=\(engine.currentTrack == nil)")
+        let released = await engine.finiteOwnerReleasedForAcceptance()
+        XCTAssertTrue(released)
+        print("G21D_STOP epoch=\(epoch) acknowledged=\(acknowledged) idle=\(engine.state == .idle) cleared=\(engine.currentTrack == nil) ownerReleased=\(released)")
+    }
+
+    @MainActor
+    func testConsolidatedAsyncStopSupersededByNewLoad() async throws {
+        try await exerciseConsolidatedRetirementSupersession(stop: true)
+    }
+
+    @MainActor
+    func testConsolidatedAsyncReplaceSupersededByNewLoad() async throws {
+        try await exerciseConsolidatedRetirementSupersession(stop: false)
+    }
+
+    @MainActor
+    private func exerciseConsolidatedRetirementSupersession(stop: Bool) async throws {
+        let fixture = try XCTUnwrap(Bundle.module.url(forResource: "tone", withExtension: "flac", subdirectory: "Fixtures"))
+        MockURLProtocol.supportsRange = true
+        let original = URL(string: "https://mock.local/g21d-owner-old-\(UUID().uuidString).flac")!
+        let intermediate = URL(string: "https://mock.local/g21d-owner-intermediate-\(UUID().uuidString).flac")!
+        let newest = URL(string: "https://mock.local/g21d-owner-new-\(UUID().uuidString).flac")!
+        MockURLProtocol.setScopedPayload(makeWAV(sampleRate: 48000, seconds: 2), for: original)
+        let flac = try Data(contentsOf: fixture)
+        MockURLProtocol.setScopedPayload(flac, for: intermediate)
+        MockURLProtocol.setScopedPayload(flac, for: newest)
+        let engine = ApoloEngine(managesSystemMediaControls: false, managesAudioSession: false)
+        engine.finiteHTTPConfiguration = makeConfiguration()
+        engine.finiteAsyncReplacementEnabled = true
+        engine.volume = 0
+        let events = DiagnosticEvents()
+        let release = DispatchSemaphore(value: 0)
+        let epoch = engine.loadEpoch &+ 1
+        let cancelStarted = "renderer.finiteAsyncCancelStarted epoch=\(epoch)"
+        let cancelReturned = "renderer.finiteAsyncCancelReturned epoch=\(epoch)"
+        engine.setDiagnosticHandler { event in
+            events.append(event)
+            // Hold the cancellation worker, not MainActor or the renderer
+            // owner, to force a newer public command before the old ack.
+            if event == cancelStarted {
+                if release.wait(timeout: .now() + 10) != .success {
+                    events.append("g21d.ownerGateTimeout")
+                }
+            }
+        }
+        defer {
+            release.signal()
+            engine.setDiagnosticHandler(nil)
+            engine.stop()
+            MockURLProtocol.removeScopedPayload(for: original)
+            MockURLProtocol.removeScopedPayload(for: intermediate)
+            MockURLProtocol.removeScopedPayload(for: newest)
+        }
+        try await engine.load(url: original, sourceMIMEType: "audio/flac")
+        guard await Self.awaitCancellationGate(seconds: 15, ready: {
+            events.snapshot().contains { $0.hasPrefix("renderer.firstPCM epoch=\(epoch) ") }
+        }) else { XCTFail("Initial PCM missing"); return }
+        let retiring = Task { @MainActor in
+            if stop {
+                return await engine.stopFiniteAndWaitForAcceptance()
+            }
+            try await engine.load(url: intermediate, sourceMIMEType: "audio/flac")
+            return false
+        }
+        let entered = await Self.awaitCancellationGate(seconds: 5, ready: {
+            events.snapshot().contains(cancelStarted)
+        })
+        guard entered else {
+            release.signal()
+            _ = try await retiring.value
+            XCTFail("Retirement worker did not enter"); return
+        }
+        let elapsedBefore = engine.elapsed
+        await engine.seek(to: 123)
+        let seekIgnored = engine.elapsed == elapsedBefore
+        let newEpoch = engine.loadEpoch &+ 1
+        do {
+            try await engine.load(url: newest, sourceMIMEType: "audio/flac")
+        } catch {
+            release.signal()
+            _ = try? await retiring.value
+            throw error
+        }
+        let newPCM = await Self.awaitCancellationGate(seconds: 5, ready: {
+            events.snapshot().contains { $0.hasPrefix("renderer.firstPCM epoch=\(newEpoch) ") }
+        })
+        let progressedBeforeReturn = !events.snapshot().contains(cancelReturned)
+        release.signal()
+        let ack = try await retiring.value
+        let snapshot = events.snapshot()
+        XCTAssertTrue(seekIgnored)
+        XCTAssertTrue(newPCM)
+        XCTAssertTrue(progressedBeforeReturn)
+        XCTAssertFalse(ack)
+        XCTAssertEqual(engine.loadEpoch, newEpoch)
+        XCTAssertEqual(engine.currentTrack?.url, newest)
+        XCTAssertFalse(snapshot.contains("g21d.ownerGateTimeout"))
+        XCTAssertFalse(snapshot.contains { $0.hasPrefix("renderer.finiteReset epoch=\(newEpoch) ") })
+        XCTAssertEqual(snapshot.filter { $0.hasPrefix("renderer.finiteReset epoch=\(epoch) ") }.count, 1)
+        if !stop {
+            XCTAssertFalse(snapshot.contains { $0.hasPrefix("renderer.firstPCM epoch=\(epoch &+ 1) ") })
+        }
+        engine.stop()
+        let released = await engine.finiteOwnerReleasedForAcceptance()
+        XCTAssertTrue(released)
+        XCTAssertEqual(engine.state, .idle)
+        print("G21D_OWNER stop=\(stop) newPCM=\(newPCM) beforeOldCancelReturn=\(progressedBeforeReturn) seekIgnored=\(seekIgnored) obsoleteAck=\(ack) ownerReleased=\(released)")
     }
 
     // Export only sanitized, immutable snapshots from the test coordinator.
