@@ -136,6 +136,11 @@ jobs:
           old_http = subprocess.check_output(["git","show",wake_candidate+":Sources/ApoloEngine/HTTPStream.swift"],text=True)
           assert Path("Sources/ApoloEngine/HTTPStream.swift").read_text() == old_http.replace("private final class B06SpeculativeWake: @unchecked Sendable {","// Internal only to permit a paired test of the exact wake primitive.\nfinal class B06SpeculativeWake: @unchecked Sendable {"), "runtime delta not permitted"
           print("G22_PAIRED_WAKE_SCOPE_PASS")
+          serial_base = "3012020439f8132feb2867e783c927eb417aed73"
+          subprocess.check_call(["git","merge-base","--is-ancestor",serial_base,"HEAD"])
+          serial_delta = set(subprocess.check_output(["git","diff","--name-only",serial_base,"HEAD"],text=True).splitlines())
+          assert serial_delta == {".github/workflows/ci.yml"}, serial_delta
+          print("G22_SERIAL_CI_ONLY_SCOPE_PASS")
           engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
           native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
           e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]
@@ -212,7 +217,8 @@ jobs:
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
           echo "Testing on: $NAME"
 
-      - name: Test
+      - name: Focused cancellation serial
+        id: focused
         run: |
           set -o pipefail
           xcodebuild test \
@@ -221,6 +227,30 @@ jobs:
             -derivedDataPath .build/DerivedData \
             -clonedSourcePackagesDirPath "$RUNNER_TEMP/a2-full-packages" \
             -disableAutomaticPackageResolution \
+            -parallel-testing-enabled NO \
+            -resultBundlePath "$RUNNER_TEMP/g22-focused-serial.xcresult" \
+            -only-testing:ApoloEngineTests/HTTPStreamTests/testBoundedReceivePrefetchCancellationWakesDemand \
+            -only-testing:ApoloEngineTests/HTTPStreamTests/testIntegratedPrefetchCancellationWakesDemand \
+            -only-testing:ApoloEngineTests/HTTPStreamTests/testFiniteCancellationDuringBlockedRange \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 120 \
+            -maximum-test-execution-time-allowance 300
+
+      - name: Full suite serial
+        if: ${{ !cancelled() && steps.focused.outcome != 'skipped' }}
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -scheme ApoloEngine \
+            -destination "platform=iOS Simulator,name=${{ steps.sim.outputs.name }}" \
+            -derivedDataPath .build/DerivedData \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/a2-full-packages" \
+            -disableAutomaticPackageResolution \
+            -parallel-testing-enabled NO \
+            -resultBundlePath "$RUNNER_TEMP/g22-full-serial.xcresult" \
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=YES \
             CODE_SIGNING_ALLOWED=NO \
