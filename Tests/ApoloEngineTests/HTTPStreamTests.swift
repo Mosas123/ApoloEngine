@@ -588,7 +588,7 @@ final class HTTPStreamTests: XCTestCase {
     }
 
     // Stop a real synchronous read while the URLProtocol withholds delivery.
-    func testFiniteCancellationDuringBlockedRange() {
+    func testFiniteCancellationDuringBlockedRange() async {
         let gate = CancellationReadGate()
         let token = FiniteReadCancellation(trace: { phase, ns in
             gate.trace(phase, ns: ns)
@@ -599,7 +599,10 @@ final class HTTPStreamTests: XCTestCase {
         let stream = HTTPStream(url: URL(string: "https://cancel.local/blocked")!,
                                 headers: [:], configuration: makeCancellationConfiguration(),
                                 cancellation: token)
-        DispatchQueue.global(qos: .userInitiated).async {
+        // Match the production host: an owned serial user-initiated queue.
+        // The test coordinator suspends rather than blocking an XCTest thread.
+        let reader = DispatchQueue(label: "g21a.finite-reader", qos: .userInitiated)
+        reader.async {
             gate.trace("worker.enter")
             var bytes = [UInt8](repeating: 0xee, count: 4)
             let count = bytes.withUnsafeMutableBufferPointer {
@@ -610,9 +613,9 @@ final class HTTPStreamTests: XCTestCase {
             gate.record(count: count, bytes: bytes, error: stream.hasError, returned: returned)
         }
         defer { token.cancel() }
-        guard gate.started.wait(timeout: .now() + 5) == .success else {
+        guard await awaitCancellationGate(gate.started, seconds: 5) else {
             token.cancel()
-            _ = gate.done.wait(timeout: .now() + 5)
+            _ = await awaitCancellationGate(gate.done, seconds: 5)
             XCTFail("Blocked Range did not reach the isolated URLProtocol")
             return
         }
@@ -623,7 +626,7 @@ final class HTTPStreamTests: XCTestCase {
         gate.trace("test.cancelReturned", ns: cancelReturned)
         // Allow cleanup/reporting time, but enforce the original 1 s read
         // deadline against the recorded return instant, not XCTest scheduling.
-        guard gate.done.wait(timeout: .now() + 5) == .success,
+        guard await awaitCancellationGate(gate.done, seconds: 5),
               let result = gate.result() else {
             XCTFail("Read did not return after cancellation")
             return
@@ -638,6 +641,21 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertEqual(result.bytes, [0xee, 0xee, 0xee, 0xee])
         XCTAssertTrue(result.error)
         XCTAssertEqual(gate.requests(), 1)
+    }
+
+    // Nonblocking coordination only. The measured read-return timestamp is
+    // still taken inside the synchronous reader, and the 1 s budget is intact.
+    private func awaitCancellationGate(_ signal: DispatchSemaphore, seconds: Double) async -> Bool {
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(seconds * 1_000_000_000)
+        while DispatchTime.now().uptimeNanoseconds < deadline {
+            if signal.wait(timeout: .now()) == .success { return true }
+            do {
+                try await Task.sleep(nanoseconds: 5_000_000)
+            } catch {
+                return false
+            }
+        }
+        return signal.wait(timeout: .now()) == .success
     }
 
     private func makeCancellationConfiguration() -> URLSessionConfiguration {
