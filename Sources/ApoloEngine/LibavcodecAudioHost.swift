@@ -64,14 +64,20 @@ final class FiniteSuccessorLifetime: @unchecked Sendable {
         old?.cancel()
     }
 
-    func invalidate() {
+    // Retire publication identity immediately, but transfer the potentially
+    // blocking token cancellation to the caller. No external work in lock.
+    func takeRetiredTokens() -> (FiniteReadCancellation?, FiniteReadCancellation?) {
         lock.lock()
+        defer { lock.unlock() }
         invalidated = true
-        let old = active
-        let reserved = pending
+        let tokens = (active, pending)
         active = nil
         pending = nil
-        lock.unlock()
+        return tokens
+    }
+
+    func invalidate() {
+        let (old, reserved) = takeRetiredTokens()
         old?.cancel()
         reserved?.cancel()
     }
@@ -337,6 +343,44 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             let end = DispatchTime.now().uptimeNanoseconds
             diagnostics.emit("renderer.finiteInvalidation epoch=\(epoch) beginNs=\(begin) endNs=\(end)")
         }
+    }
+
+    // Isolated opt-in candidate, not called by existing engine Stop/Replace.
+    // A return of true acknowledges this exact owner's reset. False means
+    // no matching owner (never installed or already superseded); it must
+    // not be interpreted as an acknowledgement for a newer source.
+    @MainActor
+    func retireFiniteSourceAndWait() async -> Bool {
+        guard let retired = detachSubmittedLifetime() else { return false }
+        let epoch = currentPlaybackEpoch
+        let (active, pending) = retired.takeRetiredTokens()
+        diagnostics.emit("renderer.finiteAsyncRetirementStarted epoch=\(epoch)")
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                self.diagnostics.emit("renderer.finiteAsyncCancelStarted epoch=\(epoch)")
+                // Preserve the exact token commit fence. Waiting is off the
+                // main actor and not on the decoder/renderer owner queue.
+                active?.cancel()
+                pending?.cancel()
+                self.diagnostics.emit("renderer.finiteAsyncCancelReturned epoch=\(epoch)")
+                self.queue.async {
+                    guard self.finiteLifetime === retired else {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                    self.reset()
+                    continuation.resume(returning: true)
+                }
+            }
+        }
+    }
+
+    private func detachSubmittedLifetime() -> FiniteSuccessorLifetime? {
+        submittedLock.lock()
+        defer { submittedLock.unlock() }
+        let previous = submittedLifetime
+        submittedLifetime = nil
+        return previous
     }
 
     private func acceptsControl(lifetime: FiniteSuccessorLifetime?) -> Bool {
