@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import CryptoKit
 import AetherLibavformat
 import AetherLibavutil
@@ -13,6 +14,8 @@ final class HTTPStream: @unchecked Sendable {
     private let url: URL
     private let headers: [String: String]
     private let session: URLSession
+    private let boundedDelegate: B06BoundedDelegate?
+    private let spoolBudget: B06SpoolBudget
     private let diagnostics: AudioDiagnostics?
     private let cancellation: FiniteReadCancellation?
     private let chunkSize = 1 << 20
@@ -22,6 +25,7 @@ final class HTTPStream: @unchecked Sendable {
     private var cache = Data()
     private var cacheStart: Int64 = 0
     private var fullData: Data?
+    private var spool: B06DiskSpool?
     private var loadError: Error?
     private var position: Int64 = 0
     private var previousResponseURL: URL?
@@ -33,7 +37,8 @@ final class HTTPStream: @unchecked Sendable {
         headers: [String: String],
         configuration: URLSessionConfiguration = .default,
         diagnostics: AudioDiagnostics? = nil,
-        cancellation: FiniteReadCancellation? = nil
+        cancellation: FiniteReadCancellation? = nil,
+        spoolBudget: B06SpoolBudget = .shared
     ) {
         self.url = url
         self.headers = headers
@@ -41,7 +46,15 @@ final class HTTPStream: @unchecked Sendable {
         self.cancellation = cancellation
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 600
-        session = URLSession(configuration: configuration)
+        self.spoolBudget = spoolBudget
+        if cancellation?.boundedReceiveEnabled == true {
+            let delegate = B06BoundedDelegate()
+            boundedDelegate = delegate
+            session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        } else {
+            boundedDelegate = nil
+            session = URLSession(configuration: configuration)
+        }
     }
 
     deinit {
@@ -69,6 +82,31 @@ final class HTTPStream: @unchecked Sendable {
             return 0
         }
 
+        // Disk I/O stays on the serial AVIO owner, outside the token lock.
+        // Only the final bounded copy and cursor publication are admitted.
+        lock.lock()
+        let disk = spool
+        lock.unlock()
+        if let disk {
+            do {
+                let amount = min(count, chunkSize, disk.length - Int(start))
+                guard amount > 0 else { return 0 }
+                let bytes = try disk.read(at: start, count: amount)
+                guard bytes.count == amount else { throw URLError(.cannotDecodeContentData) }
+                if let cancellation, !cancellation.beginActive() { return 0 }
+                defer { cancellation?.endActive() }
+                lock.lock()
+                defer { lock.unlock() }
+                bytes.withUnsafeBytes { raw in
+                    buffer.update(from: raw.baseAddress!.assumingMemoryBound(to: UInt8.self), count: amount)
+                }
+                position += Int64(amount)
+                return amount
+            } catch {
+                fail(error)
+                return 0
+            }
+        }
         // Linearize synchronous byte copy against cancellation, not AVIO ownership.
         if let cancellation, !cancellation.beginActive() {
             fail(URLError(.cancelled))
@@ -169,6 +207,11 @@ final class HTTPStream: @unchecked Sendable {
             lock.unlock()
             return false
         }
+        if let spool {
+            let ok = start < Int64(spool.length)
+            lock.unlock()
+            return ok
+        }
         if let fullData {
             let ok = start < Int64(fullData.count)
             lock.unlock()
@@ -192,7 +235,7 @@ final class HTTPStream: @unchecked Sendable {
 
     private func ensureSize() {
         lock.lock()
-        let known = totalSize != nil || fullData != nil
+        let known = totalSize != nil || fullData != nil || spool != nil
         lock.unlock()
         if known { return }
         _ = fetch(from: 0)
@@ -247,10 +290,10 @@ final class HTTPStream: @unchecked Sendable {
                 cancellation?.tracePhase("fetch.failure.afterStore")
                 return false
 
-            case .success(let (http, data)):
+            case .success(let (http, data, disk)):
                 diagnostics?.emit(
                     "http.range start=\(start) status=\(http.statusCode) "
-                        + "bytes=\(data.count) attempt=\(attempt + 1) "
+                        + "bytes=\(disk?.length ?? data.count) attempt=\(attempt + 1) "
                         + "ms=\(AudioDiagnostics.elapsedMs(since: requestStarted))"
                 )
                 let parsedRange = Self.parseContentRange(http.value(forHTTPHeaderField: "Content-Range"))
@@ -312,10 +355,17 @@ final class HTTPStream: @unchecked Sendable {
                     }
                     defer { cancellation?.endActive() }
                     lock.lock()
-                    fullData = data
-                    totalSize = Int64(data.count)
+                    if boundedDelegate != nil, let oldSize = totalSize,
+                       oldSize != Int64(disk?.length ?? data.count) {
+                        lock.unlock()
+                        fail(URLError(.badServerResponse))
+                        return false
+                    }
+                    spool = disk
+                    fullData = disk == nil ? data : nil
+                    totalSize = Int64(disk?.length ?? data.count)
                     cacheStart = 0
-                    cache = data
+                    cache = disk == nil ? data : Data()
                     lock.unlock()
                     return true
 
@@ -360,7 +410,31 @@ final class HTTPStream: @unchecked Sendable {
             forHTTPHeaderField: "Range"
         )
 
+        if boundedDelegate != nil {
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        }
         return request
+    }
+
+    // One result per registered task, shared by demand and speculation.
+    private func makeRangeFetch(start: Int64, end: Int64, speculative: Bool)
+        -> (URLSessionDataTask, FetchResult, DispatchSemaphore) {
+        let result = FetchResult(start: start, end: end, speculative: speculative, budget: spoolBudget)
+        let request = rangeRequest(from: start, through: end)
+        if let boundedDelegate {
+            let task = session.dataTask(with: request)
+            boundedDelegate.register(task, result)
+            return (task, result, result.done)
+        }
+        let task = session.dataTask(with: request) { data, response, error in
+            result.set(data: data, response: response, error: error)
+        }
+        return (task, result, result.done)
+    }
+
+    private func removeRangeFetch(_ task: URLSessionDataTask, result: FetchResult, abort: Error? = nil) {
+        boundedDelegate?.remove(task)
+        if let abort { result.finish(abort) }
     }
 
     // Reuses #321's one-window algorithm, with #320/#335's actual token.
@@ -370,14 +444,11 @@ final class HTTPStream: @unchecked Sendable {
         guard let cancellation, cancellation.prefetchEnabled,
               prefetched == nil, start >= 0, start < total, let responseURL else { return }
         let length = min(Int64(chunkSize), total - start)
-        let result = FetchResult()
-        let waiter = DispatchSemaphore(value: 0)
-        let request = rangeRequest(from: start, through: start + length - 1)
-        let task = session.dataTask(with: request) { data, response, error in
-            result.set(data: data, response: response, error: error)
-            waiter.signal()
+        let (task, result, waiter) = makeRangeFetch(start: start, end: start + length - 1, speculative: true)
+        guard cancellation.start(task, waiter: waiter) else {
+            removeRangeFetch(task, result: result, abort: URLError(.cancelled))
+            return
         }
-        guard cancellation.start(task, waiter: waiter) else { return }
         prefetched = PrefetchedRange(offset: start, length: length, total: total,
                                      responseURL: responseURL, result: result,
                                      waiter: waiter, task: task)
@@ -389,6 +460,7 @@ final class HTTPStream: @unchecked Sendable {
         prefetched = nil
         slot.task.cancel()
         cancellation?.finish(slot.task)
+        removeRangeFetch(slot.task, result: slot.result, abort: URLError(.cancelled))
         diagnostics?.emit("http.prefetch.discard start=\(slot.offset)")
     }
 
@@ -404,7 +476,10 @@ final class HTTPStream: @unchecked Sendable {
         cancellation.tracePhase("prefetch.afterWait")
         if !ready || cancellation.isCancelled { slot.task.cancel() }
         cancellation.finish(slot.task)
-        if cancellation.isCancelled { return false }
+        let cancelled = cancellation.isCancelled
+        removeRangeFetch(slot.task, result: slot.result,
+                         abort: cancelled ? URLError(.cancelled) : (!ready ? URLError(.timedOut) : nil))
+        if cancelled { return false }
         let fetched = slot.result.value()
         guard ready, fetched.error == nil,
               let http = fetched.response as? HTTPURLResponse,
@@ -433,16 +508,11 @@ final class HTTPStream: @unchecked Sendable {
 
     private func requestRange(
         from start: Int64, through end: Int64
-    ) -> Result<(HTTPURLResponse, Data), Error> {
-        let request = rangeRequest(from: start, through: end)
-        let result = FetchResult()
-        let semaphore = DispatchSemaphore(value: 0)
-        let task = session.dataTask(with: request) { data, response, error in
-            result.set(data: data, response: response, error: error)
-            semaphore.signal()
-        }
+    ) -> Result<(HTTPURLResponse, Data, B06DiskSpool?), Error> {
+        let (task, result, semaphore) = makeRangeFetch(start: start, end: end, speculative: false)
         if let cancellation {
             guard cancellation.start(task, waiter: semaphore) else {
+                removeRangeFetch(task, result: result, abort: URLError(.cancelled))
                 return .failure(URLError(.cancelled))
             }
         } else {
@@ -452,6 +522,7 @@ final class HTTPStream: @unchecked Sendable {
             cancellation?.tracePhase("request.beforeFinish")
             cancellation?.finish(task)
             cancellation?.tracePhase("request.afterFinish")
+            removeRangeFetch(task, result: result)
         }
 
         cancellation?.tracePhase("request.beforeWait")
@@ -461,10 +532,12 @@ final class HTTPStream: @unchecked Sendable {
         // delivered completion. A late result is private to this request.
         if cancellation?.isCancelled == true {
             cancellation?.tracePhase("request.cancelObserved")
+            removeRangeFetch(task, result: result, abort: URLError(.cancelled))
             return .failure(URLError(.cancelled))
         }
         if wait == .timedOut {
             task.cancel()
+            removeRangeFetch(task, result: result, abort: URLError(.timedOut))
             return .failure(URLError(.timedOut))
         }
 
@@ -476,7 +549,7 @@ final class HTTPStream: @unchecked Sendable {
               let data = fetched.data else {
             return .failure(URLError(.badServerResponse))
         }
-        return .success((http, data))
+        return .success((http, data, fetched.spool))
     }
 
     private func fail(_ error: Error) {
@@ -519,9 +592,12 @@ final class FiniteReadCancellation: @unchecked Sendable {
     // Optional numeric phase observer for the focused cancellation regression.
     // No observer is invoked while the token or stream lock is held.
     let prefetchEnabled: Bool
+    let boundedReceiveEnabled: Bool
 
-    init(prefetchEnabled: Bool = false, trace: (@Sendable (String, UInt64) -> Void)? = nil) {
+    init(prefetchEnabled: Bool = false, boundedReceiveEnabled: Bool = false,
+         trace: (@Sendable (String, UInt64) -> Void)? = nil) {
         self.prefetchEnabled = prefetchEnabled
+        self.boundedReceiveEnabled = boundedReceiveEnabled
         self.trace = trace
     }
 
@@ -596,24 +672,267 @@ private struct PrefetchedRange {
     let task: URLSessionDataTask
 }
 
+// Adapted from #252/#257: application-owned incremental accumulator.
+// The default completion-body path remains unchanged unless opted in.
 private final class FetchResult: @unchecked Sendable {
+    let done = DispatchSemaphore(value: 0)
     private let lock = NSLock()
-    private var data: Data?
+    private let start: Int64
+    private let end: Int64
+    private let speculative: Bool
+    private let budget: B06SpoolBudget
+    private var body = Data()
+    private var spool: B06DiskSpool?
     private var response: URLResponse?
     private var error: Error?
+    private var completed = false
+    private var rejected = false
+    private var expected: Int64 = -1
+    private var limit = 0
+    private var accepted = 0
 
-    func set(data: Data?, response: URLResponse?, error: Error?) {
-        lock.lock()
-        self.data = data
-        self.response = response
-        self.error = error
-        lock.unlock()
+    init(start: Int64, end: Int64, speculative: Bool, budget: B06SpoolBudget) {
+        self.start = start; self.end = end; self.speculative = speculative; self.budget = budget
     }
 
-    func value() -> (data: Data?, response: URLResponse?, error: Error?) {
+    // Completion handler for the unchanged, non-opt-in path.
+    func set(data: Data?, response: URLResponse?, error: Error?) {
         lock.lock()
-        defer { lock.unlock() }
-        return (data, response, error)
+        guard !completed else { lock.unlock(); return }
+        body = data ?? Data()
+        self.response = response
+        self.error = error ?? (data == nil ? URLError(.badServerResponse) : nil)
+        completed = true
+        lock.unlock()
+        done.signal()
+    }
+
+    func header(_ raw: URLResponse) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !completed, !rejected, let http = raw as? HTTPURLResponse else {
+            rejected = true; return false
+        }
+        response = http
+        switch http.statusCode {
+        case 206:
+            guard let range = HTTPStream.parseContentRange(http.value(forHTTPHeaderField: "Content-Range")),
+                  range.start == start, range.end <= end,
+                  range.end - range.start < 1 << 20 else {
+                rejected = true; return false
+            }
+            expected = range.end - range.start + 1
+            limit = Int(expected)
+            if http.expectedContentLength >= 0 && http.expectedContentLength != expected {
+                rejected = true; return false
+            }
+        case 200:
+            // A speculative request must never download a whole resource.
+            guard !speculative else { rejected = true; return false }
+            expected = http.expectedContentLength
+            if expected >= 0 && expected <= 2 << 20 {
+                limit = 2 << 20
+            } else {
+                limit = 16 << 20
+                guard expected <= Int64(limit) else { rejected = true; return false }
+                do { spool = try B06DiskSpool(budget: budget) }
+                catch { self.error = error; rejected = true; return false }
+            }
+        default:
+            // Keep the existing numeric 400 diagnostic sample, never its
+            // entire response body; do not poison retryable status handling.
+            limit = 4096
+        }
+        return true
+    }
+
+    func receive(_ chunk: Data) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !completed, !rejected, let http = response as? HTTPURLResponse else { return false }
+        if http.statusCode != 200 && http.statusCode != 206 {
+            let room = max(0, limit - body.count)
+            if room > 0 { body.append(contentsOf: chunk.prefix(room)) }
+            return true
+        }
+        guard chunk.count <= limit - accepted else {
+            rejected = true; body = Data(); spool = nil; return false
+        }
+        if let spool {
+            do { try spool.append(chunk) }
+            catch { self.error = error; rejected = true; self.spool = nil; return false }
+        } else {
+            body.append(chunk)
+        }
+        accepted += chunk.count
+        return true
+    }
+
+    func finish(_ error: Error?) {
+        lock.lock()
+        guard !completed else { lock.unlock(); return }
+        completed = true
+        if self.error == nil { self.error = error }
+        if !rejected, self.error == nil, let http = response as? HTTPURLResponse,
+           http.statusCode == 200 || http.statusCode == 206 {
+            if accepted == 0 || (expected >= 0 && Int64(accepted) != expected) {
+                rejected = true
+            }
+        }
+        if rejected { self.error = self.error ?? URLError(.badServerResponse) }
+        if self.error != nil { body = Data(); spool = nil }
+        lock.unlock()
+        done.signal()
+    }
+
+    func value() -> (data: Data?, response: URLResponse?, error: Error?, spool: B06DiskSpool?) {
+        lock.lock(); defer { lock.unlock() }
+        return (body, response, error, spool)
+    }
+}
+
+// Same task registry as the #252 prototype. No callback owns the stream or AVIO.
+private final class B06BoundedDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: [Int: FetchResult] = [:]
+    func register(_ task: URLSessionTask, _ result: FetchResult) {
+        lock.lock(); pending[task.taskIdentifier] = result; lock.unlock()
+    }
+    func remove(_ task: URLSessionTask) {
+        lock.lock(); pending.removeValue(forKey: task.taskIdentifier); lock.unlock()
+    }
+    private func lookup(_ task: URLSessionTask) -> FetchResult? {
+        lock.lock(); defer { lock.unlock() }; return pending[task.taskIdentifier]
+    }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        completionHandler(lookup(dataTask)?.header(response) == true ? .allow : .cancel)
+    }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        if lookup(dataTask)?.receive(data) != true { dataTask.cancel() }
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lookup(task)?.finish(error)
+    }
+}
+
+private struct B06SpoolQuotaError: Error {}
+
+// #258/#259 reservation ledger, process-local, not physical disk allocation.
+// Failed cleanup keeps its reservation. No scan or recursive deletion.
+final class B06SpoolBudget: @unchecked Sendable {
+    static let shared = B06SpoolBudget(limit: 12 << 20)
+    let limit: Int
+    private let lock = NSLock()
+    private var used = 0, peak = 0, denied = 0, cleanupFailures = 0
+    private struct Retired {
+        let identity: B06SpoolIdentity
+        let bytes: Int
+    }
+    private var retired: [URL: Retired] = [:]
+    init(limit: Int) { precondition(limit > 0); self.limit = limit }
+    func reserve(_ n: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard n >= 0, n <= limit - used else { denied += 1; return false }
+        used += n; peak = max(peak, used); return true
+    }
+    fileprivate func retireOrRelease(_ url: URL, identity: B06SpoolIdentity, bytes: Int) {
+        lock.lock(); defer { lock.unlock() }
+        precondition(bytes >= 0 && bytes <= used && retired[url] == nil)
+        if Self.unlinkOwned(url, identity) { used -= bytes }
+        else { retired[url] = Retired(identity: identity, bytes: bytes); cleanupFailures += 1 }
+    }
+    fileprivate func recordCleanupFailure() { lock.lock(); cleanupFailures += 1; lock.unlock() }
+    // Only closed registered files; never remove unknown paths.
+    func recoverRetired() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        var count = 0
+        for (url, entry) in Array(retired) {
+            if Self.unlinkOwned(url, entry.identity) {
+                used -= entry.bytes; retired.removeValue(forKey: url); count += 1
+            }
+        }
+        return count
+    }
+    func snapshot() -> (used: Int, peak: Int, denied: Int, cleanupFailures: Int, retired: Int) {
+        lock.lock(); defer { lock.unlock() }
+        return (used, peak, denied, cleanupFailures, retired.count)
+    }
+    private static func unlinkOwned(_ url: URL, _ identity: B06SpoolIdentity) -> Bool {
+        guard (try? B06SpoolIdentity.fromPath(url.path)) == identity,
+              url.path.withCString({ Darwin.unlink($0) }) == 0 else { return false }
+        _ = url.deletingLastPathComponent().path.withCString { Darwin.rmdir($0) }
+        return true
+    }
+}
+
+// #259 single-link file identity, private exclusively managed directory.
+fileprivate struct B06SpoolIdentity: Equatable {
+    let device: Int64
+    let inode: UInt64
+    private init(_ info: stat) throws {
+        guard (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG), info.st_nlink == 1 else {
+            throw URLError(.cannotRemoveFile)
+        }
+        device = Int64(info.st_dev); inode = UInt64(info.st_ino)
+    }
+    static func fromFD(_ fd: Int32) throws -> Self {
+        var info = stat()
+        guard Darwin.fstat(fd, &info) == 0 else { throw URLError(.cannotOpenFile) }
+        return try Self(info)
+    }
+    static func fromPath(_ path: String) throws -> Self {
+        var info = stat()
+        guard path.withCString({ Darwin.lstat($0, &info) }) == 0 else { throw URLError(.cannotOpenFile) }
+        return try Self(info)
+    }
+}
+
+// #257 spool with #258 reserve-before-write and #259 checked unlink.
+// Exclusive creation, no mmap or full-file Data load. Owner transfers only
+// after completion; no concurrent AVIO close from the cancellation caller.
+private final class B06DiskSpool: @unchecked Sendable {
+    private let url: URL
+    private let file: FileHandle
+    private let identity: B06SpoolIdentity
+    private let budget: B06SpoolBudget
+    private var reserved = 0
+    private(set) var length = 0
+    init(budget: B06SpoolBudget) throws {
+        self.budget = budget
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("apolo-b06-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let path = directory.appendingPathComponent("body")
+        let fd = path.path.withCString { Darwin.open($0, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600)) }
+        guard fd >= 0 else {
+            _ = directory.path.withCString { Darwin.rmdir($0) }
+            throw URLError(.cannotCreateFile)
+        }
+        do {
+            identity = try B06SpoolIdentity.fromFD(fd)
+        } catch {
+            _ = Darwin.close(fd)
+            _ = path.path.withCString { Darwin.unlink($0) }
+            _ = directory.path.withCString { Darwin.rmdir($0) }
+            throw error
+        }
+        file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        url = path
+    }
+    func append(_ data: Data) throws {
+        guard budget.reserve(data.count) else { throw B06SpoolQuotaError() }
+        reserved += data.count
+        try file.write(contentsOf: data)
+        length += data.count
+    }
+    func read(at offset: Int64, count: Int) throws -> Data {
+        try file.seek(toOffset: UInt64(offset))
+        return try file.read(upToCount: count) ?? Data()
+    }
+    deinit {
+        do {
+            try file.close()
+            budget.retireOrRelease(url, identity: identity, bytes: reserved)
+        } catch { budget.recordCleanupFailure() }
     }
 }
 
