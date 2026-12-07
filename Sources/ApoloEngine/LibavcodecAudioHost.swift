@@ -121,6 +121,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private var finiteLifetime: FiniteSuccessorLifetime?
     private var finiteConfiguration: URLSessionConfiguration = .default
     private var awaitingSuccessorPCM = false
+    // Internal acceptance seam. Queue-owned, nil in normal playback.
+    private var finiteCommitObserver: (@Sendable (CMSampleBuffer, UInt64) -> Void)?
     private var timeObserver: Any?
     private var automaticFlushObserver: NSObjectProtocol?
     // A route flush can leave the timebase playing without any enqueued PCM.
@@ -829,8 +831,15 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 + " rateNs=\(rateNs) enqueueNs=\(afterEnqueue - beforeEnqueue)"
                 + " first=\(first ? 1 : 0) successor=\(successorFirst ? 1 : 0)")
         }
+        // Synchronous observation of the actual submitted buffer, only
+        // after releasing the cancellation lock. No acoustic claim.
+        finiteCommitObserver?(buffer, epoch)
         if let firstEvent { diagnostics.emit(firstEvent) }
         if successorFirst { diagnostics.emit("renderer.finiteSuccessorFirstPCM epoch=\(epoch)") }
+    }
+
+    func setFiniteCommitObserver(_ observer: (@Sendable (CMSampleBuffer, UInt64) -> Void)?) {
+        queue.async { [weak self] in self?.finiteCommitObserver = observer }
     }
 
     func enqueueNext(_ track: ApoloTrack) {
