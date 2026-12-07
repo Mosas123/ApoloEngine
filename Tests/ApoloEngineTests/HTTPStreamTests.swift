@@ -562,9 +562,9 @@ final class HTTPStreamTests: XCTestCase {
 
     func testFiniteCancellationBeforeTaskRegistration() {
         let token = FiniteReadCancellation()
-        let session = URLSession(configuration: makeConfiguration())
+        let session = URLSession(configuration: makeCancellationConfiguration())
         defer { session.invalidateAndCancel() }
-        let task = session.dataTask(with: URL(string: "https://mock.local/pre-register")!)
+        let task = session.dataTask(with: URL(string: "https://cancel.local/pre-register")!)
         token.cancel()
         XCTAssertFalse(token.start(task, waiter: DispatchSemaphore(value: 0)))
         XCTAssertTrue(token.isCancelled)
@@ -575,10 +575,10 @@ final class HTTPStreamTests: XCTestCase {
     // This tests the new independent wake-up, not Foundation's callback timing.
     func testFiniteCancellationWakesRegisteredWaiterWithoutCompletion() {
         let token = FiniteReadCancellation()
-        let session = URLSession(configuration: makeConfiguration())
+        let session = URLSession(configuration: makeCancellationConfiguration())
         defer { session.invalidateAndCancel() }
         let waiter = DispatchSemaphore(value: 0)
-        let task = session.dataTask(with: URL(string: "https://mock.local/token-waiter")!)
+        let task = session.dataTask(with: URL(string: "https://cancel.local/token-waiter")!)
         XCTAssertTrue(token.start(task, waiter: waiter))
         token.cancel()
         XCTAssertEqual(waiter.wait(timeout: .now() + 1), .success)
@@ -590,29 +590,53 @@ final class HTTPStreamTests: XCTestCase {
     // Stop a real synchronous read while the URLProtocol withholds delivery.
     func testFiniteCancellationDuringBlockedRange() {
         let token = FiniteReadCancellation()
-        let started = DispatchSemaphore(value: 0)
-        MockURLProtocol.holdNextRequest(started: started)
-        MockURLProtocol.supportsRange = true
-        MockURLProtocol.payload = Data([1, 2, 3, 4])
-        let stream = HTTPStream(url: URL(string: "https://mock.local/blocked")!,
-                                headers: [:], configuration: makeConfiguration(),
+        let gate = CancellationReadGate()
+        CancellationURLProtocol.install(gate)
+        defer { CancellationURLProtocol.remove(gate) }
+        let stream = HTTPStream(url: URL(string: "https://cancel.local/blocked")!,
+                                headers: [:], configuration: makeCancellationConfiguration(),
                                 cancellation: token)
-        let done = DispatchSemaphore(value: 0)
         DispatchQueue.global(qos: .userInitiated).async {
             var bytes = [UInt8](repeating: 0xee, count: 4)
             let count = bytes.withUnsafeMutableBufferPointer {
                 stream.read(into: $0.baseAddress!, count: $0.count)
             }
-            XCTAssertEqual(count, 0)
-            XCTAssertEqual(bytes, [0xee, 0xee, 0xee, 0xee])
-            XCTAssertTrue(stream.hasError)
-            done.signal()
+            let returned = DispatchTime.now().uptimeNanoseconds
+            gate.record(count: count, bytes: bytes, error: stream.hasError, returned: returned)
         }
         defer { token.cancel() }
-        XCTAssertEqual(started.wait(timeout: .now() + 5), .success)
+        guard gate.started.wait(timeout: .now() + 5) == .success else {
+            token.cancel()
+            _ = gate.done.wait(timeout: .now() + 5)
+            XCTFail("Blocked Range did not reach the isolated URLProtocol")
+            return
+        }
+        let command = DispatchTime.now().uptimeNanoseconds
         token.cancel()
-        XCTAssertEqual(done.wait(timeout: .now() + 1), .success)
-        XCTAssertEqual(MockURLProtocol.requests(at: 0), 1)
+        let cancelReturned = DispatchTime.now().uptimeNanoseconds
+        // Allow cleanup/reporting time, but enforce the original 1 s read
+        // deadline against the recorded return instant, not XCTest scheduling.
+        guard gate.done.wait(timeout: .now() + 5) == .success,
+              let result = gate.result() else {
+            XCTFail("Read did not return after cancellation")
+            return
+        }
+        let readMs = Double(result.returned - min(command, result.returned)) / 1_000_000
+        let cancelMs = Double(cancelReturned - command) / 1_000_000
+        print("G21A_BLOCKED_RANGE readMs=\(readMs) cancelMs=\(cancelMs) requests=\(gate.requests())")
+        XCTAssertGreaterThanOrEqual(result.returned, command)
+        XCTAssertLessThanOrEqual(readMs, 1_000, "Read return exceeds the original budget")
+        XCTAssertLessThanOrEqual(cancelMs, 1_000, "Cancel call exceeds the budget")
+        XCTAssertEqual(result.count, 0)
+        XCTAssertEqual(result.bytes, [0xee, 0xee, 0xee, 0xee])
+        XCTAssertTrue(result.error)
+        XCTAssertEqual(gate.requests(), 1)
+    }
+
+    private func makeCancellationConfiguration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [CancellationURLProtocol.self]
+        return configuration
     }
 
     private func makeConfiguration() -> URLSessionConfiguration {
@@ -662,6 +686,79 @@ final class HTTPStreamTests: XCTestCase {
     }
 }
 
+// Dedicated protocol for token tests. Late URLSession activity cannot affect
+// the ordinary HTTP fixture's counters or consume the blocked-range gate.
+private final class CancellationURLProtocol: URLProtocol {
+    private static let gateLock = NSLock()
+    nonisolated(unsafe) private static var gate: CancellationReadGate?
+
+    static func install(_ value: CancellationReadGate) {
+        gateLock.lock()
+        gate = value
+        gateLock.unlock()
+    }
+
+    static func remove(_ value: CancellationReadGate) {
+        gateLock.lock()
+        if gate === value { gate = nil }
+        gateLock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host == "cancel.local"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard request.url?.path == "/blocked" else { return }
+        Self.gateLock.lock()
+        let current = Self.gate
+        Self.gateLock.unlock()
+        current?.requestStarted()
+        // Intentionally withhold the response. No delayed delivery touches
+        // XCTest or another test's shared fixture.
+    }
+
+    override func stopLoading() {}
+}
+
+private final class CancellationReadGate: @unchecked Sendable {
+    let started = DispatchSemaphore(value: 0)
+    let done = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var count = 0
+    private var observation: (count: Int, bytes: [UInt8], error: Bool, returned: UInt64)?
+
+    func requestStarted() {
+        lock.lock()
+        count += 1
+        lock.unlock()
+        started.signal()
+    }
+
+    func requests() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+
+    func record(count: Int, bytes: [UInt8], error: Bool, returned: UInt64) {
+        lock.lock()
+        observation = (count, bytes, error, returned)
+        lock.unlock()
+        done.signal()
+    }
+
+    func result() -> (count: Int, bytes: [UInt8], error: Bool, returned: UInt64)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return observation
+    }
+}
+
 private final class DiagnosticEvents: @unchecked Sendable {
     private let lock = NSLock()
     private var events: [String] = []
@@ -689,13 +786,6 @@ private final class MockURLProtocol: URLProtocol {
     nonisolated(unsafe) private static var failureStatus: Int?
     nonisolated(unsafe) private static var requestOffsets: [Int] = []
     nonisolated(unsafe) private static var requestEnds: [(Int, Int)] = []
-    nonisolated(unsafe) private static var heldRequestStarted: DispatchSemaphore?
-
-    static func holdNextRequest(started: DispatchSemaphore) {
-        failureLock.lock()
-        heldRequestStarted = started
-        failureLock.unlock()
-    }
 
     static func resetFailures() {
         failureLock.lock()
@@ -704,7 +794,6 @@ private final class MockURLProtocol: URLProtocol {
         failureStatus = nil
         requestOffsets = []
         requestEnds = []
-        heldRequestStarted = nil
         rejectOvershoot = false
         failureLock.unlock()
     }
@@ -755,13 +844,7 @@ private final class MockURLProtocol: URLProtocol {
             && Self.failuresRemaining > 0
         if shouldFail { Self.failuresRemaining -= 1 }
         let injectedStatus = Self.failureStatus
-        let held = Self.heldRequestStarted
-        Self.heldRequestStarted = nil
         Self.failureLock.unlock()
-        if let held {
-            held.signal()
-            return // Deliberately no response; cancel must release the reader.
-        }
 
         if Self.rejectOvershoot && rawEnd >= full.count {
             let response = HTTPURLResponse(url: url, statusCode: 400, httpVersion: "HTTP/1.1", headerFields: [:])!
