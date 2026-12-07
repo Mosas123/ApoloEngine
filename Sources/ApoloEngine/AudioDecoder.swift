@@ -63,12 +63,16 @@ final class AudioDecoder {
     func open(
         url: URL,
         httpHeaders: [String: String],
-        diagnostics: AudioDiagnostics? = nil
+        diagnostics: AudioDiagnostics? = nil,
+        finiteCancellation: FiniteReadCancellation? = nil,
+        sessionConfiguration: URLSessionConfiguration = .default
     ) throws {
         let source = try OpenedSource.open(
             url: url,
             httpHeaders: httpHeaders,
-            diagnostics: diagnostics
+            sessionConfiguration: sessionConfiguration,
+            diagnostics: diagnostics,
+            finiteCancellation: finiteCancellation
         )
         try adopt(source)
     }
