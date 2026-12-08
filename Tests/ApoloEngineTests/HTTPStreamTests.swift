@@ -2414,6 +2414,48 @@ final class HTTPStreamTests: XCTestCase {
         print("G22_RECOVERED_PUBLICATION commits=\(count) bytes=\(accepted.count) requests=\(MockURLProtocol.observedOffsets().count)")
     }
 
+    @MainActor
+    func testExperimentalRecoveredPCMRealRendererAcceptance() async throws {
+        let rate: Int32 = 48_000
+        let original = makeRecoveryFLAC(rate: Int(rate), blocks: 4)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-real-renderer.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let reference = try decodeIntegratedHandoffPCM(url)
+        let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+        XCTAssertEqual(verified.verdict, .match)
+        MockURLProtocol.resetFailures()
+        let diagnostics = AudioDiagnostics()
+        let events = DiagnosticEvents()
+        let capture = FiniteAcceptanceCapture(oldEpoch: 910, newEpoch: 911)
+        diagnostics.setHandler { event in
+            events.append(event)
+            if event == "renderer.recoveredPCMPrepared epoch=911 index=1" {
+                token.cancel()
+            }
+        }
+        let host = LibavcodecAudioHost(onState: { _, _ in }, onTime: { _, _ in },
+                                       onTrackChange: { _, _ in }, diagnostics: diagnostics)
+        host.volume = 0
+        host.setFiniteCommitObserver { buffer, epoch in capture.record(buffer, epoch: epoch) }
+        defer { host.stop(); diagnostics.setHandler(nil) }
+        let count = await host.submitRecoveredPCMForAcceptance(
+            verified: verified, rate: rate, boundary: 4096, epoch: 911, cancellation: token)
+        let result = capture.snapshot()
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(result.frames, 4096)
+        XCTAssertEqual(result.pcm, reference.bytes.subdata(in: (4096*8)..<(8192*8)))
+        XCTAssertFalse(result.invalid)
+        XCTAssertTrue(token.isCancelled)
+        XCTAssertTrue(events.snapshot().contains("renderer.recoveredPCMPrepared epoch=911 index=1"))
+        XCTAssertFalse(events.snapshot().contains("renderer.recoveredCleanupFailed epoch=911"))
+        XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+        print("G22_REAL_RENDERER_RECOVERY commits=\(count) frames=\(result.frames) bytes=\(result.pcm.count) requests=\(MockURLProtocol.observedOffsets().count)")
+    }
+
     func testIntegratedVerifiedHandoffCleanupAndCancellation() throws {
         let original = makeWAV(sampleRate: 48_000, seconds: 0.25)
         let url = try XCTUnwrap(URL(string: "https://mock.local/g22-handoff-cleanup.wav"))

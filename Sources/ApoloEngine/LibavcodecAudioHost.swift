@@ -1244,6 +1244,83 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         if successorFirst { diagnostics.emit("renderer.finiteSuccessorFirstPCM epoch=\(epoch)") }
     }
 
+    // Explicit experimental renderer acceptance path, not called by ApoloEngine.
+    // Install a dedicated finite lifetime, prepare off the renderer queue,
+    // then consume only buffers read from its transferred owner. The host
+    // remains paused; this validates real enqueue, not acoustic output.
+    @MainActor
+    func submitRecoveredPCMForAcceptance(
+        verified: FiniteSourceIdentity.IdentityObservation,
+        rate: Int32, boundary: Int64, epoch: UInt64,
+        cancellation token: FiniteReadCancellation
+    ) async -> Int {
+        let lifetime = FiniteSuccessorLifetime(initial: token)
+        let stamp = FinitePublicationStamp(lifetime: lifetime, token: token)
+        let availability = FiniteDecoderLease.FormatAvailability()
+        let producer = FiniteDecoderLease.Producer(availability: availability)
+        let ready: Bool = await withCheckedContinuation { continuation in
+            if !availability.start(completion: { continuation.resume(returning: $0) }) {
+                continuation.resume(returning: false)
+            }
+        }
+        guard ready, !token.isCancelled else { return 0 }
+        installLifetime(lifetime)
+        let deadline = DispatchTime.now() + 2
+        let prepared: Result<FiniteDecoderLease, Error>? = await withCheckedContinuation { continuation in
+            if !producer.submit(verified: verified, stamp: stamp, epoch: epoch, boundary: boundary,
+                                rate: rate, deadline: deadline,
+                                completion: { continuation.resume(returning: $0) }) {
+                continuation.resume(returning: nil)
+            }
+        }
+        guard case let .success(lease)? = prepared else { return 0 }
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                defer { availability.retire(); try? lease.abandon() }
+                guard self.submittedSnapshot() === lifetime, stamp.isCurrent else {
+                    continuation.resume(returning: 0)
+                    return
+                }
+                self.reset()
+                self.setPlaybackEpoch(epoch)
+                self.finiteLifetime = lifetime
+                self.finiteCancellation = token
+                self.setPublicationStamp(stamp)
+                guard let owner = try? lease.take(stamp: stamp, epoch: epoch, boundary: boundary,
+                                                  rate: rate, deadline: deadline) else {
+                    continuation.resume(returning: 0)
+                    return
+                }
+                let fence = FiniteDecoderLease.PublicationFence(stamp: stamp, epoch: epoch,
+                                                                rate: rate, boundary: boundary)
+                var committed = 0
+                // Bounded acceptance only: at most two buffers. Do not
+                // introduce a refill loop or interfere with normal playback.
+                for _ in 0..<2 {
+                    guard self.renderer.isReadyForMoreMediaData,
+                          let pcm = try? owner.read(stamp: stamp, epoch: epoch) else { break }
+                    self.diagnostics.emit("renderer.recoveredPCMPrepared epoch=\(epoch) index=\(committed)")
+                    let snapshot = self.publicationSnapshot()
+                    guard snapshot.epoch == epoch, let current = snapshot.stamp,
+                          self.finiteLifetime === lifetime, self.finiteCancellation === token,
+                          self.submittedSnapshot() === lifetime else { break }
+                    let end = Self.endSeconds(of: pcm)
+                    guard fence.commit(pcm, stamp: current, epoch: snapshot.epoch, submit: { buffer in
+                        self.renderer.enqueue(buffer)
+                        self.timelineEnd = max(self.timelineEnd, end)
+                    }) else { break }
+                    committed += 1
+                    self.finiteCommitObserver?(pcm, epoch)
+                }
+                fence.retire()
+                do { try owner.close() }
+                catch { self.diagnostics.emit("renderer.recoveredCleanupFailed epoch=\(epoch)") }
+                // Return only after resource close. Renderer remains paused.
+                continuation.resume(returning: committed)
+            }
+        }
+    }
+
     // Owner-queue snapshot after a command, not a heap or acoustic oracle.
     @MainActor
     func finiteOwnerReleasedForAcceptance() async -> Bool {
