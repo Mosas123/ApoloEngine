@@ -127,7 +127,9 @@ jobs:
           assert lease_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, lease_delta
           old_host = subprocess.check_output(["git","show",lease_base+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
           new_host = Path("Sources/ApoloEngine/LibavcodecAudioHost.swift").read_text()
-          assert old_host.split("/// libavcodec ->",1)[0] == new_host.split("// Experimental ownership increment",1)[0]
+          abandonment_candidate = "5b4c69f42ae8da8fb52ef9547b159fa7aa15967f"
+          prior_publication_host = subprocess.check_output(["git","show",abandonment_candidate+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
+          assert old_host.split("/// libavcodec ->",1)[0] == prior_publication_host.split("// Experimental ownership increment",1)[0]
           assert old_host.split("/// libavcodec ->",1)[1] == new_host.split("/// libavcodec ->",1)[1]
           print("G22_DECODER_LEASE_SCOPE_PASS")
           cross_queue_candidate = "70a357237f89aabc1bcd10001e038d818a09e1e1"
@@ -140,9 +142,16 @@ jobs:
           consolidated_delta = set(subprocess.check_output(["git","diff","--name-only",cross_queue_candidate,consolidated_candidate],text=True).splitlines())
           assert consolidated_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/AudioDecoder.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, consolidated_delta
           print("G22_CONSOLIDATED_LEASE_SCOPE_PASS")
-          abandonment_delta = set(subprocess.check_output(["git","diff","--name-only",consolidated_candidate,"HEAD"],text=True).splitlines())
+          subprocess.check_call(["git","merge-base","--is-ancestor",abandonment_candidate,"HEAD"])
+          abandonment_delta = set(subprocess.check_output(["git","diff","--name-only",consolidated_candidate,abandonment_candidate],text=True).splitlines())
           assert abandonment_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, abandonment_delta
           print("G22_LEASE_ABANDONMENT_SCOPE_PASS")
+          publication_delta = set(subprocess.check_output(["git","diff","--name-only",abandonment_candidate,"HEAD"],text=True).splitlines())
+          assert publication_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, publication_delta
+          prefix = new_host.split("// Experimental ownership increment",1)[0]
+          prefix = prefix.split("    // Experimental final publication fence.",1)[0] + "    func promote(" + prefix.split("    func promote(",1)[1]
+          assert prefix == prior_publication_host.split("// Experimental ownership increment",1)[0]
+          print("G22_RECOVERED_PUBLICATION_SCOPE_PASS")
           engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
           native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
           e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]

@@ -39,6 +39,18 @@ final class FiniteSuccessorLifetime: @unchecked Sendable {
         return matches && !token.isCancelled
     }
 
+    // Experimental final publication fence. The body must be a bounded
+    // synchronous commit, never decoding, cleanup, diagnostics or callbacks.
+    // Registry retirement and token cancellation both linearize against it.
+    fileprivate func commitCurrent(_ token: FiniteReadCancellation, _ body: () -> Void) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !invalidated, active === token, token.beginActive() else { return false }
+        defer { token.endActive() }
+        body()
+        return true
+    }
+
     func promote(_ token: FiniteReadCancellation) -> Bool {
         lock.lock()
         guard !invalidated, pending === token else { lock.unlock(); return false }
@@ -93,6 +105,60 @@ struct FinitePublicationStamp: Sendable {
 // Experimental ownership increment, not connected to the active host.
 // The file and decoder move together; no decoder is exposed to callers.
 final class FiniteDecoderLease: @unchecked Sendable {
+    final class PublicationFence: @unchecked Sendable {
+        private let lock = NSLock()
+        private let stamp: FinitePublicationStamp
+        private let epoch: UInt64
+        private let rate: Int32
+        private var frontier: Int64
+        private var retired = false
+
+        init(stamp: FinitePublicationStamp, epoch: UInt64, rate: Int32, boundary: Int64) {
+            self.stamp = stamp
+            self.epoch = epoch
+            self.rate = rate
+            frontier = boundary
+        }
+
+        // Only on the consuming queue. The submit closure is the actual
+        // synchronous enqueue boundary, not a reservation to enqueue later.
+        // Never reenter this fence, lifetime or token from submit.
+        @discardableResult
+        func commit(_ buffer: CMSampleBuffer, stamp consumer: FinitePublicationStamp,
+                    epoch: UInt64, submit: (CMSampleBuffer) -> Void) -> Bool {
+            let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
+            let frames = Int64(CMSampleBufferGetNumSamples(buffer))
+            guard let description = CMSampleBufferGetFormatDescription(buffer),
+                  let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description),
+                  asbd.pointee.mSampleRate == Double(rate),
+                  asbd.pointee.mChannelsPerFrame == 2,
+                  asbd.pointee.mFormatID == kAudioFormatLinearPCM,
+                  asbd.pointee.mBytesPerFrame == 8,
+                  asbd.pointee.mFramesPerPacket == 1,
+                  asbd.pointee.mBitsPerChannel == 32,
+                  asbd.pointee.mFormatFlags == (kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked),
+                  [44_100, 48_000].contains(rate), frames > 0 else { return false }
+            guard lock.try() else { return false }
+            defer { lock.unlock() }
+            guard !retired, stamp.lifetime === consumer.lifetime, stamp.token === consumer.token,
+                  self.epoch == epoch, frontier >= 0,
+                  CMTimeCompare(pts, CMTime(value: frontier, timescale: rate)) == 0 else { return false }
+            let (next, overflow) = frontier.addingReportingOverflow(frames)
+            guard !overflow else { return false }
+            return stamp.lifetime.commitCurrent(stamp.token) {
+                submit(buffer)
+                frontier = next
+            }
+        }
+
+        // Retirement of the local publication path; no decoder/file work.
+        func retire() {
+            lock.lock()
+            retired = true
+            lock.unlock()
+        }
+    }
+
     // One lifetime-scoped warmup, at most two immutable PCM descriptions.
     // No implicit retry, no waiting for CoreMedia, no global cache.
     final class FormatAvailability: @unchecked Sendable {

@@ -2347,6 +2347,73 @@ final class HTTPStreamTests: XCTestCase {
         print("G22_LEASE_ABANDONMENT rate=\(rate) bytes=\(bytes.count) requests=\(MockURLProtocol.observedOffsets().count)")
     }
 
+    func testExperimentalRecoveredPCMFinalPublicationFence() throws {
+        let rate: Int32 = 48_000
+        let original = makeRecoveryFLAC(rate: Int(rate), blocks: 4)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-publication-fence.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let reference = try decodeIntegratedHandoffPCM(url)
+        MockURLProtocol.resetFailures()
+        let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let lifetime = FiniteSuccessorLifetime(initial: token)
+        let stamp = FinitePublicationStamp(lifetime: lifetime, token: token)
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+        XCTAssertEqual(verified.verdict, .match)
+        MockURLProtocol.resetFailures()
+        let deadline = DispatchTime.now() + 2
+        let lease = try FiniteDecoderLease.prepare(verified: verified, stamp: stamp, epoch: 7,
+                                                   boundary: 4096, rate: rate, deadline: deadline)
+        let owner = try XCTUnwrap(lease.take(stamp: stamp, epoch: 7, boundary: 4096,
+                                            rate: rate, deadline: deadline))
+        defer { try? owner.close() }
+        let fence = FiniteDecoderLease.PublicationFence(stamp: stamp, epoch: 7, rate: rate, boundary: 4096)
+        let first = try XCTUnwrap(owner.read(stamp: stamp, epoch: 7))
+        let second = try XCTUnwrap(owner.read(stamp: stamp, epoch: 7))
+        let alias = FinitePublicationStamp(lifetime: FiniteSuccessorLifetime(initial: token), token: token)
+        let foreignToken = FiniteReadCancellation()
+        let foreign = FinitePublicationStamp(lifetime: FiniteSuccessorLifetime(initial: foreignToken), token: foreignToken)
+        var count = 0
+        var accepted = Data()
+        func submit(_ buffer: CMSampleBuffer) {
+            count += 1
+            accepted.append(FiniteAcceptanceCapture.bytes(buffer) ?? Data())
+        }
+        XCTAssertFalse(fence.commit(first, stamp: alias, epoch: 7, submit: submit))
+        XCTAssertFalse(fence.commit(first, stamp: foreign, epoch: 7, submit: submit))
+        XCTAssertFalse(fence.commit(first, stamp: stamp, epoch: 8, submit: submit))
+        XCTAssertFalse(fence.commit(second, stamp: stamp, epoch: 7, submit: submit))
+        XCTAssertEqual(count, 0)
+        XCTAssertTrue(fence.commit(first, stamp: stamp, epoch: 7, submit: submit))
+        XCTAssertFalse(fence.commit(first, stamp: stamp, epoch: 7, submit: submit))
+        let localRetired = FiniteDecoderLease.PublicationFence(stamp: stamp, epoch: 7, rate: rate, boundary: 8192)
+        localRetired.retire()
+        XCTAssertFalse(localRetired.commit(second, stamp: stamp, epoch: 7, submit: submit))
+        XCTAssertTrue(fence.commit(second, stamp: stamp, epoch: 7, submit: submit))
+        let third = try XCTUnwrap(owner.read(stamp: stamp, epoch: 7))
+        let successor = try XCTUnwrap(lifetime.reserve())
+        let pending = FinitePublicationStamp(lifetime: lifetime, token: successor)
+        let pendingFence = FiniteDecoderLease.PublicationFence(stamp: pending, epoch: 7, rate: rate, boundary: 12288)
+        XCTAssertFalse(pendingFence.commit(third, stamp: pending, epoch: 7, submit: submit))
+        XCTAssertTrue(lifetime.promote(successor))
+        // A buffer decoded before retirement must never reach the old sink.
+        XCTAssertFalse(fence.commit(third, stamp: stamp, epoch: 7, submit: submit))
+        XCTAssertFalse(fence.commit(third, stamp: pending, epoch: 7, submit: submit))
+        XCTAssertEqual(count, 2)
+        XCTAssertEqual(accepted, reference.bytes.subdata(in: (4096*8)..<(12288*8)))
+        XCTAssertThrowsError(try owner.read(stamp: stamp, epoch: 7))
+        try owner.close()
+        // A current identity is not sufficient if its token was cancelled.
+        let cancelledFence = FiniteDecoderLease.PublicationFence(stamp: pending, epoch: 7, rate: rate, boundary: 12288)
+        successor.cancel()
+        XCTAssertFalse(cancelledFence.commit(third, stamp: pending, epoch: 7, submit: submit))
+        XCTAssertEqual(count, 2)
+        XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+        print("G22_RECOVERED_PUBLICATION commits=\(count) bytes=\(accepted.count) requests=\(MockURLProtocol.observedOffsets().count)")
+    }
+
     func testIntegratedVerifiedHandoffCleanupAndCancellation() throws {
         let original = makeWAV(sampleRate: 48_000, seconds: 0.25)
         let url = try XCTUnwrap(URL(string: "https://mock.local/g22-handoff-cleanup.wav"))
