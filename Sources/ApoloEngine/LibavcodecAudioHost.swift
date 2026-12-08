@@ -113,6 +113,8 @@ final class FiniteDecoderLease: @unchecked Sendable {
         private(set) var frames: Int64 = 0
         let rate: Int32
 
+        init(rate: Int32) { self.rate = rate }
+
         mutating func append(_ buffer: CMSampleBuffer) -> Bool {
             let count = Int64(CMSampleBufferGetNumSamples(buffer))
             guard [44_100, 48_000].contains(rate), count > 0,
