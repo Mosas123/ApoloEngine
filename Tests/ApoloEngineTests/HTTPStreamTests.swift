@@ -2578,6 +2578,51 @@ final class HTTPStreamTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testExperimentalPersistentReplacementRealRefill() async throws {
+        let rate: Int32 = 48_000
+        let original = makeRecoveryFLAC(rate: Int(rate), blocks: 4)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-persistent-replace.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let reference = try decodeIntegratedHandoffPCM(url)
+        for reject in [false, true] {
+            let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+            let verified = FiniteSourceIdentity.observeIdentity(
+                url: url, configuration: makeConfiguration(), cancellation: token,
+                expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+            XCTAssertEqual(verified.verdict, .match)
+            MockURLProtocol.resetFailures()
+            let capture = FiniteAcceptanceCapture(oldEpoch: 950, newEpoch: 951)
+            let events = DiagnosticEvents()
+            let diagnostics = AudioDiagnostics()
+            diagnostics.setHandler { events.append($0) }
+            let host = LibavcodecAudioHost(onState: { state, epoch in
+                events.append("test.replace epoch=\(epoch) state=\(state)")
+            }, onTime: { _, _ in }, onTrackChange: { _, _ in }, diagnostics: diagnostics)
+            host.volume = 0
+            host.setFiniteCommitObserver { buffer, epoch in capture.record(buffer, epoch: epoch) }
+            defer { host.stop(); diagnostics.setHandler(nil) }
+            let accepted = await host.loadRecoveredOwnerForAcceptance(
+                verified: verified, rate: rate, epoch: 951, cancellation: token,
+                replaceAfterFirstCommit: true, rejectReplacement: reject)
+            XCTAssertTrue(accepted)
+            let expected = "renderer.recoveredReplacement committed=\(!reject) boundary=4096"
+            guard await Self.awaitCancellationGate(seconds: 10, ready: {
+                let snapshot = events.snapshot()
+                return snapshot.contains(expected)
+                    && snapshot.contains("test.replace epoch=951 state=finished")
+                    && snapshot.filter { $0 == "renderer.recoveredRefillCleanup success=true" }.count == (reject ? 1 : 2)
+            }) else { XCTFail("Replacement incomplete: \(events.snapshot())"); return }
+            let pcm = capture.snapshot()
+            XCTAssertEqual(pcm.frames, 16384)
+            XCTAssertEqual(pcm.pcm, reference.bytes)
+            XCTAssertFalse(pcm.invalid)
+            XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+            print("G22_PERSISTENT_REPLACE reject=\(reject) frames=\(pcm.frames) bytes=\(pcm.pcm.count) requests=0 cleanup=true")
+        }
+    }
+
     func testIntegratedVerifiedHandoffCleanupAndCancellation() throws {
         let original = makeWAV(sampleRate: 48_000, seconds: 0.25)
         let url = try XCTUnwrap(URL(string: "https://mock.local/g22-handoff-cleanup.wav"))

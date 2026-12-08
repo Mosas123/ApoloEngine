@@ -178,10 +178,17 @@ jobs:
           refill_host = subprocess.check_output(["git","show",refill_candidate+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
           assert refill_host.split("/// libavcodec ->",1)[0] == midstream_host.split("/// libavcodec ->",1)[0]
           print("G22_REAL_REFILL_SCOPE_PASS")
-          control_delta = set(subprocess.check_output(["git","diff","--name-only",refill_candidate,"HEAD"],text=True).splitlines())
+          control_candidate = "e4850259820147d07b2b2495968cb4d21003ece5"
+          subprocess.check_call(["git","merge-base","--is-ancestor",control_candidate,"HEAD"])
+          control_delta = set(subprocess.check_output(["git","diff","--name-only",refill_candidate,control_candidate],text=True).splitlines())
           assert control_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, control_delta
-          assert new_host.split("/// libavcodec ->",1)[0] == refill_host.split("/// libavcodec ->",1)[0]
+          control_host = subprocess.check_output(["git","show",control_candidate+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
+          assert control_host.split("/// libavcodec ->",1)[0] == refill_host.split("/// libavcodec ->",1)[0]
           print("G22_REFILL_CONTROL_SCOPE_PASS")
+          replace_delta = set(subprocess.check_output(["git","diff","--name-only",control_candidate,"HEAD"],text=True).splitlines())
+          assert replace_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, replace_delta
+          assert new_host.split("/// libavcodec ->",1)[0] == control_host.split("/// libavcodec ->",1)[0]
+          print("G22_PERSISTENT_REPLACE_SCOPE_PASS")
           engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
           native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
           e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]

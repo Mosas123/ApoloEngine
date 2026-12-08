@@ -514,6 +514,17 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private var recoveredSession = false
     private var recoveredFailed = false
     private var recoveredGeneration: UInt64?
+    private var recoveredReplacementPlan: RecoveredReplacementPlan?
+    private var recoveredReplacementPending = false
+    private var recoveredCommittedFrames: Int64 = 0
+
+    // One-shot acceptance plan; never installed by the normal host load.
+    private struct RecoveredReplacementPlan: Sendable {
+        let verified: FiniteSourceIdentity.IdentityObservation
+        let rate: Int32
+        let formats: FiniteDecoderLease.FormatAvailability
+        let reject: Bool
+    }
     // Owned only on the decoder queue; the engine may cancel the token,
     // never the decoder or AVIO context, from its main actor.
     private var finiteCancellation: FiniteReadCancellation?
@@ -1036,7 +1047,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     }
 
     private func startRequesting() {
-        guard !requesting, decoder != nil || recoveredOwner != nil,
+        guard !requesting, !recoveredReplacementPending, decoder != nil || recoveredOwner != nil,
               finiteCancellation?.isCancelled != true else { return }
         requesting = true
         renderer.requestMediaDataWhenReady(on: queue) { [weak self] in
@@ -1066,7 +1077,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         // it wants more, so control commands queued on this serial queue
         // (pause, seek, load) run between refill steps instead of waiting for
         // a long burst to finish.
-        guard !stopCancelledFiniteRead(), renderer.isReadyForMoreMediaData else { return }
+        guard !stopCancelledFiniteRead(), !recoveredReplacementPending,
+              renderer.isReadyForMoreMediaData else { return }
         guard decoder != nil || recoveredOwner != nil else {
             requesting = false
             return
@@ -1118,6 +1130,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             if recoveredOwner != nil {
                 if !enqueueRecoveredRefill(buffer) {
                     failRecoveredRefill("Recovered PCM publication rejected")
+                } else if let plan = recoveredReplacementPlan {
+                    recoveredReplacementPlan = nil
+                    beginRecoveredReplacement(plan)
                 }
             } else {
                 enqueueDecoded(buffer)
@@ -1569,7 +1584,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     @MainActor
     func loadRecoveredOwnerForAcceptance(
         verified: FiniteSourceIdentity.IdentityObservation,
-        rate: Int32, epoch: UInt64, cancellation token: FiniteReadCancellation
+        rate: Int32, epoch: UInt64, cancellation token: FiniteReadCancellation,
+        replaceAfterFirstCommit: Bool = false, rejectReplacement: Bool = false
     ) async -> Bool {
         guard !token.isCancelled else { return false }
         let lifetime = FiniteSuccessorLifetime(initial: token)
@@ -1581,8 +1597,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 continuation.resume(returning: false)
             }
         }
-        defer { formats.retire() }
+        // The optional replacement plan owns the ready formats until it is consumed.
         guard ready, matchesRecoveredControl(lifetime, generation: generation), stamp.isCurrent else {
+            formats.retire()
             retireAcceptanceLifetime(lifetime)
             return false
         }
@@ -1595,7 +1612,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 continuation.resume(returning: nil)
             }
         }
-        guard let lease else { retireAcceptanceLifetime(lifetime); return false }
+        guard let lease else { formats.retire(); retireAcceptanceLifetime(lifetime); return false }
         let accepted: Bool = await withCheckedContinuation { continuation in
             queue.async {
                 guard self.matchesRecoveredControl(lifetime, generation: generation), stamp.isCurrent,
@@ -1618,6 +1635,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 self.recoveredSession = true
                 self.recoveredGeneration = generation
                 self.recoveredOwner = owner
+                if replaceAfterFirstCommit {
+                    self.recoveredReplacementPlan = RecoveredReplacementPlan(
+                        verified: verified, rate: rate, formats: formats, reject: rejectReplacement)
+                }
                 self.recoveredFence = FiniteDecoderLease.PublicationFence(
                     stamp: stamp, epoch: epoch, rate: rate, boundary: 0)
                 self.wantsToPlay = true
@@ -1626,6 +1647,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 continuation.resume(returning: true)
             }
         }
+        if !accepted || !replaceAfterFirstCommit { formats.retire() }
         if !accepted { retireAcceptanceLifetime(lifetime) }
         return accepted
     }
@@ -1656,6 +1678,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             }
             self.renderer.enqueue(buffer)
             self.timelineEnd = end
+            self.recoveredCommittedFrames += Int64(CMSampleBufferGetNumSamples(buffer))
         })
         submittedLock.unlock()
         guard committed else { return false }
@@ -1664,16 +1687,87 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         return true
     }
 
-    private func retireRecoveredOwner() {
-        recoveredFence?.retire()
-        recoveredFence = nil
-        guard let owner = recoveredOwner else { return }
-        recoveredOwner = nil
+    // Invoked after an actual enqueue, on the owner queue. Freeze refill at
+    // that exact committed frame; original remains authoritative until the
+    // replacement's first PCM is accepted by the same publication fence.
+    private func beginRecoveredReplacement(_ plan: RecoveredReplacementPlan) {
+        let snapshot = publicationSnapshot()
+        guard let stamp = snapshot.stamp, let original = recoveredOwner,
+              let generation = recoveredGeneration, !recoveredFailed,
+              matchesRecoveredControl(stamp.lifetime, generation: generation) else {
+            plan.formats.retire()
+            return
+        }
+        let boundary = recoveredCommittedFrames
+        recoveredReplacementPending = true
+        requesting = false
+        renderer.stopRequestingMediaData()
+        let producer = FiniteDecoderLease.Producer(availability: plan.formats)
+        let deadline = DispatchTime.now() + 2
+        let requested = plan.reject ? boundary + 1 : boundary
+        let admitted = producer.submit(verified: plan.verified, stamp: stamp,
+            epoch: snapshot.epoch, boundary: requested, rate: plan.rate, deadline: deadline) { result in
+            self.queue.async {
+                plan.formats.retire()
+                let lease = try? result.get()
+                guard self.recoveredOwner === original, self.recoveredReplacementPending,
+                      self.matchesRecoveredControl(stamp.lifetime, generation: generation),
+                      self.recoveredCommittedFrames == boundary, stamp.isCurrent else {
+                    DispatchQueue.global(qos: .userInitiated).async { try? lease?.abandon() }
+                    if self.recoveredOwner === original {
+                        self.failRecoveredRefill("Recovered replacement invalidated")
+                    }
+                    return
+                }
+                self.recoveredReplacementPending = false
+                if let lease, self.renderer.isReadyForMoreMediaData,
+                   let candidate = try? lease.take(stamp: stamp, epoch: snapshot.epoch,
+                         boundary: boundary, rate: plan.rate, deadline: deadline) {
+                    if let first = try? candidate.read(stamp: stamp, epoch: snapshot.epoch),
+                       self.enqueueRecoveredRefill(first) {
+                        self.recoveredOwner = candidate
+                        self.closeRecoveredOwner(original)
+                        self.diagnostics.emit("renderer.recoveredReplacement committed=true boundary=\(boundary)")
+                    } else {
+                        self.closeRecoveredOwner(candidate)
+                        self.diagnostics.emit("renderer.recoveredReplacement committed=false boundary=\(boundary)")
+                    }
+                } else {
+                    DispatchQueue.global(qos: .userInitiated).async { try? lease?.abandon() }
+                    self.diagnostics.emit("renderer.recoveredReplacement committed=false boundary=\(boundary)")
+                }
+                guard self.matchesRecoveredControl(stamp.lifetime, generation: generation), stamp.isCurrent else {
+                    self.failRecoveredRefill("Recovered replacement invalidated")
+                    return
+                }
+                self.startRequesting()
+            }
+        }
+        if !admitted {
+            plan.formats.retire()
+            recoveredReplacementPending = false
+            diagnostics.emit("renderer.recoveredReplacement committed=false boundary=\(boundary)")
+            startRequesting()
+        }
+    }
+
+    private func closeRecoveredOwner(_ owner: FiniteDecoderLease.Owner) {
         let diagnostics = self.diagnostics
         DispatchQueue.global(qos: .userInitiated).async {
             do { try owner.close(); diagnostics.emit("renderer.recoveredRefillCleanup success=true") }
             catch { diagnostics.emit("renderer.recoveredRefillCleanup success=false") }
         }
+    }
+
+    private func retireRecoveredOwner() {
+        recoveredReplacementPlan?.formats.retire()
+        recoveredReplacementPlan = nil
+        recoveredReplacementPending = false
+        recoveredFence?.retire()
+        recoveredFence = nil
+        guard let owner = recoveredOwner else { return }
+        recoveredOwner = nil
+        closeRecoveredOwner(owner)
     }
 
     private func failRecoveredRefill(_ reason: String) {
@@ -1799,6 +1893,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         recoveredSession = false
         recoveredFailed = false
         recoveredGeneration = nil
+        recoveredCommittedFrames = 0
         let closed = measured ? DispatchTime.now().uptimeNanoseconds : 0
         finiteCancellation = nil
         finiteLifetime = nil
