@@ -149,9 +149,72 @@ final class FiniteReplayPreparation: @unchecked Sendable {
         }
     }
 
+    // One lifetime-scoped warmup, at most two immutable PCM descriptions.
+    // No implicit retry, no waiting for CoreMedia, no global cache.
+    final class FormatAvailability: @unchecked Sendable {
+        private enum State {
+            case idle, preparing, ready(AudioDecoder.ReplayPCMFormat, AudioDecoder.ReplayPCMFormat)
+            case failed, retired
+        }
+        private let lock = NSLock()
+        private var state: State = .idle
+        private let queue = DispatchQueue(label: "com.apolo.engine.g22.formats", qos: .userInitiated)
+
+        @discardableResult
+        func start(completion: @escaping @Sendable (Bool) -> Void = { _ in }) -> Bool {
+            guard lock.try() else { return false }
+            guard case .idle = state else { lock.unlock(); return false }
+            state = .preparing
+            lock.unlock()
+            queue.async {
+                let first = try? AudioDecoder.ReplayPCMFormat(rate: 44_100)
+                self.lock.lock()
+                let stillPreparing: Bool
+                if case .preparing = self.state { stillPreparing = true } else { stillPreparing = false }
+                self.lock.unlock()
+                guard stillPreparing else { completion(false); return }
+                let second = first == nil ? nil : try? AudioDecoder.ReplayPCMFormat(rate: 48_000)
+                self.lock.lock()
+                var published = false
+                if case .preparing = self.state {
+                    if let first, let second {
+                        self.state = .ready(first, second)
+                        published = true
+                    } else {
+                        self.state = .failed
+                    }
+                }
+                self.lock.unlock()
+                completion(published)
+            }
+            return true
+        }
+
+        // A contended lock, missing rate, or not-ready state all fail closed.
+        func readyFormat(rate: Int32) -> AudioDecoder.ReplayPCMFormat? {
+            guard lock.try() else { return nil }
+            defer { lock.unlock() }
+            guard case let .ready(first, second) = state else { return nil }
+            switch rate {
+            case 44_100: return first
+            case 48_000: return second
+            default: return nil
+            }
+        }
+
+        func retire() {
+            lock.lock()
+            let previous = state
+            state = .retired
+            lock.unlock()
+            // Release descriptions outside the lock.
+            withExtendedLifetime(previous) {}
+        }
+    }
+
     enum Outcome: String, Sendable {
         case prepared, invalidInput, retired, expired, busy, fixtureMismatch
-        case endOfStream, timelineMismatch, unaligned, readLimit, ioOrDecoderError
+        case endOfStream, timelineMismatch, unaligned, readLimit, ioOrDecoderError, formatUnavailable
     }
 
     struct Observation: Sendable {
@@ -179,6 +242,7 @@ final class FiniteReplayPreparation: @unchecked Sendable {
         verified: FiniteSourceIdentity.IdentityObservation, rate: Int32,
         boundary: Int64, stamp: FinitePublicationStamp, epoch: UInt64, deadline: DispatchTime,
         precreatedFormat: AudioDecoder.ReplayPCMFormat? = nil,
+        formatAvailability: FormatAvailability? = nil,
         observe: @escaping @Sendable (Observation) -> Void = { _ in },
         completion: @escaping @Sendable (Parcel?) -> Void
     ) -> Bool {
@@ -195,15 +259,23 @@ final class FiniteReplayPreparation: @unchecked Sendable {
         guard precreatedFormat == nil || precreatedFormat?.rate == rate else { return reject(.invalidInput) }
         guard stamp.isCurrent else { return reject(.retired) }
         guard DispatchTime.now() < deadline else { return reject(.expired) }
+        let selectedFormat: AudioDecoder.ReplayPCMFormat?
+        if let formatAvailability {
+            guard precreatedFormat == nil else { return reject(.invalidInput) }
+            guard let ready = formatAvailability.readyFormat(rate: rate) else { return reject(.formatUnavailable) }
+            selectedFormat = ready
+        } else {
+            selectedFormat = precreatedFormat
+        }
         lock.lock()
         guard !busy else { lock.unlock(); return reject(.busy) }
         busy = true
         lock.unlock()
-        let limit = min(deadline, DispatchTime.now() + 2)
+        let limit = min(deadline, submitted + 2)
         queue.async {
             let (prepared, observation) = Self.replay(verified: verified, rate: rate, boundary: boundary,
                 stamp: stamp, epoch: epoch, deadline: limit, submitted: submitted,
-                precreatedFormat: precreatedFormat)
+                precreatedFormat: selectedFormat)
             self.lock.lock()
             self.busy = false
             self.lock.unlock()

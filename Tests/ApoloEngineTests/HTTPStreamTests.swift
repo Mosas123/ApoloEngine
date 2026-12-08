@@ -2315,6 +2315,72 @@ final class HTTPStreamTests: XCTestCase {
         }
     }
 
+    func testReplayFormatAvailabilityAdmissionAndRetirement() async throws {
+        let availability = FiniteReplayPreparation.FormatAvailability()
+        let original = makeRecoveryFLAC(rate: 44_100, blocks: 4)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-availability.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let lifetime = FiniteSuccessorLifetime(initial: token)
+        let stamp = FinitePublicationStamp(lifetime: lifetime, token: token)
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+        XCTAssertEqual(verified.verdict, .match)
+        MockURLProtocol.resetFailures()
+        let worker = FiniteReplayPreparation()
+        XCTAssertNil(availability.readyFormat(rate: 44_100))
+        XCTAssertFalse(worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
+            stamp: stamp, epoch: 7, deadline: .now() + 2, formatAvailability: availability,
+            observe: { observation in
+                XCTAssertEqual(observation.outcome.rawValue, "formatUnavailable")
+                XCTAssertEqual(observation.reads, 0)
+            }) { _ in XCTFail("Missing format must not start replay") })
+        let ready: Bool = await withCheckedContinuation { continuation in
+            if !availability.start(completion: { continuation.resume(returning: $0) }) {
+                continuation.resume(returning: false)
+            }
+        }
+        XCTAssertTrue(ready)
+        let first = try XCTUnwrap(availability.readyFormat(rate: 44_100))
+        let second = try XCTUnwrap(availability.readyFormat(rate: 48_000))
+        XCTAssertEqual(first.rate, 44_100)
+        XCTAssertEqual(second.rate, 48_000)
+        XCTAssertTrue(first === availability.readyFormat(rate: 44_100))
+        XCTAssertNil(availability.readyFormat(rate: 96_000))
+        XCTAssertFalse(availability.start { _ in XCTFail("Duplicate warmup must not start") })
+        let deadline = DispatchTime.now() + 2
+        let parcel: FiniteReplayPreparation.Parcel? = await withCheckedContinuation { continuation in
+            if !worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
+                stamp: stamp, epoch: 7, deadline: deadline, formatAvailability: availability,
+                observe: Self.workerObserver("availability-ready"),
+                completion: { continuation.resume(returning: $0) }) {
+                continuation.resume(returning: nil)
+            }
+        }
+        let prepared = try XCTUnwrap(parcel)
+        let buffer = try XCTUnwrap(prepared.take(stamp: stamp, epoch: 7, expectedBoundary: 4096,
+                                                 expectedRate: 44_100, deadline: deadline))
+        XCTAssertEqual(CMSampleBufferGetNumSamples(buffer), 4096)
+        XCTAssertEqual(CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(buffer),
+                                     CMTime(value: 4096, timescale: 44_100)), 0)
+        XCTAssertFalse(worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
+            stamp: stamp, epoch: 7, deadline: .now() + 2, precreatedFormat: first,
+            formatAvailability: availability) { _ in XCTFail("Ambiguous mode") })
+        availability.retire()
+        XCTAssertNil(availability.readyFormat(rate: 44_100))
+        XCTAssertNil(availability.readyFormat(rate: 48_000))
+        XCTAssertFalse(availability.start { _ in XCTFail("Retired warmup must not restart") })
+        XCTAssertFalse(worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
+            stamp: stamp, epoch: 7, deadline: .now() + 2, formatAvailability: availability,
+            observe: { observation in
+                XCTAssertEqual(observation.outcome.rawValue, "formatUnavailable")
+                XCTAssertEqual(observation.reads, 0)
+            }) { _ in XCTFail("Retired availability must not start replay") })
+        XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+    }
+
     func testExperimentalPrecreatedReplayPCMFormatParity() async throws {
         let formats: [AudioDecoder.ReplayPCMFormat] = try await withCheckedThrowingContinuation { continuation in
             DispatchQueue(label: "com.apolo.g22.precreate", qos: .userInitiated).async {

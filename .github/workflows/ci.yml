@@ -208,12 +208,20 @@ jobs:
           assert old_clock_tests.split("    func testDeterministicReplayParcelGateIdentityAndDeadline",1)[0] == new_clock_tests.split("    func testDeterministicReplayParcelGateIdentityAndDeadline",1)[0]
           assert old_clock_tests.split("    // Independent CoreMedia contrast:",1)[1] == new_clock_tests.split("    // Independent CoreMedia contrast:",1)[1]
           print("G22_PARCEL_CLOCK_SCOPE_PASS")
-          format_delta = set(subprocess.check_output(["git","diff","--name-only",clock_candidate,"HEAD"],text=True).splitlines())
+          format_candidate = "4cf72b1dceab52d2a9475a63a4b36cd828ee22c0"
+          subprocess.check_call(["git","merge-base","--is-ancestor",format_candidate,"HEAD"])
+          format_delta = set(subprocess.check_output(["git","diff","--name-only",clock_candidate,format_candidate],text=True).splitlines())
           assert format_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/AudioDecoder.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, format_delta
           prior_format_host = subprocess.check_output(["git","show",clock_candidate+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
-          assert prior_format_host.split("    enum Outcome:",1)[0] == new_host.split("    enum Outcome:",1)[0]
+          format_host = subprocess.check_output(["git","show",format_candidate+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
+          assert prior_format_host.split("    enum Outcome:",1)[0] == format_host.split("    enum Outcome:",1)[0]
           assert prior_format_host.split("/// libavcodec ->",1)[1] == new_host.split("/// libavcodec ->",1)[1]
           print("G22_PRECREATED_PCM_SCOPE_PASS")
+          availability_delta = set(subprocess.check_output(["git","diff","--name-only",format_candidate,"HEAD"],text=True).splitlines())
+          assert availability_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, availability_delta
+          assert format_host.split("    enum Outcome:",1)[0] == new_host.split("    // One lifetime-scoped warmup",1)[0]
+          assert format_host.split("/// libavcodec ->",1)[1] == new_host.split("/// libavcodec ->",1)[1]
+          print("G22_FORMAT_AVAILABILITY_SCOPE_PASS")
           engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
           native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
           e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]
@@ -350,6 +358,7 @@ jobs:
             -parallel-testing-enabled NO \
             -resultBundlePath "$RUNNER_TEMP/g22-precreated-pcm.xcresult" \
             -only-testing:ApoloEngineTests/HTTPStreamTests/testExperimentalPrecreatedReplayPCMFormatParity \
+            -only-testing:ApoloEngineTests/HTTPStreamTests/testReplayFormatAvailabilityAdmissionAndRetirement \
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=YES \
             CODE_SIGNING_ALLOWED=NO \
