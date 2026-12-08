@@ -2532,6 +2532,52 @@ final class HTTPStreamTests: XCTestCase {
         print("G22_REAL_REFILL frames=\(pcm.frames) bytes=\(pcm.pcm.count) requests=\(MockURLProtocol.observedOffsets().count) cleanup=true")
     }
 
+    @MainActor
+    func testExperimentalRecoveredRefillControlRetirement() async throws {
+        let rate: Int32 = 48_000
+        let original = makeRecoveryFLAC(rate: Int(rate), blocks: 4)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-refill-controls.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        for stop in [false, true] {
+            let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+            let verified = FiniteSourceIdentity.observeIdentity(
+                url: url, configuration: makeConfiguration(), cancellation: token,
+                expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+            XCTAssertEqual(verified.verdict, .match)
+            MockURLProtocol.resetFailures()
+            let capture = FiniteAcceptanceCapture(oldEpoch: 940, newEpoch: 941)
+            let events = DiagnosticEvents()
+            let diagnostics = AudioDiagnostics()
+            let host = LibavcodecAudioHost(onState: { state, epoch in
+                events.append("test.control epoch=\(epoch) state=\(state)")
+            }, onTime: { _, _ in }, onTrackChange: { _, _ in }, diagnostics: diagnostics)
+            host.volume = 0
+            host.setFiniteCommitObserver { buffer, epoch in capture.record(buffer, epoch: epoch) }
+            diagnostics.setHandler { [weak host] event in
+                events.append(event)
+                if event == "renderer.recoveredRefillPrepared epoch=941", events.claimOnce() {
+                    if stop { host?.stop() }
+                    else { host?.seek(to: 0.1) }
+                }
+            }
+            defer { host.stop(); diagnostics.setHandler(nil) }
+            let accepted = await host.loadRecoveredOwnerForAcceptance(
+                verified: verified, rate: rate, epoch: 941, cancellation: token)
+            XCTAssertTrue(accepted)
+            guard await Self.awaitCancellationGate(seconds: 10, ready: {
+                events.snapshot().contains("renderer.recoveredRefillCleanup success=true")
+            }) else { XCTFail("Control cleanup missing"); return }
+            host.play()
+            host.stop()
+            let released = await host.finiteOwnerReleasedForAcceptance()
+            XCTAssertTrue(released)
+            XCTAssertEqual(capture.snapshot().frames, 0)
+            XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+            print("G22_REFILL_CONTROL stop=\(stop) frames=0 requests=0 cleanup=true released=\(released)")
+        }
+    }
+
     func testIntegratedVerifiedHandoffCleanupAndCancellation() throws {
         let original = makeWAV(sampleRate: 48_000, seconds: 0.25)
         let url = try XCTUnwrap(URL(string: "https://mock.local/g22-handoff-cleanup.wav"))

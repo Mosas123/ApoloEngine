@@ -505,11 +505,15 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private var publicationStamp: FinitePublicationStamp?
     private let submittedLock = NSLock()
     private var submittedLifetime: FiniteSuccessorLifetime?
+    private var recoveredControlGeneration: UInt64 = 0
 
     private var decoder: AudioDecoder?
     // Explicit opt-in only; owned by the same serial renderer queue.
     private var recoveredOwner: FiniteDecoderLease.Owner?
     private var recoveredFence: FiniteDecoderLease.PublicationFence?
+    private var recoveredSession = false
+    private var recoveredFailed = false
+    private var recoveredGeneration: UInt64?
     // Owned only on the decoder queue; the engine may cancel the token,
     // never the decoder or AVIO context, from its main actor.
     private var finiteCancellation: FiniteReadCancellation?
@@ -620,8 +624,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     /// the same queue as enqueues, rewind the decoder to the CURRENT clock,
     /// flush stranded buffers, and ask for fresh PCM. Do not restart at zero.
     private func handleAutomaticFlush(observedEpoch: UInt64) {
-        if recoveredOwner != nil {
-            guard observedEpoch == currentPlaybackEpoch else { return }
+        if recoveredSession {
+            guard observedEpoch == currentPlaybackEpoch, !recoveredFailed else { return }
             failRecoveredRefill("Recovered source requires reload after route flush")
             return
         }
@@ -730,6 +734,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         submittedLock.lock()
         let previous = submittedLifetime
         submittedLifetime = lifetime
+        recoveredControlGeneration &+= 1
         submittedLock.unlock()
         previous?.invalidate()
     }
@@ -796,6 +801,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         defer { submittedLock.unlock() }
         let previous = submittedLifetime
         submittedLifetime = nil
+        recoveredControlGeneration &+= 1
         return previous
     }
 
@@ -923,6 +929,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         let lifetime = submittedSnapshot()
         queue.async { [weak self] in
             guard let self, self.acceptsControl(lifetime: lifetime) else { return }
+            guard !self.recoveredFailed else { return }
             self.wantsToPlay = true
             if self.awaitingManualRouteRecovery {
                 guard self.reprimeAtCurrentClock(reason: "manualPlay") else {
@@ -940,6 +947,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         let lifetime = submittedSnapshot()
         queue.async { [weak self] in
             guard let self, self.acceptsControl(lifetime: lifetime) else { return }
+            guard !self.recoveredFailed else { return }
             self.wantsToPlay = false
             if self.started {
                 self.synchronizer.setRate(0, time: self.synchronizer.currentTime())
@@ -949,7 +957,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     }
 
     func seek(to seconds: TimeInterval) {
-        let lifetime = submittedSnapshot()
+        let lifetime = advanceRecoveredControlGeneration()
         let observed = publicationSnapshot().stamp
         // During initial load there may not yet be a published stamp. The
         // submitted lifetime still identifies that queued source. Once a
@@ -958,7 +966,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, self.acceptsControl(lifetime: lifetime),
                   stamp?.isCurrent != false else { return }
-            if self.recoveredOwner != nil {
+            if self.recoveredSession {
                 self.failRecoveredRefill("Recovered source requires reload for seek")
                 return
             }
@@ -1010,9 +1018,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         limiterEnabled: Bool,
         trackGainDB: Double
     ) {
+        _ = advanceRecoveredControlGeneration()
         queue.async { [weak self] in
             guard let self else { return }
-            if self.recoveredOwner != nil {
+            if self.recoveredSession {
                 self.failRecoveredRefill("Recovered source requires reload for processing changes")
             }
             self.equalizer = equalizer
@@ -1041,7 +1050,14 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         guard finiteCancellation?.isCancelled == true else { return false }
         requesting = false
         renderer.stopRequestingMediaData()
-        if recoveredOwner != nil { retireRecoveredOwner() }
+        if recoveredSession {
+            synchronizer.setRate(0, time: synchronizer.currentTime())
+            renderer.flush()
+            finishToken &+= 1
+            wantsToPlay = false
+            recoveredFailed = true
+            retireRecoveredOwner()
+        }
         return true
     }
 
@@ -1069,8 +1085,11 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 buffer = try decoder?.readNextBuffer()
             }
         } catch {
-            if recoveredOwner != nil { retireRecoveredOwner() }
             if stopCancelledFiniteRead() { return }
+            if recoveredSession {
+                failRecoveredRefill(Self.describe(error))
+                return
+            }
             diagnostics.emit(
                 "renderer.decodeFailure epoch=\(currentPlaybackEpoch) "
                     + "readMs=\(AudioDiagnostics.elapsedMs(since: readStarted)) "
@@ -1521,6 +1540,30 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         }
     }
 
+    // Reservation is installed before asynchronous format preparation so Stop
+    // and replacement can revoke it even when no decoder has been adopted.
+    private func reserveRecoveredLoad(_ lifetime: FiniteSuccessorLifetime) -> UInt64? {
+        submittedLock.lock()
+        defer { submittedLock.unlock() }
+        guard submittedLifetime == nil else { return nil }
+        recoveredControlGeneration &+= 1
+        submittedLifetime = lifetime
+        return recoveredControlGeneration
+    }
+
+    private func advanceRecoveredControlGeneration() -> FiniteSuccessorLifetime? {
+        submittedLock.lock()
+        defer { submittedLock.unlock() }
+        recoveredControlGeneration &+= 1
+        return submittedLifetime
+    }
+
+    private func matchesRecoveredControl(_ lifetime: FiniteSuccessorLifetime, generation: UInt64) -> Bool {
+        submittedLock.lock()
+        defer { submittedLock.unlock() }
+        return submittedLifetime === lifetime && recoveredControlGeneration == generation
+    }
+
     // Explicit experimental verified local owner load. Uses the real callback
     // loop, one buffer per readiness callback; no automatic remote replacement.
     @MainActor
@@ -1528,9 +1571,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         verified: FiniteSourceIdentity.IdentityObservation,
         rate: Int32, epoch: UInt64, cancellation token: FiniteReadCancellation
     ) async -> Bool {
-        guard submittedSnapshot() == nil, !token.isCancelled else { return false }
+        guard !token.isCancelled else { return false }
         let lifetime = FiniteSuccessorLifetime(initial: token)
         let stamp = FinitePublicationStamp(lifetime: lifetime, token: token)
+        guard let generation = reserveRecoveredLoad(lifetime) else { return false }
         let formats = FiniteDecoderLease.FormatAvailability()
         let ready: Bool = await withCheckedContinuation { continuation in
             if !formats.start(completion: { continuation.resume(returning: $0) }) {
@@ -1538,7 +1582,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             }
         }
         defer { formats.retire() }
-        guard ready, installAcceptanceLifetimeIfEmpty(lifetime) else { return false }
+        guard ready, matchesRecoveredControl(lifetime, generation: generation), stamp.isCurrent else {
+            retireAcceptanceLifetime(lifetime)
+            return false
+        }
         let producer = FiniteDecoderLease.Producer(availability: formats)
         let deadline = DispatchTime.now() + 2
         let lease: FiniteDecoderLease? = await withCheckedContinuation { continuation in
@@ -1551,10 +1598,15 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         guard let lease else { retireAcceptanceLifetime(lifetime); return false }
         let accepted: Bool = await withCheckedContinuation { continuation in
             queue.async {
-                guard self.submittedSnapshot() === lifetime, stamp.isCurrent,
+                guard self.matchesRecoveredControl(lifetime, generation: generation), stamp.isCurrent,
                       let owner = try? lease.take(stamp: stamp, epoch: epoch, boundary: 0,
                                                   rate: rate, deadline: deadline) else {
                     DispatchQueue.global(qos: .userInitiated).async { try? lease.abandon() }
+                    continuation.resume(returning: false)
+                    return
+                }
+                guard self.matchesRecoveredControl(lifetime, generation: generation), stamp.isCurrent else {
+                    DispatchQueue.global(qos: .userInitiated).async { try? owner.close() }
                     continuation.resume(returning: false)
                     return
                 }
@@ -1563,6 +1615,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 self.finiteLifetime = lifetime
                 self.finiteCancellation = token
                 self.setPublicationStamp(stamp)
+                self.recoveredSession = true
+                self.recoveredGeneration = generation
                 self.recoveredOwner = owner
                 self.recoveredFence = FiniteDecoderLease.PublicationFence(
                     stamp: stamp, epoch: epoch, rate: rate, boundary: 0)
@@ -1579,14 +1633,20 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private func enqueueRecoveredRefill(_ pcm: CMSampleBuffer) -> Bool {
         let snapshot = publicationSnapshot()
         guard let stamp = snapshot.stamp, let fence = recoveredFence,
-              submittedSnapshot() === stamp.lifetime, finiteLifetime === stamp.lifetime,
+              let generation = recoveredGeneration, !recoveredFailed,
+              matchesRecoveredControl(stamp.lifetime, generation: generation), finiteLifetime === stamp.lifetime,
               finiteCancellation === stamp.token else { return false }
         let first = !started
         let start = CMSampleBufferGetPresentationTimeStamp(pcm)
         let end = Self.endSeconds(of: pcm)
         let outputs = first ? AVAudioSession.sharedInstance().currentRoute.outputs : []
         diagnostics.emit("renderer.recoveredRefillPrepared epoch=\(snapshot.epoch)")
-        guard fence.commit(pcm, stamp: stamp, epoch: snapshot.epoch, submit: { buffer in
+        submittedLock.lock()
+        guard submittedLifetime === stamp.lifetime, recoveredControlGeneration == generation else {
+            submittedLock.unlock()
+            return false
+        }
+        let committed = fence.commit(pcm, stamp: stamp, epoch: snapshot.epoch, submit: { buffer in
             if first {
                 self.started = true
                 self.lastPCMRouteWasExternal = !outputs.isEmpty && outputs.contains {
@@ -1596,7 +1656,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             }
             self.renderer.enqueue(buffer)
             self.timelineEnd = end
-        }) else { return false }
+        })
+        submittedLock.unlock()
+        guard committed else { return false }
         finiteCommitObserver?(pcm, snapshot.epoch)
         if first, wantsToPlay { publish(.playing) }
         return true
@@ -1615,6 +1677,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     }
 
     private func failRecoveredRefill(_ reason: String) {
+        guard !recoveredFailed else { return }
+        recoveredFailed = true
+        wantsToPlay = false
         requesting = false
         renderer.stopRequestingMediaData()
         synchronizer.setRate(0, time: synchronizer.currentTime())
@@ -1648,7 +1713,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, !self.isLive, self.finiteLifetime === lifetime,
                   lifetime.isPending(reservation) else { return }
-            if self.recoveredOwner != nil {
+            if self.recoveredSession {
                 lifetime.discard(reservation)
                 return
             }
@@ -1731,6 +1796,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         decoder?.close()
         decoder = nil
         retireRecoveredOwner()
+        recoveredSession = false
+        recoveredFailed = false
+        recoveredGeneration = nil
         let closed = measured ? DispatchTime.now().uptimeNanoseconds : 0
         finiteCancellation = nil
         finiteLifetime = nil
