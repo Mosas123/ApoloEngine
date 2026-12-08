@@ -2182,9 +2182,24 @@ final class HTTPStreamTests: XCTestCase {
         let alias = FinitePublicationStamp(lifetime: FiniteSuccessorLifetime(initial: token), token: token)
         let pendingToken = try XCTUnwrap(lifetime.reserve())
         let pending = FinitePublicationStamp(lifetime: lifetime, token: pendingToken)
-        let before = DispatchTime(uptimeNanoseconds: 99)
-        let expires = DispatchTime(uptimeNanoseconds: 100)
-        let later = DispatchTime(uptimeNanoseconds: 200)
+        // Record the old fixture's effective instants before using a
+        // representable, widely separated synthetic monotonic timeline.
+        let oldBefore = DispatchTime(uptimeNanoseconds: 99)
+        let oldExpires = DispatchTime(uptimeNanoseconds: 100)
+        let oldLater = DispatchTime(uptimeNanoseconds: 200)
+        print("G22_PARCEL_CLOCK_OLD before=\(oldBefore.uptimeNanoseconds) expires=\(oldExpires.uptimeNanoseconds) later=\(oldLater.uptimeNanoseconds) ordered=\(oldBefore < oldExpires && oldExpires < oldLater)")
+        let before = DispatchTime(uptimeNanoseconds: 1_000_000_000)
+        let expires = before + .seconds(1)
+        let later = expires + .seconds(1)
+        print("G22_PARCEL_CLOCK before=\(before.uptimeNanoseconds) expires=\(expires.uptimeNanoseconds) later=\(later.uptimeNanoseconds)")
+        guard before < expires, expires < later else {
+            XCTFail("Synthetic monotonic instants must be strictly ordered")
+            return
+        }
+        guard stamp.isCurrent, foreign.isCurrent, alias.isCurrent, !pending.isCurrent else {
+            XCTFail("Unexpected initial publication identity")
+            return
+        }
         typealias Gate = FiniteReplayPreparation.ParcelGate<Int>
         func make() -> Gate {
             Gate(first: 42, boundary: 4096, rate: 44_100, stamp: stamp, epoch: 7, expires: expires)
@@ -2195,45 +2210,58 @@ final class HTTPStreamTests: XCTestCase {
             gate.take(stamp: consumer ?? stamp, epoch: epoch, expectedBoundary: boundary,
                       expectedRate: rate, deadline: deadline ?? later, now: { instant ?? before })
         }
+        var passed = 0
+        var total = 0
+        func check(_ name: String, _ actual: Int?, _ expected: Int? = nil) {
+            total += 1
+            let ok = actual == expected
+            if ok { passed += 1 }
+            XCTAssertEqual(actual, expected, name)
+            print("G22_PARCEL_CASE name=\(name) pass=\(ok) actual=\(String(describing: actual)) expected=\(String(describing: expected))")
+        }
         let valid = make()
-        XCTAssertEqual(take(valid), 42)
-        XCTAssertNil(take(valid))
-        for consumer in [foreign, alias, pending] {
+        check("valid", take(valid), 42)
+        check("oneShot", take(valid))
+        for (name, consumer) in [("foreign", foreign), ("alias", alias), ("pending", pending)] {
             let gate = make()
-            XCTAssertNil(take(gate, consumer))
-            XCTAssertNil(take(gate))
+            check(name, take(gate, consumer))
+            check(name + ".consumed", take(gate))
         }
         let wrongEpoch = make()
-        XCTAssertNil(take(wrongEpoch, epoch: 8))
-        XCTAssertNil(take(wrongEpoch))
+        check("epoch", take(wrongEpoch, epoch: 8))
+        check("epoch.consumed", take(wrongEpoch))
         let wrongBoundary = make()
-        XCTAssertNil(take(wrongBoundary, boundary: 4097))
-        XCTAssertNil(take(wrongBoundary))
+        check("boundary", take(wrongBoundary, boundary: 4097))
+        check("boundary.consumed", take(wrongBoundary))
         let wrongRate = make()
-        XCTAssertNil(take(wrongRate, rate: 48_000))
-        XCTAssertNil(take(wrongRate))
+        check("rate", take(wrongRate, rate: 48_000))
+        check("rate.consumed", take(wrongRate))
         let originalExpiry = make()
-        XCTAssertNil(take(originalExpiry, deadline: later, instant: expires))
-        XCTAssertNil(take(originalExpiry))
+        check("originalExpiry", take(originalExpiry, deadline: later, instant: expires))
+        check("originalExpiry.consumed", take(originalExpiry))
         let callerExpiry = make()
-        XCTAssertNil(take(callerExpiry, deadline: before, instant: before))
-        XCTAssertNil(take(callerExpiry))
+        check("callerExpiry", take(callerExpiry, deadline: before, instant: before))
+        check("callerExpiry.consumed", take(callerExpiry))
         let expired = make()
-        XCTAssertNil(take(expired, instant: later))
-        XCTAssertNil(take(expired))
+        check("expired", take(expired, instant: later))
+        check("expired.consumed", take(expired))
         let retired = make()
         let wrongSuccessor = make()
-        XCTAssertTrue(lifetime.promote(pendingToken))
-        XCTAssertNil(take(retired))
-        XCTAssertNil(take(wrongSuccessor, pending))
+        guard lifetime.promote(pendingToken) else {
+            XCTFail("Expected successor promotion")
+            return
+        }
+        check("retired", take(retired))
+        check("successor", take(wrongSuccessor, pending))
         let current = Gate(first: 43, boundary: 4096, rate: 44_100,
                            stamp: pending, epoch: 8, expires: expires)
-        XCTAssertEqual(take(current, pending, epoch: 8), 43)
+        check("currentSuccessor", take(current, pending, epoch: 8), 43)
         lifetime.invalidate()
         let invalidated = Gate(first: 44, boundary: 4096, rate: 44_100,
                                stamp: pending, epoch: 8, expires: expires)
-        XCTAssertNil(take(invalidated, pending, epoch: 8))
-        print("G22_DETERMINISTIC_PARCEL valid=true oneShot=true foreign=true alias=true pending=true epoch=true boundary=true rate=true originalExpiry=true callerExpiry=true retired=true successor=true invalidated=true")
+        check("invalidated", take(invalidated, pending, epoch: 8))
+        XCTAssertEqual(total, 24)
+        print("G22_DETERMINISTIC_PARCEL passed=\(passed) total=\(total) allPassed=\(passed == total && total == 24)")
     }
 
     // Independent CoreMedia contrast: no decoder, HTTP, or engine DSP.
