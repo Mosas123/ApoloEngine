@@ -2171,6 +2171,71 @@ final class HTTPStreamTests: XCTestCase {
         print("G22_VERIFIED_HANDOFF_CLEANUP thrown=true cancelled=true retiredBody=false")
     }
 
+    // Exact parcel policy without decoder, CoreMedia, HTTP, sleeps or scheduling.
+    func testDeterministicReplayParcelGateIdentityAndDeadline() throws {
+        let token = FiniteReadCancellation()
+        let lifetime = FiniteSuccessorLifetime(initial: token)
+        let stamp = FinitePublicationStamp(lifetime: lifetime, token: token)
+        let foreignToken = FiniteReadCancellation()
+        let foreign = FinitePublicationStamp(lifetime: FiniteSuccessorLifetime(initial: foreignToken),
+                                              token: foreignToken)
+        let alias = FinitePublicationStamp(lifetime: FiniteSuccessorLifetime(initial: token), token: token)
+        let pendingToken = try XCTUnwrap(lifetime.reserve())
+        let pending = FinitePublicationStamp(lifetime: lifetime, token: pendingToken)
+        let before = DispatchTime(uptimeNanoseconds: 99)
+        let expires = DispatchTime(uptimeNanoseconds: 100)
+        let later = DispatchTime(uptimeNanoseconds: 200)
+        typealias Gate = FiniteReplayPreparation.ParcelGate<Int>
+        func make() -> Gate {
+            Gate(first: 42, boundary: 4096, rate: 44_100, stamp: stamp, epoch: 7, expires: expires)
+        }
+        func take(_ gate: Gate, _ consumer: FinitePublicationStamp? = nil,
+                  epoch: UInt64 = 7, boundary: Int64 = 4096, rate: Int32 = 44_100,
+                  deadline: DispatchTime? = nil, instant: DispatchTime? = nil) -> Int? {
+            gate.take(stamp: consumer ?? stamp, epoch: epoch, expectedBoundary: boundary,
+                      expectedRate: rate, deadline: deadline ?? later, now: { instant ?? before })
+        }
+        let valid = make()
+        XCTAssertEqual(take(valid), 42)
+        XCTAssertNil(take(valid))
+        for consumer in [foreign, alias, pending] {
+            let gate = make()
+            XCTAssertNil(take(gate, consumer))
+            XCTAssertNil(take(gate))
+        }
+        let wrongEpoch = make()
+        XCTAssertNil(take(wrongEpoch, epoch: 8))
+        XCTAssertNil(take(wrongEpoch))
+        let wrongBoundary = make()
+        XCTAssertNil(take(wrongBoundary, boundary: 4097))
+        XCTAssertNil(take(wrongBoundary))
+        let wrongRate = make()
+        XCTAssertNil(take(wrongRate, rate: 48_000))
+        XCTAssertNil(take(wrongRate))
+        let originalExpiry = make()
+        XCTAssertNil(take(originalExpiry, deadline: later, instant: expires))
+        XCTAssertNil(take(originalExpiry))
+        let callerExpiry = make()
+        XCTAssertNil(take(callerExpiry, deadline: before, instant: before))
+        XCTAssertNil(take(callerExpiry))
+        let expired = make()
+        XCTAssertNil(take(expired, instant: later))
+        XCTAssertNil(take(expired))
+        let retired = make()
+        let wrongSuccessor = make()
+        XCTAssertTrue(lifetime.promote(pendingToken))
+        XCTAssertNil(take(retired))
+        XCTAssertNil(take(wrongSuccessor, pending))
+        let current = Gate(first: 43, boundary: 4096, rate: 44_100,
+                           stamp: pending, epoch: 8, expires: expires)
+        XCTAssertEqual(take(current, pending, epoch: 8), 43)
+        lifetime.invalidate()
+        let invalidated = Gate(first: 44, boundary: 4096, rate: 44_100,
+                               stamp: pending, epoch: 8, expires: expires)
+        XCTAssertNil(take(invalidated, pending, epoch: 8))
+        print("G22_DETERMINISTIC_PARCEL valid=true oneShot=true foreign=true alias=true pending=true epoch=true boundary=true rate=true originalExpiry=true callerExpiry=true retired=true successor=true invalidated=true")
+    }
+
     // Independent CoreMedia contrast: no decoder, HTTP, or engine DSP.
     // The isolated invocation reduces but cannot rule out framework warmup.
     func testIndependentCoreMediaFirstAndRepeatedFormatCreation() throws {

@@ -167,7 +167,8 @@ jobs:
           diagnostic_delta = set(subprocess.check_output(["git","diff","--name-only",parcel_candidate,diagnostic_candidate],text=True).splitlines())
           assert diagnostic_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, diagnostic_delta
           previous_host = subprocess.check_output(["git","show",parcel_candidate+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
-          assert previous_host.split("    private let queue = DispatchQueue(label: \"com.apolo.engine.g22.prepare\"",1)[0] == new_host.split("    enum Outcome:",1)[0]
+          diagnostic_host = subprocess.check_output(["git","show",diagnostic_candidate+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
+          assert previous_host.split("    private let queue = DispatchQueue(label: \"com.apolo.engine.g22.prepare\"",1)[0] == diagnostic_host.split("    enum Outcome:",1)[0]
           assert previous_host.split("/// libavcodec ->",1)[1] == new_host.split("/// libavcodec ->",1)[1]
           print("G22_WORKER_DIAGNOSTIC_SCOPE_PASS")
           native_candidate = "f7a1fa137d25013a65de2ae139bc321c727bbe4e"
@@ -184,9 +185,17 @@ jobs:
           assert before_decoder.split("    private func makeResampler(from",1)[0] == after_decoder.split("    private func makeResampler(from",1)[0]
           assert before_decoder.split("    private func ensurePacket",1)[1] == after_decoder.split("    private func ensurePacket",1)[1]
           print("G22_RESAMPLER_SUBSTAGES_SCOPE_PASS")
-          contrast_delta = set(subprocess.check_output(["git","diff","--name-only",resampler_candidate,"HEAD"],text=True).splitlines())
+          contrast_candidate = "f3a1e2f0ea893b28bfba058c0e4acb82e1eaea95"
+          subprocess.check_call(["git","merge-base","--is-ancestor",contrast_candidate,"HEAD"])
+          contrast_delta = set(subprocess.check_output(["git","diff","--name-only",resampler_candidate,contrast_candidate],text=True).splitlines())
           assert contrast_delta == {".github/workflows/ci.yml","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, contrast_delta
           print("G22_FORMAT_CONTRAST_SCOPE_PASS")
+          gate_delta = set(subprocess.check_output(["git","diff","--name-only",contrast_candidate,"HEAD"],text=True).splitlines())
+          assert gate_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, gate_delta
+          old_gate_host = subprocess.check_output(["git","show",contrast_candidate+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
+          assert old_gate_host.split("final class FiniteReplayPreparation",1)[0] == new_host.split("final class FiniteReplayPreparation",1)[0]
+          assert old_gate_host.split("    enum Outcome:",1)[1] == new_host.split("    enum Outcome:",1)[1]
+          print("G22_DETERMINISTIC_PARCEL_SCOPE_PASS")
           engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
           native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
           e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]
@@ -275,6 +284,7 @@ jobs:
             -disableAutomaticPackageResolution \
             -parallel-testing-enabled NO \
             -resultBundlePath "$RUNNER_TEMP/g22-focused-serial.xcresult" \
+            -only-testing:ApoloEngineTests/HTTPStreamTests/testDeterministicReplayParcelGateIdentityAndDeadline \
             -only-testing:ApoloEngineTests/HTTPStreamTests/testIntegratedWorkerParcelRejectsForeignIdentityAndEpoch \
             -only-testing:ApoloEngineTests/HTTPStreamTests/testOneShotSpeculativeWakeAdmissionAndCancellation \
             -only-testing:ApoloEngineTests/HTTPStreamTests/testBoundedReceivePrefetchCancellationWakesDemand \

@@ -94,17 +94,19 @@ struct FinitePublicationStamp: Sendable {
 // current finite host owner. First increment returns only a scoped PCM parcel;
 // a live decoder/file lease must be integrated separately before host adoption.
 final class FiniteReplayPreparation: @unchecked Sendable {
-    final class Parcel: @unchecked Sendable {
+    // Generic one-shot gate: tests exercise the exact production parcel policy
+    // with a value and an explicit monotonic instant, without creating PCM.
+    final class ParcelGate<Value>: @unchecked Sendable {
         private let lock = NSLock()
-        private var first: CMSampleBuffer?
+        private var first: Value?
         let boundary: Int64
         let rate: Int32
         private let preparedStamp: FinitePublicationStamp
         private let preparedEpoch: UInt64
         private let expires: DispatchTime
 
-        fileprivate init(first: CMSampleBuffer, boundary: Int64, rate: Int32,
-                         stamp: FinitePublicationStamp, epoch: UInt64, expires: DispatchTime) {
+        init(first: Value, boundary: Int64, rate: Int32,
+             stamp: FinitePublicationStamp, epoch: UInt64, expires: DispatchTime) {
             self.first = first
             self.boundary = boundary
             self.rate = rate
@@ -113,18 +115,37 @@ final class FiniteReplayPreparation: @unchecked Sendable {
             self.expires = expires
         }
 
-        // A stale parcel is consumed and discarded, never published.
-        // The owner must still use its final PCM commit fence at enqueue.
+        // Consume even when rejected. The owner still needs the final enqueue fence.
+        // Sample the clock after consumption, as in the previous parcel.
         func take(stamp: FinitePublicationStamp, epoch: UInt64, expectedBoundary: Int64,
-                  expectedRate: Int32, deadline: DispatchTime) -> CMSampleBuffer? {
+                  expectedRate: Int32, deadline: DispatchTime,
+                  now: () -> DispatchTime = { DispatchTime.now() }) -> Value? {
             lock.lock()
             let value = first
             first = nil
             lock.unlock()
             guard preparedStamp.lifetime === stamp.lifetime, preparedStamp.token === stamp.token,
                   preparedEpoch == epoch, boundary == expectedBoundary, rate == expectedRate,
-                  DispatchTime.now() < min(expires, deadline), stamp.isCurrent else { return nil }
+                  now() < min(expires, deadline), stamp.isCurrent else { return nil }
             return value
+        }
+    }
+
+    final class Parcel: @unchecked Sendable {
+        private let gate: ParcelGate<CMSampleBuffer>
+        var boundary: Int64 { gate.boundary }
+        var rate: Int32 { gate.rate }
+
+        fileprivate init(first: CMSampleBuffer, boundary: Int64, rate: Int32,
+                         stamp: FinitePublicationStamp, epoch: UInt64, expires: DispatchTime) {
+            gate = ParcelGate(first: first, boundary: boundary, rate: rate,
+                              stamp: stamp, epoch: epoch, expires: expires)
+        }
+
+        func take(stamp: FinitePublicationStamp, epoch: UInt64, expectedBoundary: Int64,
+                  expectedRate: Int32, deadline: DispatchTime) -> CMSampleBuffer? {
+            gate.take(stamp: stamp, epoch: epoch, expectedBoundary: expectedBoundary,
+                      expectedRate: expectedRate, deadline: deadline)
         }
     }
 
