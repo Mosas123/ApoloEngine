@@ -155,11 +155,19 @@ jobs:
           prefix = prefix.split("    // Experimental final publication fence.",1)[0] + "    func promote(" + prefix.split("    func promote(",1)[1]
           assert prefix == prior_publication_host.split("// Experimental ownership increment",1)[0]
           print("G22_RECOVERED_PUBLICATION_SCOPE_PASS")
-          renderer_delta = set(subprocess.check_output(["git","diff","--name-only",publication_candidate,"HEAD"],text=True).splitlines())
+          renderer_candidate = "a6121a2db35ebb78f782f9db1d75b1d46316ad48"
+          subprocess.check_call(["git","merge-base","--is-ancestor",renderer_candidate,"HEAD"])
+          renderer_delta = set(subprocess.check_output(["git","diff","--name-only",publication_candidate,renderer_candidate],text=True).splitlines())
           assert renderer_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, renderer_delta
-          stripped = new_host.split("    // Explicit experimental renderer acceptance path",1)[0] + "    // Owner-queue snapshot after a command" + new_host.split("    // Owner-queue snapshot after a command",1)[1]
+          renderer_host = subprocess.check_output(["git","show",renderer_candidate+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
+          stripped = renderer_host.split("    // Explicit experimental renderer acceptance path",1)[0] + "    // Owner-queue snapshot after a command" + renderer_host.split("    // Owner-queue snapshot after a command",1)[1]
           assert stripped == publication_host
           print("G22_REAL_RENDERER_RECOVERY_SCOPE_PASS")
+          midstream_delta = set(subprocess.check_output(["git","diff","--name-only",renderer_candidate,"HEAD"],text=True).splitlines())
+          assert midstream_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, midstream_delta
+          stripped_midstream = new_host.split("    // Experimental midstream transaction",1)[0] + "    // Owner-queue snapshot after a command" + new_host.split("    // Owner-queue snapshot after a command",1)[1]
+          assert stripped_midstream == renderer_host
+          print("G22_MIDSTREAM_SCOPE_PASS")
           engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
           native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
           e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]

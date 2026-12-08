@@ -1321,6 +1321,175 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         }
     }
 
+    // Experimental midstream transaction on a dedicated acceptance host.
+    // Starts from the same verified bytes, publishes a real original prefix,
+    // keeps that owner until the first replacement PCM is committed, then
+    // continues with the replacement. No reset/flush at the handoff.
+    // The regular refill loop is deliberately not involved yet.
+    @MainActor
+    func submitMidstreamRecoveryForAcceptance(
+        verified: FiniteSourceIdentity.IdentityObservation,
+        rate: Int32, epoch: UInt64, cancellation token: FiniteReadCancellation,
+        rejectReplacement: Bool = false
+    ) async -> (original: Int, replacement: Int, rolledBack: Bool, cleanup: Bool) {
+        let empty = (original: 0, replacement: 0, rolledBack: false, cleanup: true)
+        let lifetime = FiniteSuccessorLifetime(initial: token)
+        let stamp = FinitePublicationStamp(lifetime: lifetime, token: token)
+        // Acceptance must never replace an already submitted lifetime.
+        guard submittedSnapshot() == nil, !token.isCancelled else { return empty }
+        let formats = FiniteDecoderLease.FormatAvailability()
+        let ready: Bool = await withCheckedContinuation { continuation in
+            if !formats.start(completion: { continuation.resume(returning: $0) }) {
+                continuation.resume(returning: false)
+            }
+        }
+        guard ready, !token.isCancelled else { return empty }
+        defer { formats.retire() }
+        // Atomic conditional install: a competing load wins, not this experiment.
+        guard installAcceptanceLifetimeIfEmpty(lifetime) else { return empty }
+        let originalProducer = FiniteDecoderLease.Producer(availability: formats)
+        let replacementProducer = FiniteDecoderLease.Producer(availability: formats)
+        func prepare(_ producer: FiniteDecoderLease.Producer, _ boundary: Int64,
+                     _ deadline: DispatchTime) async -> FiniteDecoderLease? {
+            await withCheckedContinuation { continuation in
+                if !producer.submit(verified: verified, stamp: stamp, epoch: epoch,
+                                    boundary: boundary, rate: rate, deadline: deadline,
+                                    completion: { continuation.resume(returning: try? $0.get()) }) {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+        let firstDeadline = DispatchTime.now() + 2
+        guard let initial = await prepare(originalProducer, 0, firstDeadline) else {
+            retireAcceptanceLifetime(lifetime)
+            return empty
+        }
+        // Establish real original owner and publish exactly one original buffer.
+        let original: FiniteDecoderLease.Owner? = await withCheckedContinuation { continuation in
+            queue.async {
+                guard self.submittedSnapshot() === lifetime, stamp.isCurrent,
+                      let owner = try? initial.take(stamp: stamp, epoch: epoch, boundary: 0,
+                                                    rate: rate, deadline: firstDeadline) else {
+                    try? initial.abandon()
+                    continuation.resume(returning: nil)
+                    return
+                }
+                self.reset()
+                self.setPlaybackEpoch(epoch)
+                self.finiteLifetime = lifetime
+                self.finiteCancellation = token
+                self.setPublicationStamp(stamp)
+                let fence = FiniteDecoderLease.PublicationFence(stamp: stamp, epoch: epoch, rate: rate, boundary: 0)
+                guard self.renderer.isReadyForMoreMediaData,
+                      let pcm = try? owner.read(stamp: stamp, epoch: epoch),
+                      CMSampleBufferGetNumSamples(pcm) == 4096,
+                      fence.commit(pcm, stamp: stamp, epoch: epoch, submit: { buffer in
+                          self.renderer.enqueue(buffer)
+                          self.timelineEnd = Self.endSeconds(of: buffer)
+                      }) else {
+                    try? owner.close()
+                    continuation.resume(returning: nil)
+                    return
+                }
+                self.finiteCommitObserver?(pcm, epoch)
+                continuation.resume(returning: owner)
+            }
+        }
+        guard let original else {
+            retireAcceptanceLifetime(lifetime)
+            return empty
+        }
+        // Keep original alive across async preparation. Exact 4096-frame
+        // boundary is derived from the committed prefix in this fixture.
+        let deadline = DispatchTime.now() + 2
+        let candidate = await prepare(replacementProducer, rejectReplacement ? 4097 : 4096, deadline)
+        let result: (original: Int, replacement: Int, rolledBack: Bool, cleanup: Bool) =
+            await withCheckedContinuation { continuation in
+            queue.async {
+                var originalFrames = 4096
+                var replacementFrames = 0
+                var rolledBack = false
+                var cleanup = true
+                var adopted: FiniteDecoderLease.Owner?
+                let snapshot = self.publicationSnapshot()
+                let fence = FiniteDecoderLease.PublicationFence(stamp: stamp, epoch: epoch,
+                                                                rate: rate, boundary: 4096)
+                func isCurrentBoundary() -> Bool {
+                    self.submittedSnapshot() === lifetime && self.finiteLifetime === lifetime
+                        && self.finiteCancellation === token && stamp.isCurrent
+                        && self.publicationSnapshot().epoch == epoch
+                        && self.timelineEnd == Double(4096) / Double(rate)
+                }
+                func publish(_ pcm: CMSampleBuffer) -> Bool {
+                    let current = self.publicationSnapshot()
+                    guard self.submittedSnapshot() === lifetime, self.finiteLifetime === lifetime,
+                          self.finiteCancellation === token, current.epoch == epoch,
+                          let currentStamp = current.stamp, self.renderer.isReadyForMoreMediaData else { return false }
+                    let end = Self.endSeconds(of: pcm)
+                    guard fence.commit(pcm, stamp: currentStamp, epoch: current.epoch, submit: { buffer in
+                        self.renderer.enqueue(buffer)
+                        self.timelineEnd = end
+                    }) else { return false }
+                    self.finiteCommitObserver?(pcm, epoch)
+                    return true
+                }
+                if snapshot.epoch == epoch, isCurrentBoundary() {
+                    if let candidate,
+                       let owner = try? candidate.take(stamp: stamp, epoch: epoch, boundary: 4096,
+                                                       rate: rate, deadline: deadline) {
+                        adopted = owner
+                        if let pcm = try? owner.read(stamp: stamp, epoch: epoch), publish(pcm) {
+                            replacementFrames += CMSampleBufferGetNumSamples(pcm)
+                        }
+                    }
+                    if replacementFrames > 0, let adopted {
+                        // Only after actual first replacement enqueue.
+                        do { try original.close() } catch { cleanup = false }
+                        for _ in 0..<2 {
+                            guard let pcm = try? adopted.read(stamp: stamp, epoch: epoch),
+                                  publish(pcm) else { break }
+                            replacementFrames += CMSampleBufferGetNumSamples(pcm)
+                        }
+                    } else if isCurrentBoundary() {
+                        rolledBack = true
+                        for _ in 0..<3 {
+                            guard let pcm = try? original.read(stamp: stamp, epoch: epoch),
+                                  publish(pcm) else { break }
+                            originalFrames += CMSampleBufferGetNumSamples(pcm)
+                        }
+                    }
+                }
+                fence.retire()
+                do { try adopted?.close() } catch { cleanup = false }
+                do { try candidate?.abandon() } catch { cleanup = false }
+                do { try original.close() } catch { cleanup = false }
+                continuation.resume(returning: (originalFrames, replacementFrames, rolledBack, cleanup))
+            }
+        }
+        retireAcceptanceLifetime(lifetime)
+        return result
+    }
+
+    private func installAcceptanceLifetimeIfEmpty(_ lifetime: FiniteSuccessorLifetime) -> Bool {
+        submittedLock.lock()
+        defer { submittedLock.unlock() }
+        guard submittedLifetime == nil else { return false }
+        submittedLifetime = lifetime
+        return true
+    }
+
+    // Detach only this exact lifetime. Cancellation is dispatched off UI.
+    private func retireAcceptanceLifetime(_ lifetime: FiniteSuccessorLifetime) {
+        submittedLock.lock()
+        if submittedLifetime === lifetime { submittedLifetime = nil }
+        submittedLock.unlock()
+        let (active, pending) = lifetime.takeRetiredTokens()
+        DispatchQueue.global(qos: .userInitiated).async {
+            active?.cancel()
+            pending?.cancel()
+        }
+    }
+
     // Owner-queue snapshot after a command, not a heap or acoustic oracle.
     @MainActor
     func finiteOwnerReleasedForAcceptance() async -> Bool {
