@@ -178,6 +178,7 @@ final class FiniteReplayPreparation: @unchecked Sendable {
     func prepare(
         verified: FiniteSourceIdentity.IdentityObservation, rate: Int32,
         boundary: Int64, stamp: FinitePublicationStamp, epoch: UInt64, deadline: DispatchTime,
+        precreatedFormat: AudioDecoder.ReplayPCMFormat? = nil,
         observe: @escaping @Sendable (Observation) -> Void = { _ in },
         completion: @escaping @Sendable (Parcel?) -> Void
     ) -> Bool {
@@ -191,6 +192,7 @@ final class FiniteReplayPreparation: @unchecked Sendable {
         }
         guard [44_100, 48_000].contains(rate), boundary >= 0,
               boundary <= 1_048_576 else { return reject(.invalidInput) }
+        guard precreatedFormat == nil || precreatedFormat?.rate == rate else { return reject(.invalidInput) }
         guard stamp.isCurrent else { return reject(.retired) }
         guard DispatchTime.now() < deadline else { return reject(.expired) }
         lock.lock()
@@ -200,7 +202,8 @@ final class FiniteReplayPreparation: @unchecked Sendable {
         let limit = min(deadline, DispatchTime.now() + 2)
         queue.async {
             let (prepared, observation) = Self.replay(verified: verified, rate: rate, boundary: boundary,
-                stamp: stamp, epoch: epoch, deadline: limit, submitted: submitted)
+                stamp: stamp, epoch: epoch, deadline: limit, submitted: submitted,
+                precreatedFormat: precreatedFormat)
             self.lock.lock()
             self.busy = false
             self.lock.unlock()
@@ -217,7 +220,7 @@ final class FiniteReplayPreparation: @unchecked Sendable {
     private static func replay(
         verified: FiniteSourceIdentity.IdentityObservation, rate: Int32,
         boundary: Int64, stamp: FinitePublicationStamp, epoch: UInt64, deadline: DispatchTime,
-        submitted: DispatchTime
+        submitted: DispatchTime, precreatedFormat: AudioDecoder.ReplayPCMFormat?
     ) -> (Parcel?, Observation) {
         let cancellation = stamp.token
         let entered = DispatchTime.now()
@@ -264,6 +267,7 @@ final class FiniteReplayPreparation: @unchecked Sendable {
                 }
                 phase = "adopt"
                 try fresh.adopt(source)
+                fresh.replayPCMFormat = precreatedFormat
                 adopted = ms(entered)
                 phase = "decode"
                 var replayed: Int64 = 0

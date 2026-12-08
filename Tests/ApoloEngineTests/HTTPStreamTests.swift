@@ -2315,6 +2315,78 @@ final class HTTPStreamTests: XCTestCase {
         }
     }
 
+    func testExperimentalPrecreatedReplayPCMFormatParity() async throws {
+        let formats: [AudioDecoder.ReplayPCMFormat] = try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue(label: "com.apolo.g22.precreate", qos: .userInitiated).async {
+                let start = DispatchTime.now()
+                do {
+                    let first = try AudioDecoder.ReplayPCMFormat(rate: 44_100)
+                    let middle = DispatchTime.now()
+                    let second = try AudioDecoder.ReplayPCMFormat(rate: 48_000)
+                    let end = DispatchTime.now()
+                    print("G22_PCM_PRECREATE rate=44100 wallMs=\(Double(middle.uptimeNanoseconds-start.uptimeNanoseconds)/1_000_000)")
+                    print("G22_PCM_PRECREATE rate=48000 wallMs=\(Double(end.uptimeNanoseconds-middle.uptimeNanoseconds)/1_000_000)")
+                    continuation.resume(returning: [first, second])
+                } catch { continuation.resume(throwing: error) }
+            }
+        }
+        XCTAssertThrowsError(try AudioDecoder.ReplayPCMFormat(rate: 96_000))
+        for (index, format) in formats.enumerated() {
+            let rate = format.rate
+            let original = makeRecoveryFLAC(rate: Int(rate), blocks: 4)
+            let url = try XCTUnwrap(URL(string: "https://mock.local/g22-format-\(rate).flac"))
+            MockURLProtocol.supportsRange = true
+            MockURLProtocol.payload = original
+            let reference = try decodeIntegratedHandoffPCM(url)
+            MockURLProtocol.resetFailures()
+            let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+            let lifetime = FiniteSuccessorLifetime(initial: token)
+            let stamp = FinitePublicationStamp(lifetime: lifetime, token: token)
+            let verified = FiniteSourceIdentity.observeIdentity(
+                url: url, configuration: makeConfiguration(), cancellation: token,
+                expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+            XCTAssertEqual(verified.verdict, .match)
+            MockURLProtocol.resetFailures()
+            let worker = FiniteReplayPreparation()
+            XCTAssertFalse(worker.prepare(verified: verified, rate: rate, boundary: 4096,
+                stamp: stamp, epoch: 7, deadline: .now() + 2,
+                precreatedFormat: formats[1-index], observe: Self.workerObserver("format-wrong-\(rate)")) { _ in
+                    XCTFail("Invalid format must not start replay")
+                })
+            // Both modes retain the original submission deadline and exact frontier.
+            for (label, supplied) in [("baseline", nil), ("precreated", Optional(format)), ("reuse", Optional(format))] as [(String, AudioDecoder.ReplayPCMFormat?)] {
+                let deadline = DispatchTime.now() + 2
+                let parcel: FiniteReplayPreparation.Parcel? = await withCheckedContinuation { continuation in
+                    if !worker.prepare(verified: verified, rate: rate, boundary: 4096,
+                        stamp: stamp, epoch: 7, deadline: deadline, precreatedFormat: supplied,
+                        observe: Self.workerObserver("format-\(label)-\(rate)"),
+                        completion: { continuation.resume(returning: $0) }) {
+                        continuation.resume(returning: nil)
+                    }
+                }
+                let prepared = try XCTUnwrap(parcel)
+                let buffer = try XCTUnwrap(prepared.take(stamp: stamp, epoch: 7, expectedBoundary: 4096,
+                                                         expectedRate: rate, deadline: deadline))
+                let frames = CMSampleBufferGetNumSamples(buffer)
+                XCTAssertEqual(frames, 4096)
+                XCTAssertEqual(CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(buffer),
+                                             CMTime(value: 4096, timescale: rate)), 0)
+                let bytes = try XCTUnwrap(FiniteAcceptanceCapture.bytes(buffer))
+                XCTAssertEqual(bytes, reference.bytes.subdata(in: (4096*8)..<((4096+frames)*8)))
+                let description = try XCTUnwrap(CMSampleBufferGetFormatDescription(buffer))
+                let asbd = try XCTUnwrap(CMAudioFormatDescriptionGetStreamBasicDescription(description))
+                XCTAssertEqual(asbd.pointee.mSampleRate, Float64(rate))
+                XCTAssertEqual(asbd.pointee.mChannelsPerFrame, 2)
+                XCTAssertEqual(asbd.pointee.mBytesPerFrame, 8)
+                XCTAssertEqual(asbd.pointee.mFormatFlags, kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked)
+                XCTAssertNil(prepared.take(stamp: stamp, epoch: 7, expectedBoundary: 4096,
+                                            expectedRate: rate, deadline: deadline))
+                print("G22_PCM_FORMAT_PARITY mode=\(label) rate=\(rate) frames=\(frames) bytes=\(bytes.count)")
+            }
+            XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+        }
+    }
+
     private static func workerObserver(_ label: String) -> @Sendable (FiniteReplayPreparation.Observation) -> Void {
         { o in
             func value(_ n: Double?) -> String { n.map { String($0) } ?? "none" }
