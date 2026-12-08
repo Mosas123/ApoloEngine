@@ -101,7 +101,9 @@ final class FiniteDecoderLease: @unchecked Sendable {
         private let epoch: UInt64
         private var first: CMSampleBuffer?
         private var nextFrame: Int64
+        private var failed = false
         private let rate: Int32
+        var localFileURL: URL { file.url }
 
         fileprivate init(decoder: AudioDecoder, file: FiniteSourceIdentity.LocalFileLease,
                          stamp: FinitePublicationStamp, epoch: UInt64,
@@ -121,19 +123,21 @@ final class FiniteDecoderLease: @unchecked Sendable {
             guard lock.try() else { throw ApoloError.readFailed(code: -5) }
             defer { lock.unlock() }
             guard stamp.lifetime === consumer.lifetime, stamp.token === consumer.token,
-                  self.epoch == epoch, stamp.isCurrent, let decoder else { throw CancellationError() }
+                  self.epoch == epoch, stamp.isCurrent, !failed, let decoder else { throw CancellationError() }
             let buffer: CMSampleBuffer?
             if let initial = first {
                 first = nil
                 buffer = initial
             } else {
-                buffer = try decoder.readNextBuffer()
+                do { buffer = try decoder.readNextBuffer() }
+                catch { failed = true; throw error }
             }
-            guard stamp.isCurrent else { throw CancellationError() }
+            guard stamp.isCurrent else { failed = true; throw CancellationError() }
             guard let buffer else { return nil }
             let frames = Int64(CMSampleBufferGetNumSamples(buffer))
             guard frames > 0, CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(buffer),
                                             CMTime(value: nextFrame, timescale: rate)) == 0 else {
+                failed = true
                 throw ApoloError.readFailed(code: -5)
             }
             nextFrame += frames
@@ -169,6 +173,39 @@ final class FiniteDecoderLease: @unchecked Sendable {
         self.boundary = boundary
         self.rate = rate
         self.expires = expires
+    }
+
+    // A bounded producer for the experimental lease. No work or completion
+    // is performed under the admission lock. A native call cannot be preempted.
+    final class Producer: @unchecked Sendable {
+        private let queue = DispatchQueue(label: "com.apolo.engine.g22.lease", qos: .userInitiated)
+        private let lock = NSLock()
+        private var busy = false
+
+        @discardableResult
+        func submit(verified: FiniteSourceIdentity.IdentityObservation,
+                    stamp: FinitePublicationStamp, epoch: UInt64, boundary: Int64,
+                    rate: Int32, deadline: DispatchTime,
+                    completion: @escaping @Sendable (Result<FiniteDecoderLease, Error>) -> Void) -> Bool {
+            let limit = min(deadline, DispatchTime.now() + 2)
+            guard stamp.isCurrent, DispatchTime.now() < limit,
+                  [44_100, 48_000].contains(rate), boundary >= 0, boundary <= 1_048_576,
+                  lock.try() else { return false }
+            guard !busy else { lock.unlock(); return false }
+            busy = true
+            lock.unlock()
+            queue.async {
+                let result = Result {
+                    try FiniteDecoderLease.prepare(verified: verified, stamp: stamp, epoch: epoch,
+                                                   boundary: boundary, rate: rate, deadline: limit)
+                }
+                self.lock.lock()
+                self.busy = false
+                self.lock.unlock()
+                completion(result)
+            }
+            return true
+        }
     }
 
     // Synchronous preparation ONLY on a dedicated worker. No active host call.
@@ -223,6 +260,13 @@ final class FiniteDecoderLease: @unchecked Sendable {
             try file.close()
             throw error
         }
+    }
+
+    // Inspect only the immutable path while the lease still owns resources.
+    var localFileURL: URL? {
+        lock.lock()
+        defer { lock.unlock() }
+        return owner?.localFileURL
     }
 
     // Consume on every attempt. Rejected ownership is cleaned on the calling

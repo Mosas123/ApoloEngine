@@ -2158,6 +2158,91 @@ final class HTTPStreamTests: XCTestCase {
         print("G22_DECODER_LEASE frames=\(expectedFrame-4096) bytes=\(bytes.count) requests=\(MockURLProtocol.observedOffsets().count)")
     }
 
+    func testExperimentalDecoderLeaseTransfersAcrossQueuesAndCleansFiles() async throws {
+        let rate: Int32 = 48_000
+        let original = makeRecoveryFLAC(rate: Int(rate), blocks: 4)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-cross-queue-lease.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let reference = try decodeIntegratedHandoffPCM(url)
+        MockURLProtocol.resetFailures()
+        let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let lifetime = FiniteSuccessorLifetime(initial: token)
+        let stamp = FinitePublicationStamp(lifetime: lifetime, token: token)
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+        XCTAssertEqual(verified.verdict, .match)
+        MockURLProtocol.resetFailures()
+        let producer = FiniteDecoderLease.Producer()
+        let consumer = DispatchQueue(label: "com.apolo.g22.lease.consumer", qos: .userInitiated)
+        func prepare(_ deadline: DispatchTime) async throws -> FiniteDecoderLease {
+            try await withCheckedThrowingContinuation { continuation in
+                if !producer.submit(verified: verified, stamp: stamp, epoch: 7, boundary: 4096,
+                                    rate: rate, deadline: deadline,
+                                    completion: { continuation.resume(with: $0) }) {
+                    continuation.resume(throwing: CancellationError())
+                }
+            }
+        }
+        let deadline = DispatchTime.now() + 2
+        let lease = try await prepare(deadline)
+        let path = try XCTUnwrap(lease.localFileURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path.path))
+        let result: (Data, Int64, Bool, Bool) = try await withCheckedThrowingContinuation { continuation in
+            consumer.async {
+                do {
+                    guard let owner = try lease.take(stamp: stamp, epoch: 7, boundary: 4096,
+                                                     rate: rate, deadline: deadline) else {
+                        throw ApoloError.readFailed(code: -5)
+                    }
+                    defer { try? owner.close() }
+                    let duplicate = try lease.take(stamp: stamp, epoch: 7, boundary: 4096,
+                                                   rate: rate, deadline: deadline) == nil
+                    var bytes = Data()
+                    var frames: Int64 = 4096
+                    while let buffer = try owner.read(stamp: stamp, epoch: 7) {
+                        guard let chunk = FiniteAcceptanceCapture.bytes(buffer) else {
+                            throw ApoloError.readFailed(code: -5)
+                        }
+                        bytes.append(chunk)
+                        frames += Int64(CMSampleBufferGetNumSamples(buffer))
+                    }
+                    try owner.close()
+                    try owner.close()
+                    continuation.resume(returning: (bytes, frames, duplicate,
+                        !FileManager.default.fileExists(atPath: path.path)))
+                } catch { continuation.resume(throwing: error) }
+            }
+        }
+        XCTAssertEqual(result.0, reference.bytes.subdata(in: (4096*8)..<reference.bytes.count))
+        XCTAssertEqual(result.1, Int64(reference.bytes.count / 8))
+        XCTAssertTrue(result.2)
+        XCTAssertTrue(result.3)
+        let staleDeadline = DispatchTime.now() + 2
+        let stale = try await prepare(staleDeadline)
+        let stalePath = try XCTUnwrap(stale.localFileURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stalePath.path))
+        lifetime.invalidate()
+        let rejected: Bool = try await withCheckedThrowingContinuation { continuation in
+            consumer.async {
+                do {
+                    let value = try stale.take(stamp: stamp, epoch: 7, boundary: 4096,
+                                               rate: rate, deadline: staleDeadline)
+                    continuation.resume(returning: value == nil &&
+                        !FileManager.default.fileExists(atPath: stalePath.path))
+                } catch { continuation.resume(throwing: error) }
+            }
+        }
+        XCTAssertTrue(rejected)
+        XCTAssertFalse(producer.submit(verified: verified, stamp: stamp, epoch: 7, boundary: 4096,
+                                       rate: rate, deadline: .now() + 2) { _ in
+            XCTFail("Retired token must not submit")
+        })
+        XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+        print("G22_CROSS_QUEUE_LEASE frames=\(result.1-4096) bytes=\(result.0.count) duplicateRejected=\(result.2) acceptedCleanup=\(result.3) retiredCleanup=\(rejected)")
+    }
+
     func testIntegratedVerifiedHandoffCleanupAndCancellation() throws {
         let original = makeWAV(sampleRate: 48_000, seconds: 0.25)
         let url = try XCTUnwrap(URL(string: "https://mock.local/g22-handoff-cleanup.wav"))
