@@ -163,11 +163,18 @@ jobs:
           stripped = renderer_host.split("    // Explicit experimental renderer acceptance path",1)[0] + "    // Owner-queue snapshot after a command" + renderer_host.split("    // Owner-queue snapshot after a command",1)[1]
           assert stripped == publication_host
           print("G22_REAL_RENDERER_RECOVERY_SCOPE_PASS")
-          midstream_delta = set(subprocess.check_output(["git","diff","--name-only",renderer_candidate,"HEAD"],text=True).splitlines())
+          midstream_candidate = "d174f201f22cc80ea3f2b3c14838338ac1377f6e"
+          subprocess.check_call(["git","merge-base","--is-ancestor",midstream_candidate,"HEAD"])
+          midstream_delta = set(subprocess.check_output(["git","diff","--name-only",renderer_candidate,midstream_candidate],text=True).splitlines())
           assert midstream_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, midstream_delta
-          stripped_midstream = new_host.split("    // Experimental midstream transaction",1)[0] + "    // Owner-queue snapshot after a command" + new_host.split("    // Owner-queue snapshot after a command",1)[1]
+          midstream_host = subprocess.check_output(["git","show",midstream_candidate+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
+          stripped_midstream = midstream_host.split("    // Experimental midstream transaction",1)[0] + "    // Owner-queue snapshot after a command" + midstream_host.split("    // Owner-queue snapshot after a command",1)[1]
           assert stripped_midstream == renderer_host
           print("G22_MIDSTREAM_SCOPE_PASS")
+          refill_delta = set(subprocess.check_output(["git","diff","--name-only",midstream_candidate,"HEAD"],text=True).splitlines())
+          assert refill_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, refill_delta
+          assert new_host.split("/// libavcodec ->",1)[0] == midstream_host.split("/// libavcodec ->",1)[0]
+          print("G22_REAL_REFILL_SCOPE_PASS")
           engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
           native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
           e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]

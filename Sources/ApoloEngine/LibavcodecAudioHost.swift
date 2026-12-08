@@ -507,6 +507,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private var submittedLifetime: FiniteSuccessorLifetime?
 
     private var decoder: AudioDecoder?
+    // Explicit opt-in only; owned by the same serial renderer queue.
+    private var recoveredOwner: FiniteDecoderLease.Owner?
+    private var recoveredFence: FiniteDecoderLease.PublicationFence?
     // Owned only on the decoder queue; the engine may cancel the token,
     // never the decoder or AVIO context, from its main actor.
     private var finiteCancellation: FiniteReadCancellation?
@@ -617,6 +620,11 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     /// the same queue as enqueues, rewind the decoder to the CURRENT clock,
     /// flush stranded buffers, and ask for fresh PCM. Do not restart at zero.
     private func handleAutomaticFlush(observedEpoch: UInt64) {
+        if recoveredOwner != nil {
+            guard observedEpoch == currentPlaybackEpoch else { return }
+            failRecoveredRefill("Recovered source requires reload after route flush")
+            return
+        }
         guard observedEpoch == currentPlaybackEpoch,
               finiteCancellation?.isCancelled != true,
               publicationSnapshot().stamp?.isCurrent != false,
@@ -949,7 +957,12 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         let stamp = observed?.lifetime === lifetime ? observed : nil
         queue.async { [weak self] in
             guard let self, self.acceptsControl(lifetime: lifetime),
-                  stamp?.isCurrent != false, let decoder = self.decoder else { return }
+                  stamp?.isCurrent != false else { return }
+            if self.recoveredOwner != nil {
+                self.failRecoveredRefill("Recovered source requires reload for seek")
+                return
+            }
+            guard let decoder = self.decoder else { return }
             do {
                 let relativeTarget = max(0, seconds)
                 let target = self.currentTrackStart + relativeTarget
@@ -999,6 +1012,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     ) {
         queue.async { [weak self] in
             guard let self else { return }
+            if self.recoveredOwner != nil {
+                self.failRecoveredRefill("Recovered source requires reload for processing changes")
+            }
             self.equalizer = equalizer
             self.limiterEnabled = limiterEnabled
             self.trackGainDB = trackGainDB
@@ -1011,7 +1027,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     }
 
     private func startRequesting() {
-        guard !requesting, decoder != nil,
+        guard !requesting, decoder != nil || recoveredOwner != nil,
               finiteCancellation?.isCancelled != true else { return }
         requesting = true
         renderer.requestMediaDataWhenReady(on: queue) { [weak self] in
@@ -1025,6 +1041,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         guard finiteCancellation?.isCancelled == true else { return false }
         requesting = false
         renderer.stopRequestingMediaData()
+        if recoveredOwner != nil { retireRecoveredOwner() }
         return true
     }
 
@@ -1034,7 +1051,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         // (pause, seek, load) run between refill steps instead of waiting for
         // a long burst to finish.
         guard !stopCancelledFiniteRead(), renderer.isReadyForMoreMediaData else { return }
-        guard let decoder else {
+        guard decoder != nil || recoveredOwner != nil else {
             requesting = false
             return
         }
@@ -1044,8 +1061,15 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         let beforeClock = synchronizer.currentTime().seconds
         let beforeAhead = max(0, timelineEnd - beforeClock)
         do {
-            buffer = try decoder.readNextBuffer()
+            if let owner = recoveredOwner {
+                let snapshot = publicationSnapshot()
+                guard let stamp = snapshot.stamp else { throw CancellationError() }
+                buffer = try owner.read(stamp: stamp, epoch: snapshot.epoch)
+            } else {
+                buffer = try decoder?.readNextBuffer()
+            }
         } catch {
+            if recoveredOwner != nil { retireRecoveredOwner() }
             if stopCancelledFiniteRead() { return }
             diagnostics.emit(
                 "renderer.decodeFailure epoch=\(currentPlaybackEpoch) "
@@ -1072,9 +1096,16 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             )
         }
         if let buffer {
-            enqueueDecoded(buffer)
+            if recoveredOwner != nil {
+                if !enqueueRecoveredRefill(buffer) {
+                    failRecoveredRefill("Recovered PCM publication rejected")
+                }
+            } else {
+                enqueueDecoded(buffer)
+            }
             return
         }
+        if recoveredOwner != nil { retireRecoveredOwner() }
 
         if isLive {
             // Indefinite stations must not complete the track or auto-advance
@@ -1490,13 +1521,116 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         }
     }
 
+    // Explicit experimental verified local owner load. Uses the real callback
+    // loop, one buffer per readiness callback; no automatic remote replacement.
+    @MainActor
+    func loadRecoveredOwnerForAcceptance(
+        verified: FiniteSourceIdentity.IdentityObservation,
+        rate: Int32, epoch: UInt64, cancellation token: FiniteReadCancellation
+    ) async -> Bool {
+        guard submittedSnapshot() == nil, !token.isCancelled else { return false }
+        let lifetime = FiniteSuccessorLifetime(initial: token)
+        let stamp = FinitePublicationStamp(lifetime: lifetime, token: token)
+        let formats = FiniteDecoderLease.FormatAvailability()
+        let ready: Bool = await withCheckedContinuation { continuation in
+            if !formats.start(completion: { continuation.resume(returning: $0) }) {
+                continuation.resume(returning: false)
+            }
+        }
+        defer { formats.retire() }
+        guard ready, installAcceptanceLifetimeIfEmpty(lifetime) else { return false }
+        let producer = FiniteDecoderLease.Producer(availability: formats)
+        let deadline = DispatchTime.now() + 2
+        let lease: FiniteDecoderLease? = await withCheckedContinuation { continuation in
+            if !producer.submit(verified: verified, stamp: stamp, epoch: epoch,
+                                boundary: 0, rate: rate, deadline: deadline,
+                                completion: { continuation.resume(returning: try? $0.get()) }) {
+                continuation.resume(returning: nil)
+            }
+        }
+        guard let lease else { retireAcceptanceLifetime(lifetime); return false }
+        let accepted: Bool = await withCheckedContinuation { continuation in
+            queue.async {
+                guard self.submittedSnapshot() === lifetime, stamp.isCurrent,
+                      let owner = try? lease.take(stamp: stamp, epoch: epoch, boundary: 0,
+                                                  rate: rate, deadline: deadline) else {
+                    DispatchQueue.global(qos: .userInitiated).async { try? lease.abandon() }
+                    continuation.resume(returning: false)
+                    return
+                }
+                self.reset()
+                self.setPlaybackEpoch(epoch)
+                self.finiteLifetime = lifetime
+                self.finiteCancellation = token
+                self.setPublicationStamp(stamp)
+                self.recoveredOwner = owner
+                self.recoveredFence = FiniteDecoderLease.PublicationFence(
+                    stamp: stamp, epoch: epoch, rate: rate, boundary: 0)
+                self.wantsToPlay = true
+                self.publish(.loading)
+                self.startRequesting()
+                continuation.resume(returning: true)
+            }
+        }
+        if !accepted { retireAcceptanceLifetime(lifetime) }
+        return accepted
+    }
+
+    private func enqueueRecoveredRefill(_ pcm: CMSampleBuffer) -> Bool {
+        let snapshot = publicationSnapshot()
+        guard let stamp = snapshot.stamp, let fence = recoveredFence,
+              submittedSnapshot() === stamp.lifetime, finiteLifetime === stamp.lifetime,
+              finiteCancellation === stamp.token else { return false }
+        let first = !started
+        let start = CMSampleBufferGetPresentationTimeStamp(pcm)
+        let end = Self.endSeconds(of: pcm)
+        let outputs = first ? AVAudioSession.sharedInstance().currentRoute.outputs : []
+        diagnostics.emit("renderer.recoveredRefillPrepared epoch=\(snapshot.epoch)")
+        guard fence.commit(pcm, stamp: stamp, epoch: snapshot.epoch, submit: { buffer in
+            if first {
+                self.started = true
+                self.lastPCMRouteWasExternal = !outputs.isEmpty && outputs.contains {
+                    $0.portType != .builtInSpeaker && $0.portType != .builtInReceiver
+                }
+                self.synchronizer.setRate(self.wantsToPlay ? 1 : 0, time: start)
+            }
+            self.renderer.enqueue(buffer)
+            self.timelineEnd = end
+        }) else { return false }
+        finiteCommitObserver?(pcm, snapshot.epoch)
+        if first, wantsToPlay { publish(.playing) }
+        return true
+    }
+
+    private func retireRecoveredOwner() {
+        recoveredFence?.retire()
+        recoveredFence = nil
+        guard let owner = recoveredOwner else { return }
+        recoveredOwner = nil
+        let diagnostics = self.diagnostics
+        DispatchQueue.global(qos: .userInitiated).async {
+            do { try owner.close(); diagnostics.emit("renderer.recoveredRefillCleanup success=true") }
+            catch { diagnostics.emit("renderer.recoveredRefillCleanup success=false") }
+        }
+    }
+
+    private func failRecoveredRefill(_ reason: String) {
+        requesting = false
+        renderer.stopRequestingMediaData()
+        synchronizer.setRate(0, time: synchronizer.currentTime())
+        renderer.flush()
+        finishToken &+= 1
+        retireRecoveredOwner()
+        publish(.failed(reason))
+    }
+
     // Owner-queue snapshot after a command, not a heap or acoustic oracle.
     @MainActor
     func finiteOwnerReleasedForAcceptance() async -> Bool {
         await withCheckedContinuation { continuation in
             queue.async {
                 continuation.resume(returning:
-                    self.decoder == nil && self.finiteLifetime == nil
+                    self.decoder == nil && self.recoveredOwner == nil && self.finiteLifetime == nil
                     && self.finiteCancellation == nil && self.nextTrack == nil
                     && !self.requesting && !self.started && !self.wantsToPlay
                     && self.submittedSnapshot() == nil
@@ -1514,6 +1648,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, !self.isLive, self.finiteLifetime === lifetime,
                   lifetime.isPending(reservation) else { return }
+            if self.recoveredOwner != nil {
+                lifetime.discard(reservation)
+                return
+            }
             self.nextTrack = (track, reservation)
             self.finishToken &+= 1
             // The host may have already reached `.finished`; restart the
@@ -1592,6 +1730,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         synchronizer.setRate(0, time: .zero)
         decoder?.close()
         decoder = nil
+        retireRecoveredOwner()
         let closed = measured ? DispatchTime.now().uptimeNanoseconds : 0
         finiteCancellation = nil
         finiteLifetime = nil
