@@ -60,4 +60,41 @@ final class G22AVIOReturnContractTests: XCTestCase {
             }
         }
     }
+
+    // Forward seek inside the AVIO buffer must not turn a terminal read
+    // into a successful position. Record the native error separately.
+    func testForwardSeekAcrossTerminalContract() throws {
+        for terminal: Int32 in [-541478725, -5, -1414092869] {
+            for prefix in [0, 7] {
+                let fixture = G22AVIOFixture(terminal: terminal, prefix: prefix)
+                let raw = try XCTUnwrap(av_malloc(32))
+                let opaque = Unmanaged.passUnretained(fixture).toOpaque()
+                guard let context = avio_alloc_context(raw.assumingMemoryBound(to: UInt8.self), 32, 0, opaque, g22Read, nil, nil) else {
+                    av_free(raw)
+                    XCTFail("AVIO allocation failed")
+                    continue
+                }
+                defer {
+                    let buffer = context.pointee.buffer
+                    var owned: UnsafeMutablePointer<AVIOContext>? = context
+                    avio_context_free(&owned)
+                    av_free(buffer)
+                }
+                let seek = avio_seek(context, 12, 0)
+                let error = context.pointee.error
+                let eof = context.pointee.eof_reached
+                let seekCalls = fixture.calls
+                var byte: UInt8 = 0
+                let next = avio_read(context, &byte, 1)
+                print("G22_AVIO_SEEK terminal=\(terminal) prefix=\(prefix) seek=\(seek) error=\(error) eof=\(eof) next=\(next) calls=\(seekCalls)/\(fixture.calls)")
+                XCTAssertLessThan(seek, 0)
+                XCTAssertEqual(error, terminal == -541478725 ? 0 : terminal)
+                XCTAssertNotEqual(eof, 0)
+                XCTAssertGreaterThanOrEqual(seekCalls, 1)
+                XCTAssertLessThanOrEqual(next, 1)
+                if next == 1 { XCTAssertEqual(byte, 0x5a) }
+                withExtendedLifetime(fixture) {}
+            }
+        }
+    }
 }
