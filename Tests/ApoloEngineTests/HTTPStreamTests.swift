@@ -2753,6 +2753,41 @@ final class HTTPStreamTests: XCTestCase {
         print("G22_REPLACE_SUPERSEDED oldFrames=\(pcm.oldFrames) newFrames=\(pcm.frames) bytes=\(pcm.pcm.count) exact=\(pcm.pcm == reference.bytes) stale=\(pcm.stale) requests=\(MockURLProtocol.observedOffsets().count) released=\(released)")
     }
 
+    func testExperimentalRemoteCommittedOriginBoundary() async throws {
+        let url = URL(string: "https://mock.local/g22-origin-boundary.flac")!
+        let payload = makeRecoveryFLAC(rate: 48000, blocks: 4)
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.setScopedPayload(payload, for: url)
+        defer { MockURLProtocol.removeScopedPayload(for: url) }
+        let reference = try decodeIntegratedHandoffPCM(url)
+        MockURLProtocol.resetFailures()
+        let events = DiagnosticEvents()
+        let capture = FiniteAcceptanceCapture(oldEpoch: 981, newEpoch: 982)
+        let host = LibavcodecAudioHost(onState: { state, epoch in
+            events.append("test.origin epoch=\(epoch) state=\(state)")
+        }, onTime: { _, _ in }, onTrackChange: { _, _ in }, diagnostics: AudioDiagnostics())
+        host.volume = 0
+        host.configure(equalizer: .flat, limiterEnabled: false, trackGainDB: 0)
+        host.setFiniteCommitObserver { buffer, epoch in capture.record(buffer, epoch: epoch) }
+        defer { host.stop() }
+        host.load(url: url, httpHeaders: [:], epoch: 982,
+                  finiteCancellation: FiniteReadCancellation(), sessionConfiguration: makeConfiguration())
+        guard await Self.awaitCancellationGate(seconds: 15, ready: {
+            events.snapshot().contains("test.origin epoch=982 state=finished")
+        }) else { XCTFail("Remote source did not finish"); return }
+        let boundary = await host.finiteOriginFramesForAcceptance()
+        let pcm = capture.snapshot()
+        XCTAssertEqual(boundary, Int64(reference.frames))
+        XCTAssertEqual(pcm.frames, reference.frames)
+        XCTAssertEqual(pcm.pcm, reference.bytes)
+        XCTAssertFalse(pcm.invalid)
+        XCTAssertGreaterThan(MockURLProtocol.observedOffsets().count, 0)
+        host.stop()
+        let afterStop = await host.finiteOriginFramesForAcceptance()
+        XCTAssertNil(afterStop)
+        print("G22_REMOTE_ORIGIN frames=\(pcm.frames) exact=\(pcm.pcm == reference.bytes) retired=\(afterStop == nil)")
+    }
+
     func testIntegratedVerifiedHandoffCleanupAndCancellation() throws {
         let original = makeWAV(sampleRate: 48_000, seconds: 0.25)
         let url = try XCTUnwrap(URL(string: "https://mock.local/g22-handoff-cleanup.wav"))

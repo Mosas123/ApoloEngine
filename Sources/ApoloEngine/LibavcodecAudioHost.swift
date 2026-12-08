@@ -521,6 +521,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private var recoveredReplacementPlan: RecoveredReplacementPlan?
     private var recoveredReplacementPending = false
     private var recoveredCommittedFrames: Int64 = 0
+    // Owner-queue only. Nil means sequential-from-origin recovery is ineligible.
+    private var finiteCommittedOriginFrames: Int64?
 
     // One-shot acceptance plan; never installed by the normal host load.
     private struct RecoveredReplacementPlan: Sendable {
@@ -688,6 +690,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         renderer.stopRequestingMediaData()
         requesting = false
         do {
+            finiteCommittedOriginFrames = nil
             try decoder.seek(to: relative)
             guard acceptsControl(lifetime: lifetime) else { return false }
             // Apple recommends an explicit flush on the enqueue queue after
@@ -883,6 +886,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                     return
                 }
                 self.decoder = decoder
+                self.finiteCommittedOriginFrames = 0
                 self.wantsToPlay = true
                 self.publish(.loading)
                 self.startRequesting()
@@ -989,6 +993,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             do {
                 let relativeTarget = max(0, seconds)
                 let target = self.currentTrackStart + relativeTarget
+                self.finiteCommittedOriginFrames = nil
                 try decoder.seek(to: relativeTarget)
                 guard self.acceptsControl(lifetime: lifetime), stamp?.isCurrent != false else { return }
                 self.awaitingManualRouteRecovery = false
@@ -1039,6 +1044,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             if self.recoveredSession {
                 self.failRecoveredRefill("Recovered source requires reload for processing changes")
             }
+            self.finiteCommittedOriginFrames = nil
             self.equalizer = equalizer
             self.limiterEnabled = limiterEnabled
             self.trackGainDB = trackGainDB
@@ -1296,6 +1302,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         let beforeEnqueue = measured ? DispatchTime.now().uptimeNanoseconds : 0
         renderer.enqueue(buffer)
         let afterEnqueue = measured ? DispatchTime.now().uptimeNanoseconds : 0
+        if let frames = finiteCommittedOriginFrames {
+            let (sum, overflow) = frames.addingReportingOverflow(Int64(CMSampleBufferGetNumSamples(buffer)))
+            finiteCommittedOriginFrames = overflow ? nil : sum
+        }
         awaitingSuccessorPCM = false
         let committed = measured ? DispatchTime.now().uptimeNanoseconds : 0
         token.endActive()
@@ -1837,6 +1847,20 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         }
     }
 
+    @MainActor
+    func finiteOriginFramesForAcceptance() async -> Int64? {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                guard let stamp = self.publicationSnapshot().stamp, stamp.isCurrent,
+                      self.finiteCancellation === stamp.token else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: self.finiteCommittedOriginFrames)
+            }
+        }
+    }
+
     func setFiniteCommitObserver(_ observer: (@Sendable (CMSampleBuffer, UInt64) -> Void)?) {
         queue.async { [weak self] in self?.finiteCommitObserver = observer }
     }
@@ -1899,6 +1923,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             promoted = true
             self.decoder?.close()
             self.decoder = decoder
+            self.finiteCommittedOriginFrames = nil
             self.finiteCancellation = reservation
             self.trackGainDB = track.effectiveGainDB
             self.setTrackStart(decoder.startOffsetSeconds)
@@ -1933,6 +1958,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         recoveredFailed = false
         recoveredGeneration = nil
         recoveredCommittedFrames = 0
+        finiteCommittedOriginFrames = nil
         let closed = measured ? DispatchTime.now().uptimeNanoseconds : 0
         finiteCancellation = nil
         finiteLifetime = nil

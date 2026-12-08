@@ -206,6 +206,11 @@ jobs:
           expected_prefix = expected_prefix.replace("decoder.close()\n            try file.close()\n            slot?.release()\n            throw error", "decoder.close()\n            do { try file.close() }\n            catch let cleanup {\n                throw FiniteSourceIdentity.LeaseCleanupFailure(\n                    directory: file.url.deletingLastPathComponent(), underlying: cleanup)\n            }\n            slot?.release()\n            throw error", 1)
           assert new_host.split("/// libavcodec ->",1)[0] == expected_prefix
           print("G22_REPLACE_SUPERSESSION_SCOPE_PASS")
+          origin_base = "c5b530b8d1d121af60f674229a44f1f4c79b8e75"
+          subprocess.check_call(["git","merge-base","--is-ancestor",origin_base,"HEAD"])
+          origin_delta = set(subprocess.check_output(["git","diff","--name-only",origin_base,"HEAD"],text=True).splitlines())
+          assert origin_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, origin_delta
+          print("G22_REMOTE_ORIGIN_SCOPE_PASS")
           engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
           native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
           e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]
