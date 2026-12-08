@@ -192,10 +192,20 @@ jobs:
           replace_host = subprocess.check_output(["git","show",replace_candidate+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
           assert replace_host.split("/// libavcodec ->",1)[0] == control_host.split("/// libavcodec ->",1)[0]
           print("G22_PERSISTENT_REPLACE_SCOPE_PASS")
-          retirement_delta = set(subprocess.check_output(["git","diff","--name-only",replace_candidate,"HEAD"],text=True).splitlines())
+          retirement_candidate = "b7604e1951a116032bdc59bdbe6bd5acc29a86bf"
+          subprocess.check_call(["git","merge-base","--is-ancestor",retirement_candidate,"HEAD"])
+          retirement_delta = set(subprocess.check_output(["git","diff","--name-only",replace_candidate,retirement_candidate],text=True).splitlines())
           assert retirement_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, retirement_delta
-          assert new_host.split("/// libavcodec ->",1)[0] == replace_host.split("/// libavcodec ->",1)[0]
+          retirement_host = subprocess.check_output(["git","show",retirement_candidate+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
+          assert retirement_host.split("/// libavcodec ->",1)[0] == replace_host.split("/// libavcodec ->",1)[0]
           print("G22_REPLACE_RETIREMENT_SCOPE_PASS")
+          supersede_delta = set(subprocess.check_output(["git","diff","--name-only",retirement_candidate,"HEAD"],text=True).splitlines())
+          assert supersede_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, supersede_delta
+          expected_prefix = retirement_host.split("/// libavcodec ->",1)[0]
+          expected_prefix = expected_prefix.replace("} catch is FiniteSourceIdentity.LeaseCleanupFailure {\n            // Uncertain deletion: leave the producer blocked.\n            throw ApoloError.readFailed(code: -5)", "} catch let error as FiniteSourceIdentity.LeaseCleanupFailure {\n            // Uncertain deletion: leave the producer blocked and preserve provenance.\n            throw error", 1)
+          expected_prefix = expected_prefix.replace("decoder.close()\n            try file.close()\n            slot?.release()\n            throw error", "decoder.close()\n            do { try file.close() }\n            catch let cleanup {\n                throw FiniteSourceIdentity.LeaseCleanupFailure(\n                    directory: file.url.deletingLastPathComponent(), underlying: cleanup)\n            }\n            slot?.release()\n            throw error", 1)
+          assert new_host.split("/// libavcodec ->",1)[0] == expected_prefix
+          print("G22_REPLACE_SUPERSESSION_SCOPE_PASS")
           engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
           native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
           e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]

@@ -2681,6 +2681,78 @@ final class HTTPStreamTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testExperimentalPersistentReplacementSupersededByNewSource() async throws {
+        let oldURL = URL(string: "https://mock.local/g22-replace-old.flac")!
+        let newURL = URL(string: "https://mock.local/g22-replace-new.flac")!
+        let original = makeRecoveryFLAC(rate: 48000, blocks: 4)
+        let replacement = makeRecoveryFLAC(rate: 44100, blocks: 5)
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.setScopedPayload(original, for: oldURL)
+        MockURLProtocol.setScopedPayload(replacement, for: newURL)
+        defer {
+            MockURLProtocol.removeScopedPayload(for: oldURL)
+            MockURLProtocol.removeScopedPayload(for: newURL)
+        }
+        let reference = try decodeIntegratedHandoffPCM(newURL)
+        let configuration = makeConfiguration()
+        let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let newToken = FiniteReadCancellation()
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: oldURL, configuration: configuration, cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+        XCTAssertEqual(verified.verdict, .match)
+        MockURLProtocol.resetFailures()
+        let capture = FiniteAcceptanceCapture(oldEpoch: 971, newEpoch: 972)
+        let events = DiagnosticEvents()
+        let diagnostics = AudioDiagnostics()
+        let host = LibavcodecAudioHost(onState: { state, epoch in
+            events.append("test.superseded epoch=\(epoch) state=\(state)")
+        }, onTime: { _, _ in }, onTrackChange: { _, _ in }, diagnostics: diagnostics)
+        host.volume = 0
+        host.configure(equalizer: .flat, limiterEnabled: false, trackGainDB: 0)
+        host.setFiniteCommitObserver { buffer, epoch in capture.record(buffer, epoch: epoch) }
+        diagnostics.setHandler { [weak host] event in
+            events.append(event)
+            if event == "renderer.recoveredReplacementSubmitted epoch=971 boundary=4096",
+               events.claimOnce(), let host {
+                capture.markRetired()
+                host.load(url: newURL, httpHeaders: [:], epoch: 972,
+                          finiteCancellation: newToken, sessionConfiguration: configuration)
+            }
+        }
+        defer { host.stop(); diagnostics.setHandler(nil) }
+        let accepted = await host.loadRecoveredOwnerForAcceptance(
+            verified: verified, rate: 48000, epoch: 971, cancellation: token,
+            replaceAfterFirstCommit: true)
+        XCTAssertTrue(accepted)
+        let retiredPrefix = "renderer.recoveredReplacementRetired epoch=971 boundary=4096 result="
+        guard await Self.awaitCancellationGate(seconds: 15, ready: {
+            let snapshot = events.snapshot()
+            return snapshot.contains { $0.hasPrefix(retiredPrefix) }
+                && snapshot.contains("renderer.recoveredRefillCleanup success=true")
+                && snapshot.contains("test.superseded epoch=972 state=finished")
+        }) else { XCTFail("Supersession incomplete: \(events.snapshot())"); return }
+        let observed = events.snapshot()
+        let pcm = capture.snapshot()
+        XCTAssertTrue(token.isCancelled)
+        XCTAssertFalse(newToken.isCancelled)
+        XCTAssertTrue(pcm.retired)
+        XCTAssertEqual(pcm.oldFrames, 4096)
+        XCTAssertEqual(pcm.stale, 0)
+        XCTAssertEqual(pcm.frames, reference.frames)
+        XCTAssertEqual(pcm.pcm, reference.bytes)
+        XCTAssertFalse(pcm.invalid)
+        XCTAssertFalse(observed.contains(retiredPrefix + "cleanupFailed"))
+        XCTAssertFalse(observed.contains("renderer.recoveredReplacement committed=true boundary=4096"))
+        XCTAssertFalse(observed.contains("test.superseded epoch=971 state=finished"))
+        XCTAssertGreaterThan(MockURLProtocol.observedOffsets().count, 0)
+        host.stop()
+        let released = await host.finiteOwnerReleasedForAcceptance()
+        XCTAssertTrue(released)
+        print("G22_REPLACE_SUPERSEDED oldFrames=\(pcm.oldFrames) newFrames=\(pcm.frames) bytes=\(pcm.pcm.count) exact=\(pcm.pcm == reference.bytes) stale=\(pcm.stale) requests=\(MockURLProtocol.observedOffsets().count) released=\(released)")
+    }
+
     func testIntegratedVerifiedHandoffCleanupAndCancellation() throws {
         let original = makeWAV(sampleRate: 48_000, seconds: 0.25)
         let url = try XCTUnwrap(URL(string: "https://mock.local/g22-handoff-cleanup.wav"))

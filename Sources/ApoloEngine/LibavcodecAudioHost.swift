@@ -394,9 +394,9 @@ final class FiniteDecoderLease: @unchecked Sendable {
         let file: FiniteSourceIdentity.LocalFileLease
         do {
             file = try FiniteSourceIdentity.leaseVerifiedLocalFile(verified, ext: "flac", cancellation: stamp.token)
-        } catch is FiniteSourceIdentity.LeaseCleanupFailure {
-            // Uncertain deletion: leave the producer blocked.
-            throw ApoloError.readFailed(code: -5)
+        } catch let error as FiniteSourceIdentity.LeaseCleanupFailure {
+            // Uncertain deletion: leave the producer blocked and preserve provenance.
+            throw error
         } catch {
             // No directory was acquired, or cleanup succeeded.
             slot?.release()
@@ -439,7 +439,11 @@ final class FiniteDecoderLease: @unchecked Sendable {
             throw ApoloError.readFailed(code: -5)
         } catch {
             decoder.close()
-            try file.close()
+            do { try file.close() }
+            catch let cleanup {
+                throw FiniteSourceIdentity.LeaseCleanupFailure(
+                    directory: file.url.deletingLastPathComponent(), underlying: cleanup)
+            }
             slot?.release()
             throw error
         }
@@ -1710,16 +1714,27 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             self.queue.async {
                 plan.formats.retire()
                 let lease = try? result.get()
+                let preparationCleanupFailed: Bool
+                if case .failure(let error) = result {
+                    preparationCleanupFailed = error is FiniteSourceIdentity.LeaseCleanupFailure
+                } else { preparationCleanupFailed = false }
                 guard self.recoveredOwner === original, self.recoveredReplacementPending,
                       self.matchesRecoveredControl(stamp.lifetime, generation: generation),
                       self.recoveredCommittedFrames == boundary, stamp.isCurrent else {
-                    self.abandonRecoveredReplacement(lease, epoch: snapshot.epoch, boundary: boundary)
+                    self.abandonRecoveredReplacement(lease, epoch: snapshot.epoch, boundary: boundary,
+                                                     preparationCleanupFailed: preparationCleanupFailed)
                     if self.recoveredOwner === original {
                         self.failRecoveredRefill("Recovered replacement invalidated")
                     }
                     return
                 }
                 self.recoveredReplacementPending = false
+                if preparationCleanupFailed {
+                    self.abandonRecoveredReplacement(nil, epoch: snapshot.epoch, boundary: boundary,
+                                                     preparationCleanupFailed: true)
+                    self.failRecoveredRefill("Recovered replacement cleanup failed")
+                    return
+                }
                 if let lease, self.renderer.isReadyForMoreMediaData,
                    let candidate = try? lease.take(stamp: stamp, epoch: snapshot.epoch,
                          boundary: boundary, rate: plan.rate, deadline: deadline) {
@@ -1755,13 +1770,15 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         }
     }
 
-    private func abandonRecoveredReplacement(_ lease: FiniteDecoderLease?, epoch: UInt64, boundary: Int64) {
+    private func abandonRecoveredReplacement(_ lease: FiniteDecoderLease?, epoch: UInt64, boundary: Int64,
+                                             preparationCleanupFailed: Bool = false) {
         let diagnostics = self.diagnostics
         DispatchQueue.global(qos: .userInitiated).async {
             // A failed preparation may include a cleanup failure. Only
             // acknowledge a concrete lease close when it actually succeeds.
             guard let lease else {
-                diagnostics.emit("renderer.recoveredReplacementRetired epoch=\(epoch) boundary=\(boundary) result=noLease")
+                let result = preparationCleanupFailed ? "cleanupFailed" : "noLease"
+                diagnostics.emit("renderer.recoveredReplacementRetired epoch=\(epoch) boundary=\(boundary) result=\(result)")
                 return
             }
             do {
