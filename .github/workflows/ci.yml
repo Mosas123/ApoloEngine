@@ -116,9 +116,18 @@ jobs:
           verified = set(subprocess.check_output(["git","diff","--name-only",accepted_bounded,accepted_verified],text=True).splitlines())
           assert verified == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, verified
           print("G22_VERIFIED_SNAPSHOT_SCOPE_PASS")
-          handoff = set(subprocess.check_output(["git","diff","--name-only",accepted_verified,"HEAD"],text=True).splitlines())
+          lease_base = "4bcc60e264e2b0fff0e73cf4f8aca120f050df58"
+          subprocess.check_call(["git","merge-base","--is-ancestor",lease_base,"HEAD"])
+          handoff = set(subprocess.check_output(["git","diff","--name-only",accepted_verified,lease_base],text=True).splitlines())
           assert handoff == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, handoff
           print("G22_VERIFIED_HANDOFF_SCOPE_PASS")
+          lease_delta = set(subprocess.check_output(["git","diff","--name-only",lease_base,"HEAD"],text=True).splitlines())
+          assert lease_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, lease_delta
+          old_host = subprocess.check_output(["git","show",lease_base+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
+          new_host = Path("Sources/ApoloEngine/LibavcodecAudioHost.swift").read_text()
+          assert old_host.split("/// libavcodec ->",1)[0] == new_host.split("// Experimental ownership increment",1)[0]
+          assert old_host.split("/// libavcodec ->",1)[1] == new_host.split("/// libavcodec ->",1)[1]
+          print("G22_DECODER_LEASE_SCOPE_PASS")
           engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
           native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
           e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]

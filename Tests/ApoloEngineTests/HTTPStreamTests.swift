@@ -2101,6 +2101,63 @@ final class HTTPStreamTests: XCTestCase {
         print("G22_VERIFIED_HANDOFF frames=\(recovered.frames) pcmBytes=\(recovered.bytes.count) exact=\(recovered.bytes == reference.bytes) handoffRequests=0 cleanup=true")
     }
 
+    func testExperimentalDecoderLeaseContinuesExactPCMAndRejectsStaleOwner() throws {
+        let rate: Int32 = 44_100
+        let original = makeRecoveryFLAC(rate: Int(rate), blocks: 4)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-decoder-lease.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let reference = try decodeIntegratedHandoffPCM(url)
+        MockURLProtocol.resetFailures()
+        let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let lifetime = FiniteSuccessorLifetime(initial: token)
+        let stamp = FinitePublicationStamp(lifetime: lifetime, token: token)
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+        XCTAssertEqual(verified.verdict, .match)
+        MockURLProtocol.resetFailures()
+        let file = try FiniteSourceIdentity.leaseVerifiedLocalFile(verified, ext: "flac", cancellation: token)
+        let path = file.url
+        XCTAssertEqual(try Data(contentsOf: path), original)
+        try file.close()
+        try file.close()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path.path))
+        let deadline = DispatchTime.now() + 2
+        let lease = try FiniteDecoderLease.prepare(verified: verified, stamp: stamp, epoch: 7,
+                                                   boundary: 4096, rate: rate, deadline: deadline)
+        let owner = try XCTUnwrap(lease.take(stamp: stamp, epoch: 7, boundary: 4096,
+                                            rate: rate, deadline: deadline))
+        defer { try? owner.close() }
+        XCTAssertNil(try lease.take(stamp: stamp, epoch: 7, boundary: 4096, rate: rate, deadline: deadline))
+        var bytes = Data()
+        var expectedFrame: Int64 = 4096
+        while let buffer = try owner.read(stamp: stamp, epoch: 7) {
+            XCTAssertEqual(CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(buffer),
+                                         CMTime(value: expectedFrame, timescale: rate)), 0)
+            expectedFrame += Int64(CMSampleBufferGetNumSamples(buffer))
+            bytes.append(try XCTUnwrap(FiniteAcceptanceCapture.bytes(buffer)))
+        }
+        XCTAssertEqual(bytes, reference.bytes.subdata(in: (4096*8)..<reference.bytes.count))
+        XCTAssertEqual(expectedFrame, Int64(reference.bytes.count / 8))
+        XCTAssertThrowsError(try owner.read(stamp: stamp, epoch: 8))
+        try owner.close()
+        try owner.close()
+        XCTAssertThrowsError(try owner.read(stamp: stamp, epoch: 7))
+        let staleDeadline = DispatchTime.now() + 2
+        let stale = try FiniteDecoderLease.prepare(verified: verified, stamp: stamp, epoch: 7,
+                                                   boundary: 4096, rate: rate, deadline: staleDeadline)
+        let successor = try XCTUnwrap(lifetime.reserve())
+        XCTAssertTrue(lifetime.promote(successor))
+        let successorStamp = FinitePublicationStamp(lifetime: lifetime, token: successor)
+        XCTAssertNil(try stale.take(stamp: successorStamp, epoch: 7, boundary: 4096,
+                                    rate: rate, deadline: staleDeadline))
+        XCTAssertNil(try stale.take(stamp: stamp, epoch: 7, boundary: 4096,
+                                    rate: rate, deadline: staleDeadline))
+        XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+        print("G22_DECODER_LEASE frames=\(expectedFrame-4096) bytes=\(bytes.count) requests=\(MockURLProtocol.observedOffsets().count)")
+    }
+
     func testIntegratedVerifiedHandoffCleanupAndCancellation() throws {
         let original = makeWAV(sampleRate: 48_000, seconds: 0.25)
         let url = try XCTUnwrap(URL(string: "https://mock.local/g22-handoff-cleanup.wav"))

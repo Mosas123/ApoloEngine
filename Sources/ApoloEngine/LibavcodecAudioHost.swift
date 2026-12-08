@@ -90,6 +90,159 @@ struct FinitePublicationStamp: Sendable {
     var isCurrent: Bool { lifetime.isCurrent(token) }
 }
 
+// Experimental ownership increment, not connected to the active host.
+// The file and decoder move together; no decoder is exposed to callers.
+final class FiniteDecoderLease: @unchecked Sendable {
+    final class Owner: @unchecked Sendable {
+        private let lock = NSLock()
+        private var decoder: AudioDecoder?
+        private let file: FiniteSourceIdentity.LocalFileLease
+        private let stamp: FinitePublicationStamp
+        private let epoch: UInt64
+        private var first: CMSampleBuffer?
+        private var nextFrame: Int64
+        private let rate: Int32
+
+        fileprivate init(decoder: AudioDecoder, file: FiniteSourceIdentity.LocalFileLease,
+                         stamp: FinitePublicationStamp, epoch: UInt64,
+                         first: CMSampleBuffer, boundary: Int64, rate: Int32) {
+            self.decoder = decoder
+            self.file = file
+            self.stamp = stamp
+            self.epoch = epoch
+            self.first = first
+            self.nextFrame = boundary
+            self.rate = rate
+        }
+
+        // Call on the consuming decoder queue. A concurrent read fails closed;
+        // retirement during native decoding is checked again before returning PCM.
+        func read(stamp consumer: FinitePublicationStamp, epoch: UInt64) throws -> CMSampleBuffer? {
+            guard lock.try() else { throw ApoloError.readFailed(code: -5) }
+            defer { lock.unlock() }
+            guard stamp.lifetime === consumer.lifetime, stamp.token === consumer.token,
+                  self.epoch == epoch, stamp.isCurrent, let decoder else { throw CancellationError() }
+            let buffer: CMSampleBuffer?
+            if let initial = first {
+                first = nil
+                buffer = initial
+            } else {
+                buffer = try decoder.readNextBuffer()
+            }
+            guard stamp.isCurrent else { throw CancellationError() }
+            guard let buffer else { return nil }
+            let frames = Int64(CMSampleBufferGetNumSamples(buffer))
+            guard frames > 0, CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(buffer),
+                                            CMTime(value: nextFrame, timescale: rate)) == 0 else {
+                throw ApoloError.readFailed(code: -5)
+            }
+            nextFrame += frames
+            return buffer
+        }
+
+        // Only call on a worker/owner queue, never the UI or cancellation path.
+        func close() throws {
+            lock.lock()
+            defer { lock.unlock() }
+            decoder?.close()
+            decoder = nil
+            first = nil
+            try file.close()
+        }
+
+        deinit { try? close() }
+    }
+
+    private let lock = NSLock()
+    private var owner: Owner?
+    private let stamp: FinitePublicationStamp
+    private let epoch: UInt64
+    private let boundary: Int64
+    private let rate: Int32
+    private let expires: DispatchTime
+
+    private init(owner: Owner, stamp: FinitePublicationStamp, epoch: UInt64,
+                 boundary: Int64, rate: Int32, expires: DispatchTime) {
+        self.owner = owner
+        self.stamp = stamp
+        self.epoch = epoch
+        self.boundary = boundary
+        self.rate = rate
+        self.expires = expires
+    }
+
+    // Synchronous preparation ONLY on a dedicated worker. No active host call.
+    static func prepare(verified: FiniteSourceIdentity.IdentityObservation,
+                        stamp: FinitePublicationStamp, epoch: UInt64, boundary: Int64,
+                        rate: Int32, deadline: DispatchTime) throws -> FiniteDecoderLease {
+        let limit = min(deadline, DispatchTime.now() + 2)
+        func check() throws {
+            guard stamp.isCurrent, DispatchTime.now() < limit else { throw CancellationError() }
+        }
+        guard [44_100, 48_000].contains(rate), boundary >= 0, boundary <= 1_048_576 else {
+            throw ApoloError.unsupportedFormat
+        }
+        try check()
+        let file = try FiniteSourceIdentity.leaseVerifiedLocalFile(verified, ext: "flac", cancellation: stamp.token)
+        let decoder = AudioDecoder()
+        do {
+            try check()
+            decoder.processingSettings = .flat
+            decoder.limiterEnabled = false
+            decoder.trackGainDB = 0
+            let source = try OpenedSource.open(url: file.url)
+            defer { source.close() }
+            try check()
+            guard source.info.audioTracks.first?.sampleRate == Int(rate),
+                  source.info.audioTracks.first?.channels == 2,
+                  source.info.audioTracks.first?.codec == "flac" else { throw ApoloError.unsupportedFormat }
+            try decoder.adopt(source)
+            var replayed: Int64 = 0
+            for _ in 0..<1024 {
+                try check()
+                let next = try decoder.readNextBuffer()
+                try check()
+                guard let buffer = next else { throw ApoloError.readFailed(code: -5) }
+                let frames = Int64(CMSampleBufferGetNumSamples(buffer))
+                guard frames > 0, CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(buffer),
+                                                CMTime(value: replayed, timescale: rate)) == 0 else {
+                    throw ApoloError.readFailed(code: -5)
+                }
+                if replayed == boundary {
+                    let owner = Owner(decoder: decoder, file: file, stamp: stamp, epoch: epoch,
+                                      first: buffer, boundary: boundary, rate: rate)
+                    return FiniteDecoderLease(owner: owner, stamp: stamp, epoch: epoch,
+                                              boundary: boundary, rate: rate, expires: limit)
+                }
+                guard frames <= boundary - replayed else { throw ApoloError.readFailed(code: -5) }
+                replayed += frames
+            }
+            throw ApoloError.readFailed(code: -5)
+        } catch {
+            decoder.close()
+            try file.close()
+            throw error
+        }
+    }
+
+    // Consume on every attempt. Rejected ownership is cleaned on the calling
+    // worker queue; the active renderer must still enforce its enqueue fence.
+    func take(stamp consumer: FinitePublicationStamp, epoch: UInt64, boundary: Int64,
+              rate: Int32, deadline: DispatchTime) throws -> Owner? {
+        lock.lock()
+        let value = owner
+        owner = nil
+        lock.unlock()
+        guard stamp.lifetime === consumer.lifetime, stamp.token === consumer.token,
+              self.epoch == epoch, self.boundary == boundary, self.rate == rate,
+              DispatchTime.now() < min(expires, deadline), stamp.isCurrent else {
+            try value?.close()
+            return nil
+        }
+        return value
+    }
+}
+
 /// libavcodec -> `AVSampleBufferAudioRenderer` playback host.
 ///
 /// The decoder and the renderer plumbing live on one serial queue; the public

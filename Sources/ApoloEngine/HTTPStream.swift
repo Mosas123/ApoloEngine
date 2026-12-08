@@ -1075,6 +1075,59 @@ enum FiniteSourceIdentity {
                      snapshot: match ? snapshot : nil)
     }
 
+    // Experimental escaping ownership. Only a verified immutable snapshot
+    // can create this lease; the decoder owner must close before removing it.
+    final class LocalFileLease: @unchecked Sendable {
+        let url: URL
+        private let directory: URL
+        private let lock = NSLock()
+        private var removed = false
+
+        fileprivate init(url: URL, directory: URL) {
+            self.url = url
+            self.directory = directory
+        }
+
+        // The lease's owner serializes decoder access. Failed removal is
+        // retryable; no successful close is reported until deletion succeeds.
+        func close() throws {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !removed else { return }
+            try FileManager.default.removeItem(at: directory)
+            removed = true
+        }
+
+        deinit { try? close() }
+    }
+
+    static func leaseVerifiedLocalFile(
+        _ observation: IdentityObservation, ext: String,
+        cancellation: FiniteReadCancellation
+    ) throws -> LocalFileLease {
+        guard observation.verdict == .match, let bytes = observation.snapshot,
+              bytes.count == observation.bytes, !bytes.isEmpty, bytes.count <= 16 << 20,
+              ["flac", "wav"].contains(ext) else { throw ApoloError.readFailed(code: -5) }
+        guard !cancellation.isCancelled else { throw CancellationError() }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("g22-lease-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let file = directory.appendingPathComponent("snapshot").appendingPathExtension(ext)
+        let lease = LocalFileLease(url: file, directory: directory)
+        do {
+            try bytes.write(to: file, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: file.path)
+            guard try Data(contentsOf: file) == bytes else { throw ApoloError.readFailed(code: -5) }
+            guard cancellation.beginActive() else { throw CancellationError() }
+            defer { cancellation.endActive() }
+            return lease
+        } catch {
+            try lease.close()
+            throw error
+        }
+    }
+
     // Reuse #299's scoped local handoff, for synchronous finite decoding only.
     // Body must close decoder/source before returning; no escaping file owner.
     // Private directory models remote mutation, not a hostile local writer.
