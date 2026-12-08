@@ -2174,7 +2174,25 @@ final class HTTPStreamTests: XCTestCase {
             expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
         XCTAssertEqual(verified.verdict, .match)
         MockURLProtocol.resetFailures()
-        let producer = FiniteDecoderLease.Producer()
+        let availability = FiniteDecoderLease.FormatAvailability()
+        let producer = FiniteDecoderLease.Producer(availability: availability)
+        XCTAssertFalse(producer.submit(verified: verified, stamp: stamp, epoch: 7, boundary: 4096,
+                                       rate: rate, deadline: .now() + 2) { _ in
+            XCTFail("Unavailable format must not start replay")
+        })
+        let ready: Bool = await withCheckedContinuation { continuation in
+            if !availability.start(completion: { continuation.resume(returning: $0) }) {
+                continuation.resume(returning: false)
+            }
+        }
+        XCTAssertTrue(ready)
+        let firstFormat = try XCTUnwrap(availability.readyFormat(rate: 44_100))
+        let secondFormat = try XCTUnwrap(availability.readyFormat(rate: 48_000))
+        XCTAssertEqual(firstFormat.rate, 44_100)
+        XCTAssertEqual(secondFormat.rate, 48_000)
+        XCTAssertTrue(secondFormat === availability.readyFormat(rate: 48_000))
+        XCTAssertNil(availability.readyFormat(rate: 96_000))
+        XCTAssertFalse(availability.start())
         let consumer = DispatchQueue(label: "com.apolo.g22.lease.consumer", qos: .userInitiated)
         func prepare(_ deadline: DispatchTime) async throws -> FiniteDecoderLease {
             try await withCheckedThrowingContinuation { continuation in
@@ -2189,6 +2207,10 @@ final class HTTPStreamTests: XCTestCase {
         let lease = try await prepare(deadline)
         let path = try XCTUnwrap(lease.localFileURL)
         XCTAssertTrue(FileManager.default.fileExists(atPath: path.path))
+        XCTAssertFalse(producer.submit(verified: verified, stamp: stamp, epoch: 7, boundary: 4096,
+                                       rate: rate, deadline: .now() + 2) { _ in
+            XCTFail("Outstanding lease must occupy the producer")
+        })
         let result: (Data, Int64, Bool, Bool) = try await withCheckedThrowingContinuation { continuation in
             consumer.async {
                 do {
@@ -2197,6 +2219,10 @@ final class HTTPStreamTests: XCTestCase {
                         throw ApoloError.readFailed(code: -5)
                     }
                     defer { try? owner.close() }
+                    guard !producer.submit(verified: verified, stamp: stamp, epoch: 7, boundary: 4096,
+                                           rate: rate, deadline: .now() + 2, completion: { _ in }) else {
+                        throw ApoloError.readFailed(code: -5)
+                    }
                     let duplicate = try lease.take(stamp: stamp, epoch: 7, boundary: 4096,
                                                    rate: rate, deadline: deadline) == nil
                     var bytes = Data()
@@ -2235,6 +2261,9 @@ final class HTTPStreamTests: XCTestCase {
             }
         }
         XCTAssertTrue(rejected)
+        availability.retire()
+        XCTAssertNil(availability.readyFormat(rate: 48_000))
+        XCTAssertFalse(availability.start())
         XCTAssertFalse(producer.submit(verified: verified, stamp: stamp, epoch: 7, boundary: 4096,
                                        rate: rate, deadline: .now() + 2) { _ in
             XCTFail("Retired token must not submit")

@@ -130,9 +130,14 @@ jobs:
           assert old_host.split("/// libavcodec ->",1)[0] == new_host.split("// Experimental ownership increment",1)[0]
           assert old_host.split("/// libavcodec ->",1)[1] == new_host.split("/// libavcodec ->",1)[1]
           print("G22_DECODER_LEASE_SCOPE_PASS")
-          cross_queue_delta = set(subprocess.check_output(["git","diff","--name-only",lease_candidate,"HEAD"],text=True).splitlines())
+          cross_queue_candidate = "70a357237f89aabc1bcd10001e038d818a09e1e1"
+          subprocess.check_call(["git","merge-base","--is-ancestor",cross_queue_candidate,"HEAD"])
+          cross_queue_delta = set(subprocess.check_output(["git","diff","--name-only",lease_candidate,cross_queue_candidate],text=True).splitlines())
           assert cross_queue_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, cross_queue_delta
           print("G22_CROSS_QUEUE_LEASE_SCOPE_PASS")
+          consolidated_delta = set(subprocess.check_output(["git","diff","--name-only",cross_queue_candidate,"HEAD"],text=True).splitlines())
+          assert consolidated_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/AudioDecoder.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, consolidated_delta
+          print("G22_CONSOLIDATED_LEASE_SCOPE_PASS")
           engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
           native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
           e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]

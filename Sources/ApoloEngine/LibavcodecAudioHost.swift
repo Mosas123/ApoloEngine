@@ -93,6 +93,86 @@ struct FinitePublicationStamp: Sendable {
 // Experimental ownership increment, not connected to the active host.
 // The file and decoder move together; no decoder is exposed to callers.
 final class FiniteDecoderLease: @unchecked Sendable {
+    // One lifetime-scoped warmup, at most two immutable PCM descriptions.
+    // No implicit retry, no waiting for CoreMedia, no global cache.
+    final class FormatAvailability: @unchecked Sendable {
+        private enum State {
+            case idle, preparing, ready(AudioDecoder.ReplayPCMFormat, AudioDecoder.ReplayPCMFormat)
+            case failed, retired
+        }
+        private let lock = NSLock()
+        private var state: State = .idle
+        private let queue = DispatchQueue(label: "com.apolo.engine.g22.formats", qos: .userInitiated)
+
+        @discardableResult
+        func start(completion: @escaping @Sendable (Bool) -> Void = { _ in }) -> Bool {
+            guard lock.try() else { return false }
+            guard case .idle = state else { lock.unlock(); return false }
+            state = .preparing
+            lock.unlock()
+            queue.async {
+                let first = try? AudioDecoder.ReplayPCMFormat(rate: 44_100)
+                self.lock.lock()
+                let stillPreparing: Bool
+                if case .preparing = self.state { stillPreparing = true } else { stillPreparing = false }
+                self.lock.unlock()
+                guard stillPreparing else { completion(false); return }
+                let second = first == nil ? nil : try? AudioDecoder.ReplayPCMFormat(rate: 48_000)
+                self.lock.lock()
+                var published = false
+                if case .preparing = self.state {
+                    if let first, let second {
+                        self.state = .ready(first, second)
+                        published = true
+                    } else {
+                        self.state = .failed
+                    }
+                }
+                self.lock.unlock()
+                completion(published)
+            }
+            return true
+        }
+
+        // A contended lock, missing rate, or not-ready state all fail closed.
+        func readyFormat(rate: Int32) -> AudioDecoder.ReplayPCMFormat? {
+            guard lock.try() else { return nil }
+            defer { lock.unlock() }
+            guard case let .ready(first, second) = state else { return nil }
+            switch rate {
+            case 44_100: return first
+            case 48_000: return second
+            default: return nil
+            }
+        }
+
+        func retire() {
+            lock.lock()
+            let previous = state
+            state = .retired
+            lock.unlock()
+            // Release descriptions outside the lock.
+            withExtendedLifetime(previous) {}
+        }
+    }
+
+    // Reservation remains live until the decoder and local file have closed.
+    // A failed cleanup deliberately retains the slot rather than accumulating files.
+    final class Slot: @unchecked Sendable {
+        private let lock = NSLock()
+        private var releaseAction: (@Sendable () -> Void)?
+
+        init(release: @escaping @Sendable () -> Void) { releaseAction = release }
+
+        func release() {
+            lock.lock()
+            let action = releaseAction
+            releaseAction = nil
+            lock.unlock()
+            action?()
+        }
+    }
+
     final class Owner: @unchecked Sendable {
         private let lock = NSLock()
         private var decoder: AudioDecoder?
@@ -102,12 +182,13 @@ final class FiniteDecoderLease: @unchecked Sendable {
         private var first: CMSampleBuffer?
         private var nextFrame: Int64
         private var failed = false
+        private let slot: Slot?
         private let rate: Int32
         var localFileURL: URL { file.url }
 
         fileprivate init(decoder: AudioDecoder, file: FiniteSourceIdentity.LocalFileLease,
                          stamp: FinitePublicationStamp, epoch: UInt64,
-                         first: CMSampleBuffer, boundary: Int64, rate: Int32) {
+                         first: CMSampleBuffer, boundary: Int64, rate: Int32, slot: Slot?) {
             self.decoder = decoder
             self.file = file
             self.stamp = stamp
@@ -115,6 +196,7 @@ final class FiniteDecoderLease: @unchecked Sendable {
             self.first = first
             self.nextFrame = boundary
             self.rate = rate
+            self.slot = slot
         }
 
         // Call on the consuming decoder queue. A concurrent read fails closed;
@@ -152,6 +234,7 @@ final class FiniteDecoderLease: @unchecked Sendable {
             decoder = nil
             first = nil
             try file.close()
+            slot?.release()
         }
 
         deinit { try? close() }
@@ -181,6 +264,9 @@ final class FiniteDecoderLease: @unchecked Sendable {
         private let queue = DispatchQueue(label: "com.apolo.engine.g22.lease", qos: .userInitiated)
         private let lock = NSLock()
         private var busy = false
+        private let availability: FormatAvailability?
+
+        init(availability: FormatAvailability? = nil) { self.availability = availability }
 
         @discardableResult
         func submit(verified: FiniteSourceIdentity.IdentityObservation,
@@ -192,16 +278,31 @@ final class FiniteDecoderLease: @unchecked Sendable {
                   [44_100, 48_000].contains(rate), boundary >= 0, boundary <= 1_048_576,
                   lock.try() else { return false }
             guard !busy else { lock.unlock(); return false }
+            let format: AudioDecoder.ReplayPCMFormat?
+            if let availability {
+                guard let ready = availability.readyFormat(rate: rate) else {
+                    lock.unlock()
+                    return false
+                }
+                format = ready
+            } else {
+                format = nil
+            }
             busy = true
             lock.unlock()
+            let slot = Slot { [self] in
+                lock.lock()
+                busy = false
+                lock.unlock()
+            }
             queue.async {
                 let result = Result {
                     try FiniteDecoderLease.prepare(verified: verified, stamp: stamp, epoch: epoch,
-                                                   boundary: boundary, rate: rate, deadline: limit)
+                                                   boundary: boundary, rate: rate, deadline: limit,
+                                                   precreatedFormat: format, slot: slot)
                 }
-                self.lock.lock()
-                self.busy = false
-                self.lock.unlock()
+                // Preparation releases the reservation only when cleanup has
+                // completed. On success the owner retains it until close.
                 completion(result)
             }
             return true
@@ -211,15 +312,21 @@ final class FiniteDecoderLease: @unchecked Sendable {
     // Synchronous preparation ONLY on a dedicated worker. No active host call.
     static func prepare(verified: FiniteSourceIdentity.IdentityObservation,
                         stamp: FinitePublicationStamp, epoch: UInt64, boundary: Int64,
-                        rate: Int32, deadline: DispatchTime) throws -> FiniteDecoderLease {
+                        rate: Int32, deadline: DispatchTime,
+                        precreatedFormat: AudioDecoder.ReplayPCMFormat? = nil,
+                        slot: Slot? = nil) throws -> FiniteDecoderLease {
         let limit = min(deadline, DispatchTime.now() + 2)
         func check() throws {
             guard stamp.isCurrent, DispatchTime.now() < limit else { throw CancellationError() }
         }
-        guard [44_100, 48_000].contains(rate), boundary >= 0, boundary <= 1_048_576 else {
+        guard [44_100, 48_000].contains(rate), boundary >= 0, boundary <= 1_048_576,
+              precreatedFormat == nil || precreatedFormat?.rate == rate else {
+            slot?.release()
             throw ApoloError.unsupportedFormat
         }
-        try check()
+        do { try check() } catch { slot?.release(); throw error }
+        // If materialization fails, its helper may have encountered a cleanup
+        // error. Conservatively retire this producer's reservation.
         let file = try FiniteSourceIdentity.leaseVerifiedLocalFile(verified, ext: "flac", cancellation: stamp.token)
         let decoder = AudioDecoder()
         do {
@@ -234,6 +341,7 @@ final class FiniteDecoderLease: @unchecked Sendable {
                   source.info.audioTracks.first?.channels == 2,
                   source.info.audioTracks.first?.codec == "flac" else { throw ApoloError.unsupportedFormat }
             try decoder.adopt(source)
+            decoder.replayPCMFormat = precreatedFormat
             var replayed: Int64 = 0
             for _ in 0..<1024 {
                 try check()
@@ -247,7 +355,7 @@ final class FiniteDecoderLease: @unchecked Sendable {
                 }
                 if replayed == boundary {
                     let owner = Owner(decoder: decoder, file: file, stamp: stamp, epoch: epoch,
-                                      first: buffer, boundary: boundary, rate: rate)
+                                      first: buffer, boundary: boundary, rate: rate, slot: slot)
                     return FiniteDecoderLease(owner: owner, stamp: stamp, epoch: epoch,
                                               boundary: boundary, rate: rate, expires: limit)
                 }
@@ -258,6 +366,7 @@ final class FiniteDecoderLease: @unchecked Sendable {
         } catch {
             decoder.close()
             try file.close()
+            slot?.release()
             throw error
         }
     }

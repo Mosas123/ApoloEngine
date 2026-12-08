@@ -26,6 +26,20 @@ final class AudioDecoder {
     private var sampleRate: Int32 = 48_000
     private var channels: Int32 = 2
     private var formatDescription: CMAudioFormatDescription?
+    // Experimental, explicitly supplied immutable stereo PCM description.
+    // Construction is separate from replay admission; no implicit cache or wait.
+    final class ReplayPCMFormat: @unchecked Sendable {
+        let rate: Int32
+        fileprivate let description: CMAudioFormatDescription
+
+        init(rate: Int32) throws {
+            guard [44_100, 48_000].contains(rate) else { throw ApoloError.unsupportedFormat }
+            self.rate = rate
+            description = try AudioDecoder.buildPCMFormatDescription(sampleRate: rate, channels: 2)
+        }
+    }
+
+    var replayPCMFormat: ReplayPCMFormat?
     private var reachedEnd = false
     /// Stream-time position requested by the last seek. Frames that arrive
     /// before it (demuxers seek to the previous keyframe) are dropped.
@@ -395,6 +409,7 @@ final class AudioDecoder {
         transport?.close()
         transport = nil
         formatDescription = nil
+        replayPCMFormat = nil
         passthroughFormat = nil
         processingChain = nil
         seekRampFrames = 0
@@ -685,6 +700,17 @@ final class AudioDecoder {
     }
 
     private func createFormatDescription() throws {
+        if let supplied = replayPCMFormat {
+            guard channels == 2, sampleRate == supplied.rate else {
+                throw ApoloError.unsupportedFormat
+            }
+            formatDescription = supplied.description
+            return
+        }
+        formatDescription = try Self.buildPCMFormatDescription(sampleRate: sampleRate, channels: channels)
+    }
+
+    private static func buildPCMFormatDescription(sampleRate: Int32, channels: Int32) throws -> CMAudioFormatDescription {
         var asbd = AudioStreamBasicDescription(
             mSampleRate: Float64(sampleRate),
             mFormatID: kAudioFormatLinearPCM,
@@ -718,7 +744,7 @@ final class AudioDecoder {
         guard status == noErr, let description else {
             throw ApoloError.unsupportedFormat
         }
-        formatDescription = description
+        return description
     }
 
     private static func layoutTag(for channels: Int32) -> AudioChannelLayoutTag {
