@@ -1,4 +1,6 @@
 import CoreMedia
+import AudioToolbox
+import Darwin
 import CryptoKit
 import AetherLibavformat
 import Foundation
@@ -2167,6 +2169,57 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertThrowsError(try FiniteSourceIdentity.withVerifiedLocalFile(verified, ext: "wav", cancellation: token) { _ in invoked = true })
         XCTAssertFalse(invoked)
         print("G22_VERIFIED_HANDOFF_CLEANUP thrown=true cancelled=true retiredBody=false")
+    }
+
+    // Independent CoreMedia contrast: no decoder, HTTP, or engine DSP.
+    // The isolated invocation reduces but cannot rule out framework warmup.
+    func testIndependentCoreMediaFirstAndRepeatedFormatCreation() throws {
+        func cpuNs() -> UInt64? {
+            var value = timespec()
+            guard clock_gettime(CLOCK_THREAD_CPUTIME_ID, &value) == 0 else { return nil }
+            return UInt64(value.tv_sec) * 1_000_000_000 + UInt64(value.tv_nsec)
+        }
+        for index in 0..<16 {
+            let rate: Float64 = index < 8 ? 44_100 : 48_000
+            var asbd = AudioStreamBasicDescription(
+                mSampleRate: rate, mFormatID: kAudioFormatLinearPCM,
+                mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+                mBytesPerPacket: 8, mFramesPerPacket: 1, mBytesPerFrame: 8,
+                mChannelsPerFrame: 2, mBitsPerChannel: 32, mReserved: 0)
+            var layout = AudioChannelLayout(
+                mChannelLayoutTag: kAudioChannelLayoutTag_Stereo,
+                mChannelBitmap: [], mNumberChannelDescriptions: 0,
+                mChannelDescriptions: AudioChannelDescription())
+            var description: CMAudioFormatDescription?
+            let scheduled = DispatchTime.now().uptimeNanoseconds
+            let done = DispatchSemaphore(value: 0)
+            let controlQueue = DispatchQueue(label: "com.apolo.g22.format.control", qos: .userInitiated)
+            controlQueue.async {
+                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - scheduled) / 1_000_000
+                print("G22_FORMAT_CONTROL index=\(index) dispatchMs=\(elapsed)")
+                done.signal()
+            }
+            let start = DispatchTime.now().uptimeNanoseconds
+            let cpuStart = cpuNs()
+            let status = CMAudioFormatDescriptionCreate(
+                allocator: kCFAllocatorDefault, asbd: &asbd,
+                layoutSize: MemoryLayout<AudioChannelLayout>.size, layout: &layout,
+                magicCookieSize: 0, magicCookie: nil, extensions: nil,
+                formatDescriptionOut: &description)
+            let cpuEnd = cpuNs()
+            let end = DispatchTime.now().uptimeNanoseconds
+            let cpu = cpuStart.flatMap { a in cpuEnd.map { b in String(Double(b - a) / 1_000_000) } } ?? "unavailable"
+            print("G22_FORMAT_CONTRAST index=\(index) rate=\(rate) wallMs=\(Double(end-start)/1_000_000) threadCpuMs=\(cpu) status=\(status)")
+            XCTAssertEqual(status, noErr)
+            let format = try XCTUnwrap(description)
+            let actual = try XCTUnwrap(CMAudioFormatDescriptionGetStreamBasicDescription(format))
+            XCTAssertEqual(actual.pointee.mSampleRate, rate)
+            XCTAssertEqual(actual.pointee.mChannelsPerFrame, 2)
+            XCTAssertEqual(actual.pointee.mBytesPerFrame, 8)
+            XCTAssertEqual(actual.pointee.mFormatID, kAudioFormatLinearPCM)
+            let observed = done.wait(timeout: .now() + 2) == .success
+            print("G22_FORMAT_CONTROL_OBSERVED index=\(index) observed=\(observed)")
+        }
     }
 
     private static func workerObserver(_ label: String) -> @Sendable (FiniteReplayPreparation.Observation) -> Void {
