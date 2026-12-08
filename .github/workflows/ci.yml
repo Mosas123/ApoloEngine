@@ -135,9 +135,14 @@ jobs:
           cross_queue_delta = set(subprocess.check_output(["git","diff","--name-only",lease_candidate,cross_queue_candidate],text=True).splitlines())
           assert cross_queue_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, cross_queue_delta
           print("G22_CROSS_QUEUE_LEASE_SCOPE_PASS")
-          consolidated_delta = set(subprocess.check_output(["git","diff","--name-only",cross_queue_candidate,"HEAD"],text=True).splitlines())
+          consolidated_candidate = "a5337365879417e57832e0624aba4f43235c89f8"
+          subprocess.check_call(["git","merge-base","--is-ancestor",consolidated_candidate,"HEAD"])
+          consolidated_delta = set(subprocess.check_output(["git","diff","--name-only",cross_queue_candidate,consolidated_candidate],text=True).splitlines())
           assert consolidated_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/AudioDecoder.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, consolidated_delta
           print("G22_CONSOLIDATED_LEASE_SCOPE_PASS")
+          abandonment_delta = set(subprocess.check_output(["git","diff","--name-only",consolidated_candidate,"HEAD"],text=True).splitlines())
+          assert abandonment_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, abandonment_delta
+          print("G22_LEASE_ABANDONMENT_SCOPE_PASS")
           engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
           native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
           e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]

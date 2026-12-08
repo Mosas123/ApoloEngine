@@ -325,9 +325,17 @@ final class FiniteDecoderLease: @unchecked Sendable {
             throw ApoloError.unsupportedFormat
         }
         do { try check() } catch { slot?.release(); throw error }
-        // If materialization fails, its helper may have encountered a cleanup
-        // error. Conservatively retire this producer's reservation.
-        let file = try FiniteSourceIdentity.leaseVerifiedLocalFile(verified, ext: "flac", cancellation: stamp.token)
+        let file: FiniteSourceIdentity.LocalFileLease
+        do {
+            file = try FiniteSourceIdentity.leaseVerifiedLocalFile(verified, ext: "flac", cancellation: stamp.token)
+        } catch is FiniteSourceIdentity.LeaseCleanupFailure {
+            // Uncertain deletion: leave the producer blocked.
+            throw ApoloError.readFailed(code: -5)
+        } catch {
+            // No directory was acquired, or cleanup succeeded.
+            slot?.release()
+            throw error
+        }
         let decoder = AudioDecoder()
         do {
             try check()
@@ -376,6 +384,17 @@ final class FiniteDecoderLease: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return owner?.localFileURL
+    }
+
+    // Explicit cancellation of an untaken lease. Must run on an owner/worker
+    // queue, never a UI or cancellation callback. An already taken lease has
+    // no authority over its owner.
+    func abandon() throws {
+        lock.lock()
+        let value = owner
+        owner = nil
+        lock.unlock()
+        try value?.close()
     }
 
     // Consume on every attempt. Rejected ownership is cleaned on the calling

@@ -2272,6 +2272,81 @@ final class HTTPStreamTests: XCTestCase {
         print("G22_CROSS_QUEUE_LEASE frames=\(result.1-4096) bytes=\(result.0.count) duplicateRejected=\(result.2) acceptedCleanup=\(result.3) retiredCleanup=\(rejected)")
     }
 
+    func testExperimentalDecoderLeaseAbandonmentAndFailureRelease() async throws {
+        let rate: Int32 = 44_100
+        let original = makeRecoveryFLAC(rate: Int(rate), blocks: 4)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-lease-abandon.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let reference = try decodeIntegratedHandoffPCM(url)
+        MockURLProtocol.resetFailures()
+        let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let lifetime = FiniteSuccessorLifetime(initial: token)
+        let stamp = FinitePublicationStamp(lifetime: lifetime, token: token)
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+        XCTAssertEqual(verified.verdict, .match)
+        let invalid = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(repeating: 0, count: 32))
+        XCTAssertNotEqual(invalid.verdict, .match)
+        MockURLProtocol.resetFailures()
+        let availability = FiniteDecoderLease.FormatAvailability()
+        let ready: Bool = await withCheckedContinuation { continuation in
+            if !availability.start(completion: { continuation.resume(returning: $0) }) {
+                continuation.resume(returning: false)
+            }
+        }
+        XCTAssertTrue(ready)
+        let producer = FiniteDecoderLease.Producer(availability: availability)
+        func submit(_ observation: FiniteSourceIdentity.IdentityObservation,
+                    boundary: Int64 = 4096) async -> Result<FiniteDecoderLease, Error>? {
+            await withCheckedContinuation { continuation in
+                if !producer.submit(verified: observation, stamp: stamp, epoch: 7,
+                                    boundary: boundary, rate: rate, deadline: .now() + 2,
+                                    completion: { continuation.resume(returning: $0) }) {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+        let invalidResult = await submit(invalid)
+        if case .failure? = invalidResult {} else { XCTFail("Invalid snapshot must fail after admission") }
+        let unalignedResult = await submit(verified, boundary: 1)
+        if case .failure? = unalignedResult {} else { XCTFail("Unaligned replay must fail and clean up") }
+        let abandonedResult = await submit(verified)
+        let abandoned = try XCTUnwrap(abandonedResult).get()
+        let abandonedPath = try XCTUnwrap(abandoned.localFileURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: abandonedPath.path))
+        try abandoned.abandon()
+        try abandoned.abandon()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: abandonedPath.path))
+        XCTAssertNil(try abandoned.take(stamp: stamp, epoch: 7, boundary: 4096,
+                                         rate: rate, deadline: .now() + 2))
+        let nextResult = await submit(verified)
+        let next = try XCTUnwrap(nextResult).get()
+        let path = try XCTUnwrap(next.localFileURL)
+        let owner = try XCTUnwrap(next.take(stamp: stamp, epoch: 7, boundary: 4096,
+                                            rate: rate, deadline: .now() + 2))
+        defer { try? owner.close() }
+        try next.abandon() // Cannot close an owner already transferred.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path.path))
+        var bytes = Data()
+        while let buffer = try owner.read(stamp: stamp, epoch: 7) {
+            bytes.append(try XCTUnwrap(FiniteAcceptanceCapture.bytes(buffer)))
+        }
+        XCTAssertEqual(bytes, reference.bytes.subdata(in: (4096*8)..<reference.bytes.count))
+        try owner.close()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path.path))
+        let lastResult = await submit(verified)
+        let last = try XCTUnwrap(lastResult).get()
+        let lastPath = try XCTUnwrap(last.localFileURL)
+        try last.abandon()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: lastPath.path))
+        XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+        print("G22_LEASE_ABANDONMENT rate=\(rate) bytes=\(bytes.count) requests=\(MockURLProtocol.observedOffsets().count)")
+    }
+
     func testIntegratedVerifiedHandoffCleanupAndCancellation() throws {
         let original = makeWAV(sampleRate: 48_000, seconds: 0.25)
         let url = try XCTUnwrap(URL(string: "https://mock.local/g22-handoff-cleanup.wav"))

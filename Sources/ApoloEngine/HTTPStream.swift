@@ -1094,11 +1094,23 @@ enum FiniteSourceIdentity {
             lock.lock()
             defer { lock.unlock() }
             guard !removed else { return }
-            try FileManager.default.removeItem(at: directory)
+            do {
+                try FileManager.default.removeItem(at: directory)
+            } catch let error as NSError {
+                guard error.domain == NSCocoaErrorDomain,
+                      error.code == NSFileNoSuchFileError else { throw error }
+            }
             removed = true
         }
 
         deinit { try? close() }
+    }
+
+    // Only this error means a temporary directory may remain. Callers
+    // must not reuse their resource reservation after uncertain cleanup.
+    struct LeaseCleanupFailure: Error {
+        let directory: URL
+        let underlying: Error
     }
 
     static func leaseVerifiedLocalFile(
@@ -1123,8 +1135,10 @@ enum FiniteSourceIdentity {
             defer { cancellation.endActive() }
             return lease
         } catch {
-            try lease.close()
-            throw error
+            let original = error
+            do { try lease.close() }
+            catch { throw LeaseCleanupFailure(directory: directory, underlying: error) }
+            throw original
         }
     }
 
