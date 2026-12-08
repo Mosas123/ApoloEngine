@@ -1,6 +1,7 @@
 import AudioToolbox
 import AVFoundation
 import CoreMedia
+import CryptoKit
 import Foundation
 
 /// One finite host lifetime, with distinct active and reserved source tokens.
@@ -105,6 +106,47 @@ struct FinitePublicationStamp: Sendable {
 // Experimental ownership increment, not connected to the active host.
 // The file and decoder move together; no decoder is exposed to callers.
 final class FiniteDecoderLease: @unchecked Sendable {
+    // Bounded, sequential PCM proof. Hash raw interleaved Float32 bytes,
+    // independent of buffer partitioning. Caller must append only committed PCM.
+    struct OriginProof {
+        private var hash = SHA256()
+        private(set) var frames: Int64 = 0
+        let rate: Int32
+
+        mutating func append(_ buffer: CMSampleBuffer) -> Bool {
+            let count = Int64(CMSampleBufferGetNumSamples(buffer))
+            guard [44_100, 48_000].contains(rate), count > 0,
+                  count <= 1_048_576 - frames,
+                  let description = CMSampleBufferGetFormatDescription(buffer),
+                  let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description),
+                  asbd.pointee.mSampleRate == Double(rate),
+                  asbd.pointee.mChannelsPerFrame == 2,
+                  asbd.pointee.mFormatID == kAudioFormatLinearPCM,
+                  asbd.pointee.mBytesPerFrame == 8,
+                  asbd.pointee.mFramesPerPacket == 1,
+                  asbd.pointee.mBitsPerChannel == 32,
+                  asbd.pointee.mFormatFlags == (kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked),
+                  CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(buffer),
+                                CMTime(value: frames, timescale: rate)) == 0,
+                  let block = CMSampleBufferGetDataBuffer(buffer),
+                  CMBlockBufferGetDataLength(block) == Int(count) * 8 else { return false }
+            var bytes = Data(count: Int(count) * 8)
+            let status = bytes.withUnsafeMutableBytes {
+                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: $0.count,
+                                           destination: $0.baseAddress!)
+            }
+            guard status == kCMBlockBufferNoErr else { return false }
+            hash.update(data: bytes)
+            frames += count
+            return true
+        }
+
+        func digest() -> Data {
+            var copy = hash
+            return Data(copy.finalize())
+        }
+    }
+
     final class PublicationFence: @unchecked Sendable {
         private let lock = NSLock()
         private let stamp: FinitePublicationStamp
@@ -380,12 +422,13 @@ final class FiniteDecoderLease: @unchecked Sendable {
                         stamp: FinitePublicationStamp, epoch: UInt64, boundary: Int64,
                         rate: Int32, deadline: DispatchTime,
                         precreatedFormat: AudioDecoder.ReplayPCMFormat? = nil,
-                        slot: Slot? = nil) throws -> FiniteDecoderLease {
+                        slot: Slot? = nil, expectedPrefixDigest: Data? = nil) throws -> FiniteDecoderLease {
         let limit = min(deadline, DispatchTime.now() + 2)
         func check() throws {
             guard stamp.isCurrent, DispatchTime.now() < limit else { throw CancellationError() }
         }
         guard [44_100, 48_000].contains(rate), boundary >= 0, boundary <= 1_048_576,
+              expectedPrefixDigest == nil || (boundary > 0 && expectedPrefixDigest?.count == 32),
               precreatedFormat == nil || precreatedFormat?.rate == rate else {
             slot?.release()
             throw ApoloError.unsupportedFormat
@@ -417,6 +460,7 @@ final class FiniteDecoderLease: @unchecked Sendable {
             try decoder.adopt(source)
             decoder.replayPCMFormat = precreatedFormat
             var replayed: Int64 = 0
+            var proof = OriginProof(rate: rate)
             for _ in 0..<1024 {
                 try check()
                 let next = try decoder.readNextBuffer()
@@ -428,12 +472,18 @@ final class FiniteDecoderLease: @unchecked Sendable {
                     throw ApoloError.readFailed(code: -5)
                 }
                 if replayed == boundary {
+                    if let expectedPrefixDigest, proof.digest() != expectedPrefixDigest {
+                        throw ApoloError.readFailed(code: -5)
+                    }
                     let owner = Owner(decoder: decoder, file: file, stamp: stamp, epoch: epoch,
                                       first: buffer, boundary: boundary, rate: rate, slot: slot)
                     return FiniteDecoderLease(owner: owner, stamp: stamp, epoch: epoch,
                                               boundary: boundary, rate: rate, expires: limit)
                 }
                 guard frames <= boundary - replayed else { throw ApoloError.readFailed(code: -5) }
+                if expectedPrefixDigest != nil, !proof.append(buffer) {
+                    throw ApoloError.readFailed(code: -5)
+                }
                 replayed += frames
             }
             throw ApoloError.readFailed(code: -5)

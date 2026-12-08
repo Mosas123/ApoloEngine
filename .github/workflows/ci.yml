@@ -151,7 +151,7 @@ jobs:
           subprocess.check_call(["git","merge-base","--is-ancestor",publication_candidate,"HEAD"])
           publication_delta = set(subprocess.check_output(["git","diff","--name-only",abandonment_candidate,publication_candidate],text=True).splitlines())
           assert publication_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, publication_delta
-          prefix = new_host.split("// Experimental ownership increment",1)[0]
+          prefix = new_host.split("// Experimental ownership increment",1)[0].replace("import CryptoKit\n", "", 1)
           prefix = prefix.split("    // Experimental final publication fence.",1)[0] + "    func promote(" + prefix.split("    func promote(",1)[1]
           assert prefix == prior_publication_host.split("// Experimental ownership increment",1)[0]
           print("G22_RECOVERED_PUBLICATION_SCOPE_PASS")
@@ -204,7 +204,14 @@ jobs:
           expected_prefix = retirement_host.split("/// libavcodec ->",1)[0]
           expected_prefix = expected_prefix.replace("} catch is FiniteSourceIdentity.LeaseCleanupFailure {\n            // Uncertain deletion: leave the producer blocked.\n            throw ApoloError.readFailed(code: -5)", "} catch let error as FiniteSourceIdentity.LeaseCleanupFailure {\n            // Uncertain deletion: leave the producer blocked and preserve provenance.\n            throw error", 1)
           expected_prefix = expected_prefix.replace("decoder.close()\n            try file.close()\n            slot?.release()\n            throw error", "decoder.close()\n            do { try file.close() }\n            catch let cleanup {\n                throw FiniteSourceIdentity.LeaseCleanupFailure(\n                    directory: file.url.deletingLastPathComponent(), underlying: cleanup)\n            }\n            slot?.release()\n            throw error", 1)
-          assert new_host.split("/// libavcodec ->",1)[0] == expected_prefix
+          prefix_base = "e42eae5d79b3e30864a9081ef27205c7535c8865"
+          prefix_base_host = subprocess.check_output(["git","show",prefix_base+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
+          assert prefix_base_host.split("/// libavcodec ->",1)[0] == expected_prefix
+          assert new_host.split("/// libavcodec ->",1)[1] == prefix_base_host.split("/// libavcodec ->",1)[1]
+          subprocess.check_call(["git","merge-base","--is-ancestor",prefix_base,"HEAD"])
+          prefix_delta = set(subprocess.check_output(["git","diff","--name-only",prefix_base,"HEAD"],text=True).splitlines())
+          assert prefix_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, prefix_delta
+          print("G22_PCM_PREFIX_SCOPE_PASS")
           print("G22_REPLACE_SUPERSESSION_SCOPE_PASS")
           origin_base = "c5b530b8d1d121af60f674229a44f1f4c79b8e75"
           subprocess.check_call(["git","merge-base","--is-ancestor",origin_base,"HEAD"])

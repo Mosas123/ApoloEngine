@@ -2788,6 +2788,51 @@ final class HTTPStreamTests: XCTestCase {
         print("G22_REMOTE_ORIGIN frames=\(pcm.frames) exact=\(pcm.pcm == reference.bytes) retired=\(afterStop == nil)")
     }
 
+    func testExperimentalVerifiedLeaseRequiresMatchingPCMPrefix() throws {
+        for rate: Int32 in [44_100, 48_000] {
+            let url = URL(string: "https://mock.local/g22-prefix-\(rate).flac")!
+            let original = makeRecoveryFLAC(rate: Int(rate), blocks: 4)
+            MockURLProtocol.supportsRange = true
+            MockURLProtocol.setScopedPayload(original, for: url)
+            defer { MockURLProtocol.removeScopedPayload(for: url) }
+            let reference = try decodeIntegratedHandoffPCM(url)
+            let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+            let stamp = FinitePublicationStamp(lifetime: FiniteSuccessorLifetime(initial: token), token: token)
+            let verified = FiniteSourceIdentity.observeIdentity(
+                url: url, configuration: makeConfiguration(), cancellation: token,
+                expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+            XCTAssertEqual(verified.verdict, .match)
+            let prefix = reference.bytes.prefix(4096 * 8)
+            let expected = Data(SHA256.hash(data: prefix))
+            var wrong = expected
+            wrong[0] ^= 1
+            MockURLProtocol.resetFailures()
+            XCTAssertThrowsError(try FiniteDecoderLease.prepare(
+                verified: verified, stamp: stamp, epoch: 983, boundary: 4096, rate: rate,
+                deadline: DispatchTime.now() + 2, expectedPrefixDigest: wrong))
+            XCTAssertThrowsError(try FiniteDecoderLease.prepare(
+                verified: verified, stamp: stamp, epoch: 983, boundary: 4096, rate: rate,
+                deadline: DispatchTime.now() + 2, expectedPrefixDigest: Data()))
+            let deadline = DispatchTime.now() + 2
+            let lease = try FiniteDecoderLease.prepare(
+                verified: verified, stamp: stamp, epoch: 983, boundary: 4096, rate: rate,
+                deadline: deadline, expectedPrefixDigest: expected)
+            let owner = try XCTUnwrap(lease.take(stamp: stamp, epoch: 983, boundary: 4096,
+                                               rate: rate, deadline: deadline))
+            defer { try? owner.close() }
+            var suffix = Data()
+            while let buffer = try owner.read(stamp: stamp, epoch: 983) {
+                suffix.append(try XCTUnwrap(FiniteAcceptanceCapture.bytes(buffer)))
+            }
+            XCTAssertEqual(suffix, Data(reference.bytes.dropFirst(4096 * 8)))
+            let path = owner.localFileURL
+            try owner.close()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: path.path))
+            XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+            print("G22_PREFIX_PROOF rate=\(rate) prefixFrames=4096 suffixBytes=\(suffix.count) mismatchRejected=true exact=true requests=0")
+        }
+    }
+
     func testIntegratedVerifiedHandoffCleanupAndCancellation() throws {
         let original = makeWAV(sampleRate: 48_000, seconds: 0.25)
         let url = try XCTUnwrap(URL(string: "https://mock.local/g22-handoff-cleanup.wav"))
