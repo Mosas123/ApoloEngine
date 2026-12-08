@@ -26,6 +26,20 @@ final class AudioDecoder {
     private var sampleRate: Int32 = 48_000
     private var channels: Int32 = 2
     private var formatDescription: CMAudioFormatDescription?
+    // Experimental, explicitly supplied immutable stereo PCM description.
+    // Construction is separate from replay admission; no implicit cache or wait.
+    final class ReplayPCMFormat: @unchecked Sendable {
+        let rate: Int32
+        fileprivate let description: CMAudioFormatDescription
+
+        init(rate: Int32) throws {
+            guard [44_100, 48_000].contains(rate) else { throw ApoloError.unsupportedFormat }
+            self.rate = rate
+            description = try AudioDecoder.buildPCMFormatDescription(sampleRate: rate, channels: 2)
+        }
+    }
+
+    var replayPCMFormat: ReplayPCMFormat?
     private var reachedEnd = false
     /// Stream-time position requested by the last seek. Frames that arrive
     /// before it (demuxers seek to the previous keyframe) are dropped.
@@ -47,6 +61,25 @@ final class AudioDecoder {
     /// Added to every buffer PTS so a gapless switch keeps the render timeline
     /// monotonic across tracks.
     var startOffsetSeconds: Double = 0
+
+    // Opt-in, queue-confined first-read trace. Production hosts leave this nil.
+    var replayReadTrace: ((String, UInt64, UInt64, UInt64, UInt64) -> Void)?
+    private func traceReplayCall<T>(_ stage: String, _ body: () -> T) -> T {
+        guard let trace = replayReadTrace else { return body() }
+        let wallStart = DispatchTime.now().uptimeNanoseconds
+        let cpuStart = Self.replayThreadCPU()
+        let value = body()
+        let cpuEnd = Self.replayThreadCPU()
+        let wallEnd = DispatchTime.now().uptimeNanoseconds
+        trace(stage, wallStart, wallEnd, cpuStart, cpuEnd)
+        return value
+    }
+
+    private static func replayThreadCPU() -> UInt64 {
+        var time = timespec()
+        guard clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time) == 0 else { return 0 }
+        return UInt64(time.tv_sec) * 1_000_000_000 + UInt64(time.tv_nsec)
+    }
 
     private var runningSamples: Int64 = 0
     private var decoderDrained = false
@@ -179,7 +212,7 @@ final class AudioDecoder {
 
     private func readDecodedBuffer() throws -> CMSampleBuffer? {
         guard let formatContext, let codecContext else { return nil }
-        guard let packet = ensurePacket() else { return nil }
+        guard let packet = traceReplayCall("packet", { ensurePacket() }) else { return nil }
 
         while true {
             if !readyBuffers.isEmpty {
@@ -199,7 +232,7 @@ final class AudioDecoder {
                 return nil
             }
 
-            let read = av_read_frame(formatContext, packet)
+            let read = traceReplayCall("demux") { av_read_frame(formatContext, packet) }
             if read < 0 {
                 if read == Self.avErrorEOF {
                     reachedEnd = true
@@ -227,14 +260,14 @@ final class AudioDecoder {
         _ packet: UnsafePointer<AVPacket>,
         to context: UnsafeMutablePointer<AVCodecContext>
     ) -> Bool {
-        let first = avcodec_send_packet(context, packet)
+        let first = traceReplayCall("send") { avcodec_send_packet(context, packet) }
         if first >= 0 {
             drain(context)
             return true
         }
 
         drain(context)
-        let second = avcodec_send_packet(context, packet)
+        let second = traceReplayCall("sendRetry") { avcodec_send_packet(context, packet) }
         if second < 0 {
             return false
         }
@@ -395,6 +428,7 @@ final class AudioDecoder {
         transport?.close()
         transport = nil
         formatDescription = nil
+        replayPCMFormat = nil
         passthroughFormat = nil
         processingChain = nil
         seekRampFrames = 0
@@ -405,30 +439,36 @@ final class AudioDecoder {
     }
 
     private func drain(_ context: UnsafeMutablePointer<AVCodecContext>) {
-        guard let frame = ensureFrame() else { return }
+        guard let frame = traceReplayCall("frame", { ensureFrame() }) else { return }
 
-        while avcodec_receive_frame(context, frame) >= 0 {
-            if resampler == nil, !makeResampler(from: frame) {
+        while traceReplayCall("receive", { avcodec_receive_frame(context, frame) }) >= 0 {
+            if resampler == nil, !traceReplayCall("resamplerInit", { makeResampler(from: frame) }) {
                 continue
             }
-            append(frame)
+            traceReplayCall("append") { append(frame) }
         }
     }
 
     private func makeResampler(from frame: UnsafeMutablePointer<AVFrame>) -> Bool {
         var inputLayout = AVChannelLayout()
-        if frame.pointee.ch_layout.nb_channels > 0 {
-            av_channel_layout_copy(&inputLayout, &frame.pointee.ch_layout)
-        } else {
-            av_channel_layout_default(&inputLayout, channels)
+        traceReplayCall("inputLayout") {
+            if frame.pointee.ch_layout.nb_channels > 0 {
+                av_channel_layout_copy(&inputLayout, &frame.pointee.ch_layout)
+            } else {
+                av_channel_layout_default(&inputLayout, channels)
+            }
         }
 
         var outputLayout = AVChannelLayout()
-        Self.makeResamplerOutputLayout(channels: channels, into: &outputLayout)
+        traceReplayCall("outputLayout") {
+            Self.makeResamplerOutputLayout(channels: channels, into: &outputLayout)
+        }
 
         defer {
-            av_channel_layout_uninit(&inputLayout)
-            av_channel_layout_uninit(&outputLayout)
+            traceReplayCall("layoutCleanup") {
+                av_channel_layout_uninit(&inputLayout)
+                av_channel_layout_uninit(&outputLayout)
+            }
         }
 
         let inputFormat = AVSampleFormat(rawValue: frame.pointee.format)
@@ -436,38 +476,48 @@ final class AudioDecoder {
             ? frame.pointee.sample_rate
             : sampleRate
 
-        let result = swr_alloc_set_opts2(
-            &resampler,
-            &outputLayout,
-            AV_SAMPLE_FMT_FLT,
-            sampleRate,
-            &inputLayout,
-            inputFormat,
-            inputRate,
-            0,
-            nil
-        )
+        let result = traceReplayCall("swrAlloc") {
+            swr_alloc_set_opts2(
+                &resampler,
+                &outputLayout,
+                AV_SAMPLE_FMT_FLT,
+                sampleRate,
+                &inputLayout,
+                inputFormat,
+                inputRate,
+                0,
+                nil
+            )
+        }
         guard result >= 0, let resampler else { return false }
 
-        guard swr_init(resampler) >= 0 else {
+        guard traceReplayCall("swrInit", { swr_init(resampler) }) >= 0 else {
             swr_free(&self.resampler)
             return false
         }
 
-        do {
-            try createFormatDescription()
-        } catch {
+        let formatReady = traceReplayCall("coreMediaFormat") {
+            do {
+                try createFormatDescription()
+                return true
+            } catch {
+                return false
+            }
+        }
+        guard formatReady else {
             swr_free(&self.resampler)
             return false
         }
 
-        processingChain = AudioProcessingChain(
-            sampleRate: Double(sampleRate),
-            channels: Int(channels),
-            settings: processingSettings,
-            limiterEnabled: limiterEnabled,
-            trackGainDB: trackGainDB
-        )
+        processingChain = traceReplayCall("dspInit") {
+            AudioProcessingChain(
+                sampleRate: Double(sampleRate),
+                channels: Int(channels),
+                settings: processingSettings,
+                limiterEnabled: limiterEnabled,
+                trackGainDB: trackGainDB
+            )
+        }
         return true
     }
 
@@ -505,7 +555,7 @@ final class AudioDecoder {
         }
         var output: UnsafeMutablePointer<UInt8>? = memory
             .assumingMemoryBound(to: UInt8.self)
-        let converted: Int32 = withUnsafeMutablePointer(to: &output) {
+        let converted: Int32 = traceReplayCall("convert") { withUnsafeMutablePointer(to: &output) {
             outputPointer in
             let source = UnsafePointer<UnsafePointer<UInt8>?>(
                 OpaquePointer(frame.pointee.extended_data)
@@ -517,7 +567,7 @@ final class AudioDecoder {
                 source,
                 samples
             )
-        }
+        } }
         guard converted > 0 else {
             free(memory)
             return
@@ -685,6 +735,17 @@ final class AudioDecoder {
     }
 
     private func createFormatDescription() throws {
+        if let supplied = replayPCMFormat {
+            guard channels == 2, sampleRate == supplied.rate else {
+                throw ApoloError.unsupportedFormat
+            }
+            formatDescription = supplied.description
+            return
+        }
+        formatDescription = try Self.buildPCMFormatDescription(sampleRate: sampleRate, channels: channels)
+    }
+
+    private static func buildPCMFormatDescription(sampleRate: Int32, channels: Int32) throws -> CMAudioFormatDescription {
         var asbd = AudioStreamBasicDescription(
             mSampleRate: Float64(sampleRate),
             mFormatID: kAudioFormatLinearPCM,
@@ -718,7 +779,7 @@ final class AudioDecoder {
         guard status == noErr, let description else {
             throw ApoloError.unsupportedFormat
         }
-        formatDescription = description
+        return description
     }
 
     private static func layoutTag(for channels: Int32) -> AudioChannelLayoutTag {

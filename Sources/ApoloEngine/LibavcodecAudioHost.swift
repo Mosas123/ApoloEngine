@@ -94,30 +94,141 @@ struct FinitePublicationStamp: Sendable {
 // current finite host owner. First increment returns only a scoped PCM parcel;
 // a live decoder/file lease must be integrated separately before host adoption.
 final class FiniteReplayPreparation: @unchecked Sendable {
-    final class Parcel: @unchecked Sendable {
+    // Generic one-shot gate: tests exercise the exact production parcel policy
+    // with a value and an explicit monotonic instant, without creating PCM.
+    final class ParcelGate<Value>: @unchecked Sendable {
         private let lock = NSLock()
-        private var first: CMSampleBuffer?
+        private var first: Value?
         let boundary: Int64
         let rate: Int32
+        private let preparedStamp: FinitePublicationStamp
+        private let preparedEpoch: UInt64
+        private let expires: DispatchTime
 
-        fileprivate init(first: CMSampleBuffer, boundary: Int64, rate: Int32) {
+        init(first: Value, boundary: Int64, rate: Int32,
+             stamp: FinitePublicationStamp, epoch: UInt64, expires: DispatchTime) {
             self.first = first
             self.boundary = boundary
             self.rate = rate
+            self.preparedStamp = stamp
+            self.preparedEpoch = epoch
+            self.expires = expires
         }
 
-        // A stale parcel is consumed and discarded, never published.
-        // The owner must still use its final PCM commit fence at enqueue.
-        func take(stamp: FinitePublicationStamp, expectedBoundary: Int64,
-                  expectedRate: Int32, deadline: DispatchTime) -> CMSampleBuffer? {
+        // Consume even when rejected. The owner still needs the final enqueue fence.
+        // Sample the clock after consumption, as in the previous parcel.
+        func take(stamp: FinitePublicationStamp, epoch: UInt64, expectedBoundary: Int64,
+                  expectedRate: Int32, deadline: DispatchTime,
+                  now: () -> DispatchTime = { DispatchTime.now() }) -> Value? {
             lock.lock()
             let value = first
             first = nil
             lock.unlock()
-            guard boundary == expectedBoundary, rate == expectedRate,
-                  DispatchTime.now() < deadline, stamp.isCurrent else { return nil }
+            guard preparedStamp.lifetime === stamp.lifetime, preparedStamp.token === stamp.token,
+                  preparedEpoch == epoch, boundary == expectedBoundary, rate == expectedRate,
+                  now() < min(expires, deadline), stamp.isCurrent else { return nil }
             return value
         }
+    }
+
+    final class Parcel: @unchecked Sendable {
+        private let gate: ParcelGate<CMSampleBuffer>
+        var boundary: Int64 { gate.boundary }
+        var rate: Int32 { gate.rate }
+
+        fileprivate init(first: CMSampleBuffer, boundary: Int64, rate: Int32,
+                         stamp: FinitePublicationStamp, epoch: UInt64, expires: DispatchTime) {
+            gate = ParcelGate(first: first, boundary: boundary, rate: rate,
+                              stamp: stamp, epoch: epoch, expires: expires)
+        }
+
+        func take(stamp: FinitePublicationStamp, epoch: UInt64, expectedBoundary: Int64,
+                  expectedRate: Int32, deadline: DispatchTime) -> CMSampleBuffer? {
+            gate.take(stamp: stamp, epoch: epoch, expectedBoundary: expectedBoundary,
+                      expectedRate: expectedRate, deadline: deadline)
+        }
+    }
+
+    // One lifetime-scoped warmup, at most two immutable PCM descriptions.
+    // No implicit retry, no waiting for CoreMedia, no global cache.
+    final class FormatAvailability: @unchecked Sendable {
+        private enum State {
+            case idle, preparing, ready(AudioDecoder.ReplayPCMFormat, AudioDecoder.ReplayPCMFormat)
+            case failed, retired
+        }
+        private let lock = NSLock()
+        private var state: State = .idle
+        private let queue = DispatchQueue(label: "com.apolo.engine.g22.formats", qos: .userInitiated)
+
+        @discardableResult
+        func start(completion: @escaping @Sendable (Bool) -> Void = { _ in }) -> Bool {
+            guard lock.try() else { return false }
+            guard case .idle = state else { lock.unlock(); return false }
+            state = .preparing
+            lock.unlock()
+            queue.async {
+                let first = try? AudioDecoder.ReplayPCMFormat(rate: 44_100)
+                self.lock.lock()
+                let stillPreparing: Bool
+                if case .preparing = self.state { stillPreparing = true } else { stillPreparing = false }
+                self.lock.unlock()
+                guard stillPreparing else { completion(false); return }
+                let second = first == nil ? nil : try? AudioDecoder.ReplayPCMFormat(rate: 48_000)
+                self.lock.lock()
+                var published = false
+                if case .preparing = self.state {
+                    if let first, let second {
+                        self.state = .ready(first, second)
+                        published = true
+                    } else {
+                        self.state = .failed
+                    }
+                }
+                self.lock.unlock()
+                completion(published)
+            }
+            return true
+        }
+
+        // A contended lock, missing rate, or not-ready state all fail closed.
+        func readyFormat(rate: Int32) -> AudioDecoder.ReplayPCMFormat? {
+            guard lock.try() else { return nil }
+            defer { lock.unlock() }
+            guard case let .ready(first, second) = state else { return nil }
+            switch rate {
+            case 44_100: return first
+            case 48_000: return second
+            default: return nil
+            }
+        }
+
+        func retire() {
+            lock.lock()
+            let previous = state
+            state = .retired
+            lock.unlock()
+            // Release descriptions outside the lock.
+            withExtendedLifetime(previous) {}
+        }
+    }
+
+    enum Outcome: String, Sendable {
+        case prepared, invalidInput, retired, expired, busy, fixtureMismatch
+        case endOfStream, timelineMismatch, unaligned, readLimit, ioOrDecoderError, formatUnavailable
+    }
+
+    struct Observation: Sendable {
+        let outcome: Outcome
+        let phase: String
+        let elapsedMs: Double
+        let queueMs: Double
+        let materializedMs: Double?
+        let openedMs: Double?
+        let adoptedMs: Double?
+        let decodedMs: Double?
+        let cleanupMs: Double?
+        let reads: Int
+        let errorType: String?
     }
 
     private let queue = DispatchQueue(label: "com.apolo.engine.g22.prepare", qos: .userInitiated)
@@ -129,38 +240,88 @@ final class FiniteReplayPreparation: @unchecked Sendable {
     @discardableResult
     func prepare(
         verified: FiniteSourceIdentity.IdentityObservation, rate: Int32,
-        boundary: Int64, cancellation: FiniteReadCancellation, deadline: DispatchTime,
+        boundary: Int64, stamp: FinitePublicationStamp, epoch: UInt64, deadline: DispatchTime,
+        precreatedFormat: AudioDecoder.ReplayPCMFormat? = nil,
+        formatAvailability: FormatAvailability? = nil,
+        observe: @escaping @Sendable (Observation) -> Void = { _ in },
         completion: @escaping @Sendable (Parcel?) -> Void
     ) -> Bool {
-        guard [44_100, 48_000].contains(rate), boundary >= 0, boundary <= 1_048_576,
-              !cancellation.isCancelled, DispatchTime.now() < deadline else { return false }
+        let submitted = DispatchTime.now()
+        func reject(_ outcome: Outcome) -> Bool {
+            observe(Observation(outcome: outcome, phase: "admission",
+                elapsedMs: Self.ms(submitted), queueMs: 0, materializedMs: nil,
+                openedMs: nil, adoptedMs: nil, decodedMs: nil, cleanupMs: nil,
+                reads: 0, errorType: nil))
+            return false
+        }
+        guard [44_100, 48_000].contains(rate), boundary >= 0,
+              boundary <= 1_048_576 else { return reject(.invalidInput) }
+        guard precreatedFormat == nil || precreatedFormat?.rate == rate else { return reject(.invalidInput) }
+        guard stamp.isCurrent else { return reject(.retired) }
+        guard DispatchTime.now() < deadline else { return reject(.expired) }
+        let selectedFormat: AudioDecoder.ReplayPCMFormat?
+        if let formatAvailability {
+            guard precreatedFormat == nil else { return reject(.invalidInput) }
+            guard let ready = formatAvailability.readyFormat(rate: rate) else { return reject(.formatUnavailable) }
+            selectedFormat = ready
+        } else {
+            selectedFormat = precreatedFormat
+        }
         lock.lock()
-        guard !busy else { lock.unlock(); return false }
+        guard !busy else { lock.unlock(); return reject(.busy) }
         busy = true
         lock.unlock()
-        let limit = min(deadline, DispatchTime.now() + 2)
+        let limit = min(deadline, submitted + 2)
         queue.async {
-            let prepared = Self.replay(verified: verified, rate: rate, boundary: boundary,
-                                       cancellation: cancellation, deadline: limit)
+            let (prepared, observation) = Self.replay(verified: verified, rate: rate, boundary: boundary,
+                stamp: stamp, epoch: epoch, deadline: limit, submitted: submitted,
+                precreatedFormat: selectedFormat)
             self.lock.lock()
             self.busy = false
             self.lock.unlock()
+            observe(observation)
             completion(prepared)
         }
         return true
     }
 
+    private static func ms(_ start: DispatchTime) -> Double {
+        Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000
+    }
+
     private static func replay(
         verified: FiniteSourceIdentity.IdentityObservation, rate: Int32,
-        boundary: Int64, cancellation: FiniteReadCancellation, deadline: DispatchTime
-    ) -> Parcel? {
-        func allowed() -> Bool { !cancellation.isCancelled && DispatchTime.now() < deadline }
-        guard allowed() else { return nil }
+        boundary: Int64, stamp: FinitePublicationStamp, epoch: UInt64, deadline: DispatchTime,
+        submitted: DispatchTime, precreatedFormat: AudioDecoder.ReplayPCMFormat?
+    ) -> (Parcel?, Observation) {
+        let cancellation = stamp.token
+        let entered = DispatchTime.now()
+        let queueMs = Double(entered.uptimeNanoseconds - submitted.uptimeNanoseconds) / 1_000_000
+        var outcome: Outcome = .ioOrDecoderError
+        var phase = "queue"
+        var materialized: Double?, opened: Double?, adopted: Double?, decoded: Double?, cleanup: Double?
+        var reads = 0
+        var errorType: String?
+        func allowed() -> Bool {
+            if !stamp.isCurrent { outcome = .retired; return false }
+            if DispatchTime.now() >= deadline { outcome = .expired; return false }
+            return true
+        }
+        func finish(_ parcel: Parcel?) -> (Parcel?, Observation) {
+            (parcel, Observation(outcome: outcome, phase: phase, elapsedMs: ms(submitted),
+                queueMs: queueMs, materializedMs: materialized, openedMs: opened,
+                adoptedMs: adopted, decodedMs: decoded, cleanupMs: cleanup,
+                reads: reads, errorType: errorType))
+        }
+        guard allowed() else { return finish(nil) }
         do {
+            phase = "materialize"
             let prepared: Parcel? = try FiniteSourceIdentity.withVerifiedLocalFile(
                 verified, ext: "flac", cancellation: cancellation
             ) { file in
+                materialized = ms(entered)
                 guard allowed() else { return nil }
+                phase = "open"
                 let fresh = AudioDecoder()
                 fresh.processingSettings = .flat
                 fresh.limiterEnabled = false
@@ -168,28 +329,70 @@ final class FiniteReplayPreparation: @unchecked Sendable {
                 defer { fresh.close() }
                 let source = try OpenedSource.open(url: file)
                 defer { source.close() }
-                guard allowed(), source.info.audioTracks.first?.sampleRate == Int(rate),
+                opened = ms(entered)
+                guard allowed() else { return nil }
+                guard source.info.audioTracks.first?.sampleRate == Int(rate),
                       source.info.audioTracks.first?.channels == 2,
-                      source.info.audioTracks.first?.codec == "flac" else { return nil }
+                      source.info.audioTracks.first?.codec == "flac" else {
+                    outcome = .fixtureMismatch
+                    return nil
+                }
+                phase = "adopt"
                 try fresh.adopt(source)
+                fresh.replayPCMFormat = precreatedFormat
+                adopted = ms(entered)
+                phase = "decode"
                 var replayed: Int64 = 0
                 // Reuse the exact-frame replay rule and 1024-read cap from #304.
                 for _ in 0..<1024 {
-                    guard allowed(), let buffer = try fresh.readNextBuffer(), allowed() else { return nil }
+                    guard allowed() else { return nil }
+                    reads += 1
+                    // Trace only the first read of this experimental worker.
+                    // Buffer a bounded number of events and print after the call.
+                    var events: [(String, UInt64, UInt64, UInt64, UInt64)] = []
+                    if reads == 1 {
+                        fresh.replayReadTrace = { stage, start, end, cpuStart, cpuEnd in
+                            if events.count < 64 { events.append((stage, start, end, cpuStart, cpuEnd)) }
+                        }
+                    }
+                    defer { fresh.replayReadTrace = nil }
+                    let next = try fresh.readNextBuffer()
+                    fresh.replayReadTrace = nil
+                    decoded = ms(entered)
+                    for (stage, start, end, cpuStart, cpuEnd) in events {
+                        let wall = Double(end - start) / 1_000_000
+                        let cpu = cpuStart > 0 && cpuEnd >= cpuStart ? String(Double(cpuEnd - cpuStart) / 1_000_000) : "unavailable"
+                        print("G22_NATIVE_READ stage=\(stage) wallMs=\(wall) threadCpuMs=\(cpu) startNs=\(start) endNs=\(end)")
+                    }
+                    guard allowed() else { return nil }
+                    guard let buffer = next else { outcome = .endOfStream; return nil }
                     let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
                     let frames = Int64(CMSampleBufferGetNumSamples(buffer))
                     guard frames > 0,
-                          CMTimeCompare(pts, CMTime(value: replayed, timescale: rate)) == 0 else { return nil }
-                    if replayed == boundary {
-                        return Parcel(first: buffer, boundary: boundary, rate: rate)
+                          CMTimeCompare(pts, CMTime(value: replayed, timescale: rate)) == 0 else {
+                        outcome = .timelineMismatch
+                        return nil
                     }
-                    guard frames <= boundary - replayed else { return nil }
+                    if replayed == boundary {
+                        outcome = .prepared
+                        phase = "cleanup"
+                        return Parcel(first: buffer, boundary: boundary, rate: rate,
+                                      stamp: stamp, epoch: epoch, expires: deadline)
+                    }
+                    guard frames <= boundary - replayed else { outcome = .unaligned; return nil }
                     replayed += frames
                 }
+                outcome = .readLimit
                 return nil
             }
-            return allowed() ? prepared : nil
-        } catch { return nil }
+            cleanup = ms(entered)
+            if prepared != nil { phase = "cleanup" }
+            return finish(allowed() ? prepared : nil)
+        } catch {
+            errorType = String(reflecting: type(of: error))
+            if allowed() { outcome = .ioOrDecoderError }
+            return finish(nil)
+        }
     }
 }
 

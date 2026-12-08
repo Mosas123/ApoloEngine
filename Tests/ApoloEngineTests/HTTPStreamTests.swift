@@ -1,4 +1,6 @@
 import CoreMedia
+import AudioToolbox
+import Darwin
 import CryptoKit
 import AetherLibavformat
 import Foundation
@@ -2169,6 +2171,295 @@ final class HTTPStreamTests: XCTestCase {
         print("G22_VERIFIED_HANDOFF_CLEANUP thrown=true cancelled=true retiredBody=false")
     }
 
+    // Exact parcel policy without decoder, CoreMedia, HTTP, sleeps or scheduling.
+    func testDeterministicReplayParcelGateIdentityAndDeadline() throws {
+        let token = FiniteReadCancellation()
+        let lifetime = FiniteSuccessorLifetime(initial: token)
+        let stamp = FinitePublicationStamp(lifetime: lifetime, token: token)
+        let foreignToken = FiniteReadCancellation()
+        let foreign = FinitePublicationStamp(lifetime: FiniteSuccessorLifetime(initial: foreignToken),
+                                              token: foreignToken)
+        let alias = FinitePublicationStamp(lifetime: FiniteSuccessorLifetime(initial: token), token: token)
+        let pendingToken = try XCTUnwrap(lifetime.reserve())
+        let pending = FinitePublicationStamp(lifetime: lifetime, token: pendingToken)
+        // Record the old fixture's effective instants before using a
+        // representable, widely separated synthetic monotonic timeline.
+        let oldBefore = DispatchTime(uptimeNanoseconds: 99)
+        let oldExpires = DispatchTime(uptimeNanoseconds: 100)
+        let oldLater = DispatchTime(uptimeNanoseconds: 200)
+        print("G22_PARCEL_CLOCK_OLD before=\(oldBefore.uptimeNanoseconds) expires=\(oldExpires.uptimeNanoseconds) later=\(oldLater.uptimeNanoseconds) ordered=\(oldBefore < oldExpires && oldExpires < oldLater)")
+        let before = DispatchTime(uptimeNanoseconds: 1_000_000_000)
+        let expires = before + .seconds(1)
+        let later = expires + .seconds(1)
+        print("G22_PARCEL_CLOCK before=\(before.uptimeNanoseconds) expires=\(expires.uptimeNanoseconds) later=\(later.uptimeNanoseconds)")
+        guard before < expires, expires < later else {
+            XCTFail("Synthetic monotonic instants must be strictly ordered")
+            return
+        }
+        guard stamp.isCurrent, foreign.isCurrent, alias.isCurrent, !pending.isCurrent else {
+            XCTFail("Unexpected initial publication identity")
+            return
+        }
+        typealias Gate = FiniteReplayPreparation.ParcelGate<Int>
+        func make() -> Gate {
+            Gate(first: 42, boundary: 4096, rate: 44_100, stamp: stamp, epoch: 7, expires: expires)
+        }
+        func take(_ gate: Gate, _ consumer: FinitePublicationStamp? = nil,
+                  epoch: UInt64 = 7, boundary: Int64 = 4096, rate: Int32 = 44_100,
+                  deadline: DispatchTime? = nil, instant: DispatchTime? = nil) -> Int? {
+            gate.take(stamp: consumer ?? stamp, epoch: epoch, expectedBoundary: boundary,
+                      expectedRate: rate, deadline: deadline ?? later, now: { instant ?? before })
+        }
+        var passed = 0
+        var total = 0
+        func check(_ name: String, _ actual: Int?, _ expected: Int? = nil) {
+            total += 1
+            let ok = actual == expected
+            if ok { passed += 1 }
+            XCTAssertEqual(actual, expected, name)
+            print("G22_PARCEL_CASE name=\(name) pass=\(ok) actual=\(String(describing: actual)) expected=\(String(describing: expected))")
+        }
+        let valid = make()
+        check("valid", take(valid), 42)
+        check("oneShot", take(valid))
+        for (name, consumer) in [("foreign", foreign), ("alias", alias), ("pending", pending)] {
+            let gate = make()
+            check(name, take(gate, consumer))
+            check(name + ".consumed", take(gate))
+        }
+        let wrongEpoch = make()
+        check("epoch", take(wrongEpoch, epoch: 8))
+        check("epoch.consumed", take(wrongEpoch))
+        let wrongBoundary = make()
+        check("boundary", take(wrongBoundary, boundary: 4097))
+        check("boundary.consumed", take(wrongBoundary))
+        let wrongRate = make()
+        check("rate", take(wrongRate, rate: 48_000))
+        check("rate.consumed", take(wrongRate))
+        let originalExpiry = make()
+        check("originalExpiry", take(originalExpiry, deadline: later, instant: expires))
+        check("originalExpiry.consumed", take(originalExpiry))
+        let callerExpiry = make()
+        check("callerExpiry", take(callerExpiry, deadline: before, instant: before))
+        check("callerExpiry.consumed", take(callerExpiry))
+        let expired = make()
+        check("expired", take(expired, instant: later))
+        check("expired.consumed", take(expired))
+        let retired = make()
+        let wrongSuccessor = make()
+        guard lifetime.promote(pendingToken) else {
+            XCTFail("Expected successor promotion")
+            return
+        }
+        check("retired", take(retired))
+        check("successor", take(wrongSuccessor, pending))
+        let current = Gate(first: 43, boundary: 4096, rate: 44_100,
+                           stamp: pending, epoch: 8, expires: expires)
+        check("currentSuccessor", take(current, pending, epoch: 8), 43)
+        lifetime.invalidate()
+        let invalidated = Gate(first: 44, boundary: 4096, rate: 44_100,
+                               stamp: pending, epoch: 8, expires: expires)
+        check("invalidated", take(invalidated, pending, epoch: 8))
+        XCTAssertEqual(total, 24)
+        print("G22_DETERMINISTIC_PARCEL passed=\(passed) total=\(total) allPassed=\(passed == total && total == 24)")
+    }
+
+    // Independent CoreMedia contrast: no decoder, HTTP, or engine DSP.
+    // The isolated invocation reduces but cannot rule out framework warmup.
+    func testIndependentCoreMediaFirstAndRepeatedFormatCreation() throws {
+        func cpuNs() -> UInt64? {
+            var value = timespec()
+            guard clock_gettime(CLOCK_THREAD_CPUTIME_ID, &value) == 0 else { return nil }
+            return UInt64(value.tv_sec) * 1_000_000_000 + UInt64(value.tv_nsec)
+        }
+        for index in 0..<16 {
+            let rate: Float64 = index < 8 ? 44_100 : 48_000
+            var asbd = AudioStreamBasicDescription(
+                mSampleRate: rate, mFormatID: kAudioFormatLinearPCM,
+                mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+                mBytesPerPacket: 8, mFramesPerPacket: 1, mBytesPerFrame: 8,
+                mChannelsPerFrame: 2, mBitsPerChannel: 32, mReserved: 0)
+            var layout = AudioChannelLayout(
+                mChannelLayoutTag: kAudioChannelLayoutTag_Stereo,
+                mChannelBitmap: [], mNumberChannelDescriptions: 0,
+                mChannelDescriptions: AudioChannelDescription())
+            var description: CMAudioFormatDescription?
+            let scheduled = DispatchTime.now().uptimeNanoseconds
+            let done = DispatchSemaphore(value: 0)
+            let controlQueue = DispatchQueue(label: "com.apolo.g22.format.control", qos: .userInitiated)
+            controlQueue.async {
+                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - scheduled) / 1_000_000
+                print("G22_FORMAT_CONTROL index=\(index) dispatchMs=\(elapsed)")
+                done.signal()
+            }
+            let start = DispatchTime.now().uptimeNanoseconds
+            let cpuStart = cpuNs()
+            let status = CMAudioFormatDescriptionCreate(
+                allocator: kCFAllocatorDefault, asbd: &asbd,
+                layoutSize: MemoryLayout<AudioChannelLayout>.size, layout: &layout,
+                magicCookieSize: 0, magicCookie: nil, extensions: nil,
+                formatDescriptionOut: &description)
+            let cpuEnd = cpuNs()
+            let end = DispatchTime.now().uptimeNanoseconds
+            let cpu = cpuStart.flatMap { a in cpuEnd.map { b in String(Double(b - a) / 1_000_000) } } ?? "unavailable"
+            print("G22_FORMAT_CONTRAST index=\(index) rate=\(rate) wallMs=\(Double(end-start)/1_000_000) threadCpuMs=\(cpu) status=\(status)")
+            XCTAssertEqual(status, noErr)
+            let format = try XCTUnwrap(description)
+            let actual = try XCTUnwrap(CMAudioFormatDescriptionGetStreamBasicDescription(format))
+            XCTAssertEqual(actual.pointee.mSampleRate, rate)
+            XCTAssertEqual(actual.pointee.mChannelsPerFrame, 2)
+            XCTAssertEqual(actual.pointee.mBytesPerFrame, 8)
+            XCTAssertEqual(actual.pointee.mFormatID, kAudioFormatLinearPCM)
+            let observed = done.wait(timeout: .now() + 2) == .success
+            print("G22_FORMAT_CONTROL_OBSERVED index=\(index) observed=\(observed)")
+        }
+    }
+
+    func testReplayFormatAvailabilityAdmissionAndRetirement() async throws {
+        let availability = FiniteReplayPreparation.FormatAvailability()
+        let original = makeRecoveryFLAC(rate: 44_100, blocks: 4)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-availability.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let lifetime = FiniteSuccessorLifetime(initial: token)
+        let stamp = FinitePublicationStamp(lifetime: lifetime, token: token)
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+        XCTAssertEqual(verified.verdict, .match)
+        MockURLProtocol.resetFailures()
+        let worker = FiniteReplayPreparation()
+        XCTAssertNil(availability.readyFormat(rate: 44_100))
+        XCTAssertFalse(worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
+            stamp: stamp, epoch: 7, deadline: .now() + 2, formatAvailability: availability,
+            observe: { observation in
+                XCTAssertEqual(observation.outcome.rawValue, "formatUnavailable")
+                XCTAssertEqual(observation.reads, 0)
+            }) { _ in XCTFail("Missing format must not start replay") })
+        let ready: Bool = await withCheckedContinuation { continuation in
+            if !availability.start(completion: { continuation.resume(returning: $0) }) {
+                continuation.resume(returning: false)
+            }
+        }
+        XCTAssertTrue(ready)
+        let first = try XCTUnwrap(availability.readyFormat(rate: 44_100))
+        let second = try XCTUnwrap(availability.readyFormat(rate: 48_000))
+        XCTAssertEqual(first.rate, 44_100)
+        XCTAssertEqual(second.rate, 48_000)
+        XCTAssertTrue(first === availability.readyFormat(rate: 44_100))
+        XCTAssertNil(availability.readyFormat(rate: 96_000))
+        XCTAssertFalse(availability.start { _ in XCTFail("Duplicate warmup must not start") })
+        let deadline = DispatchTime.now() + 2
+        let parcel: FiniteReplayPreparation.Parcel? = await withCheckedContinuation { continuation in
+            if !worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
+                stamp: stamp, epoch: 7, deadline: deadline, formatAvailability: availability,
+                observe: Self.workerObserver("availability-ready"),
+                completion: { continuation.resume(returning: $0) }) {
+                continuation.resume(returning: nil)
+            }
+        }
+        let prepared = try XCTUnwrap(parcel)
+        let buffer = try XCTUnwrap(prepared.take(stamp: stamp, epoch: 7, expectedBoundary: 4096,
+                                                 expectedRate: 44_100, deadline: deadline))
+        XCTAssertEqual(CMSampleBufferGetNumSamples(buffer), 4096)
+        XCTAssertEqual(CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(buffer),
+                                     CMTime(value: 4096, timescale: 44_100)), 0)
+        XCTAssertFalse(worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
+            stamp: stamp, epoch: 7, deadline: .now() + 2, precreatedFormat: first,
+            formatAvailability: availability) { _ in XCTFail("Ambiguous mode") })
+        availability.retire()
+        XCTAssertNil(availability.readyFormat(rate: 44_100))
+        XCTAssertNil(availability.readyFormat(rate: 48_000))
+        XCTAssertFalse(availability.start { _ in XCTFail("Retired warmup must not restart") })
+        XCTAssertFalse(worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
+            stamp: stamp, epoch: 7, deadline: .now() + 2, formatAvailability: availability,
+            observe: { observation in
+                XCTAssertEqual(observation.outcome.rawValue, "formatUnavailable")
+                XCTAssertEqual(observation.reads, 0)
+            }) { _ in XCTFail("Retired availability must not start replay") })
+        XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+    }
+
+    func testExperimentalPrecreatedReplayPCMFormatParity() async throws {
+        let formats: [AudioDecoder.ReplayPCMFormat] = try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue(label: "com.apolo.g22.precreate", qos: .userInitiated).async {
+                let start = DispatchTime.now()
+                do {
+                    let first = try AudioDecoder.ReplayPCMFormat(rate: 44_100)
+                    let middle = DispatchTime.now()
+                    let second = try AudioDecoder.ReplayPCMFormat(rate: 48_000)
+                    let end = DispatchTime.now()
+                    print("G22_PCM_PRECREATE rate=44100 wallMs=\(Double(middle.uptimeNanoseconds-start.uptimeNanoseconds)/1_000_000)")
+                    print("G22_PCM_PRECREATE rate=48000 wallMs=\(Double(end.uptimeNanoseconds-middle.uptimeNanoseconds)/1_000_000)")
+                    continuation.resume(returning: [first, second])
+                } catch { continuation.resume(throwing: error) }
+            }
+        }
+        XCTAssertThrowsError(try AudioDecoder.ReplayPCMFormat(rate: 96_000))
+        for (index, format) in formats.enumerated() {
+            let rate = format.rate
+            let original = makeRecoveryFLAC(rate: Int(rate), blocks: 4)
+            let url = try XCTUnwrap(URL(string: "https://mock.local/g22-format-\(rate).flac"))
+            MockURLProtocol.supportsRange = true
+            MockURLProtocol.payload = original
+            let reference = try decodeIntegratedHandoffPCM(url)
+            MockURLProtocol.resetFailures()
+            let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+            let lifetime = FiniteSuccessorLifetime(initial: token)
+            let stamp = FinitePublicationStamp(lifetime: lifetime, token: token)
+            let verified = FiniteSourceIdentity.observeIdentity(
+                url: url, configuration: makeConfiguration(), cancellation: token,
+                expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+            XCTAssertEqual(verified.verdict, .match)
+            MockURLProtocol.resetFailures()
+            let worker = FiniteReplayPreparation()
+            XCTAssertFalse(worker.prepare(verified: verified, rate: rate, boundary: 4096,
+                stamp: stamp, epoch: 7, deadline: .now() + 2,
+                precreatedFormat: formats[1-index], observe: Self.workerObserver("format-wrong-\(rate)")) { _ in
+                    XCTFail("Invalid format must not start replay")
+                })
+            // Both modes retain the original submission deadline and exact frontier.
+            for (label, supplied) in [("baseline", nil), ("precreated", Optional(format)), ("reuse", Optional(format))] as [(String, AudioDecoder.ReplayPCMFormat?)] {
+                let deadline = DispatchTime.now() + 2
+                let parcel: FiniteReplayPreparation.Parcel? = await withCheckedContinuation { continuation in
+                    if !worker.prepare(verified: verified, rate: rate, boundary: 4096,
+                        stamp: stamp, epoch: 7, deadline: deadline, precreatedFormat: supplied,
+                        observe: Self.workerObserver("format-\(label)-\(rate)"),
+                        completion: { continuation.resume(returning: $0) }) {
+                        continuation.resume(returning: nil)
+                    }
+                }
+                let prepared = try XCTUnwrap(parcel)
+                let buffer = try XCTUnwrap(prepared.take(stamp: stamp, epoch: 7, expectedBoundary: 4096,
+                                                         expectedRate: rate, deadline: deadline))
+                let frames = CMSampleBufferGetNumSamples(buffer)
+                XCTAssertEqual(frames, 4096)
+                XCTAssertEqual(CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(buffer),
+                                             CMTime(value: 4096, timescale: rate)), 0)
+                let bytes = try XCTUnwrap(FiniteAcceptanceCapture.bytes(buffer))
+                XCTAssertEqual(bytes, reference.bytes.subdata(in: (4096*8)..<((4096+frames)*8)))
+                let description = try XCTUnwrap(CMSampleBufferGetFormatDescription(buffer))
+                let asbd = try XCTUnwrap(CMAudioFormatDescriptionGetStreamBasicDescription(description))
+                XCTAssertEqual(asbd.pointee.mSampleRate, Float64(rate))
+                XCTAssertEqual(asbd.pointee.mChannelsPerFrame, 2)
+                XCTAssertEqual(asbd.pointee.mBytesPerFrame, 8)
+                XCTAssertEqual(asbd.pointee.mFormatFlags, kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked)
+                XCTAssertNil(prepared.take(stamp: stamp, epoch: 7, expectedBoundary: 4096,
+                                            expectedRate: rate, deadline: deadline))
+                print("G22_PCM_FORMAT_PARITY mode=\(label) rate=\(rate) frames=\(frames) bytes=\(bytes.count)")
+            }
+            XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+        }
+    }
+
+    private static func workerObserver(_ label: String) -> @Sendable (FiniteReplayPreparation.Observation) -> Void {
+        { o in
+            func value(_ n: Double?) -> String { n.map { String($0) } ?? "none" }
+            print("G22_WORKER_OBSERVATION label=\(label) outcome=\(o.outcome.rawValue) phase=\(o.phase) elapsedMs=\(o.elapsedMs) queueMs=\(o.queueMs) materializedMs=\(value(o.materializedMs)) openedMs=\(value(o.openedMs)) adoptedMs=\(value(o.adoptedMs)) decodedMs=\(value(o.decodedMs)) cleanupMs=\(value(o.cleanupMs)) reads=\(o.reads) errorType=\(o.errorType ?? "none")")
+        }
+    }
+
     func testIntegratedWorkerReplayExactFrontierAndOneShot() async throws {
         let original = makeRecoveryFLAC(rate: 48_000, blocks: 160)
         let url = try XCTUnwrap(URL(string: "https://mock.local/g22-worker.flac"))
@@ -2190,13 +2481,13 @@ final class HTTPStreamTests: XCTestCase {
         let deadline = DispatchTime.now() + 2
         let parcel: FiniteReplayPreparation.Parcel? = await withCheckedContinuation { continuation in
             let started = worker.prepare(verified: verified, rate: 48_000,
-                boundary: boundary, cancellation: token, deadline: deadline) {
+                boundary: boundary, stamp: stamp, epoch: 7, deadline: deadline, observe: Self.workerObserver("exact")) {
                     continuation.resume(returning: $0)
                 }
             if !started { continuation.resume(returning: nil) }
         }
         let prepared = try XCTUnwrap(parcel)
-        let buffer = try XCTUnwrap(prepared.take(stamp: stamp, expectedBoundary: boundary,
+        let buffer = try XCTUnwrap(prepared.take(stamp: stamp, epoch: 7, expectedBoundary: boundary,
                                                   expectedRate: 48_000, deadline: deadline))
         let frames = CMSampleBufferGetNumSamples(buffer)
         XCTAssertEqual(frames, 4096)
@@ -2205,7 +2496,7 @@ final class HTTPStreamTests: XCTestCase {
         let bytes = try XCTUnwrap(FiniteAcceptanceCapture.bytes(buffer))
         let start = Int(boundary) * 8
         XCTAssertEqual(bytes, reference.bytes.subdata(in: start..<(start + frames * 8)))
-        XCTAssertNil(prepared.take(stamp: stamp, expectedBoundary: boundary,
+        XCTAssertNil(prepared.take(stamp: stamp, epoch: 7, expectedBoundary: boundary,
                                    expectedRate: 48_000, deadline: deadline))
         XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
         print("G22_WORKER_REPLAY boundary=\(boundary) frames=\(frames) bytes=\(bytes.count) exact=true oneShot=true requests=0")
@@ -2228,8 +2519,8 @@ final class HTTPStreamTests: XCTestCase {
         let deadline = DispatchTime.now() + 2
         let unaligned: FiniteReplayPreparation.Parcel? = await withCheckedContinuation { continuation in
             if !worker.prepare(verified: verified, rate: 44_100, boundary: 1,
-                               cancellation: token, deadline: deadline,
-                               completion: { continuation.resume(returning: $0) }) {
+                               stamp: stamp, epoch: 7, deadline: deadline,
+                               observe: Self.workerObserver("unaligned"), completion: { continuation.resume(returning: $0) }) {
                 continuation.resume(returning: nil)
             }
         }
@@ -2237,19 +2528,77 @@ final class HTTPStreamTests: XCTestCase {
         let secondDeadline = DispatchTime.now() + 2
         let parcel: FiniteReplayPreparation.Parcel? = await withCheckedContinuation { continuation in
             if !worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
-                               cancellation: token, deadline: secondDeadline,
-                               completion: { continuation.resume(returning: $0) }) {
+                               stamp: stamp, epoch: 7, deadline: secondDeadline,
+                               observe: Self.workerObserver("retired-prepare"), completion: { continuation.resume(returning: $0) }) {
                 continuation.resume(returning: nil)
             }
         }
         let prepared = try XCTUnwrap(parcel)
         lifetime.invalidate()
-        XCTAssertNil(prepared.take(stamp: stamp, expectedBoundary: 4096,
+        XCTAssertNil(prepared.take(stamp: stamp, epoch: 7, expectedBoundary: 4096,
                                    expectedRate: 44_100, deadline: secondDeadline))
         XCTAssertFalse(worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
-                                      cancellation: token, deadline: secondDeadline) { _ in })
+                                      stamp: stamp, epoch: 7, deadline: secondDeadline, observe: Self.workerObserver("retired-admission")) { _ in })
         XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
         print("G22_WORKER_REJECT unaligned=true retired=true requests=0")
+    }
+
+    func testIntegratedWorkerParcelRejectsForeignIdentityAndEpoch() async throws {
+        let original = makeRecoveryFLAC(rate: 44_100, blocks: 4)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-parcel-identity.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let lifetime = FiniteSuccessorLifetime(initial: token)
+        let stamp = FinitePublicationStamp(lifetime: lifetime, token: token)
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+        XCTAssertEqual(verified.verdict, .match)
+        MockURLProtocol.resetFailures()
+        let worker = FiniteReplayPreparation()
+        let otherToken = FiniteReadCancellation()
+        let otherLifetime = FiniteSuccessorLifetime(initial: otherToken)
+        let otherStamp = FinitePublicationStamp(lifetime: otherLifetime, token: otherToken)
+        let aliasLifetime = FiniteSuccessorLifetime(initial: token)
+        let aliasStamp = FinitePublicationStamp(lifetime: aliasLifetime, token: token)
+        let mismatches: [(FinitePublicationStamp, UInt64)] = [(otherStamp, 7), (aliasStamp, 7), (stamp, 8)]
+        for (index, mismatch) in mismatches.enumerated() {
+            let (consumer, epoch) = mismatch
+            let deadline = DispatchTime.now() + 2
+            let parcel: FiniteReplayPreparation.Parcel? = await withCheckedContinuation { continuation in
+                if !worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
+                                   stamp: stamp, epoch: 7, deadline: deadline,
+                                   observe: Self.workerObserver("mismatch-\(index)"), completion: { continuation.resume(returning: $0) }) {
+                    continuation.resume(returning: nil)
+                }
+            }
+            let prepared = try XCTUnwrap(parcel)
+            XCTAssertTrue(consumer.isCurrent)
+            XCTAssertNil(prepared.take(stamp: consumer, epoch: epoch, expectedBoundary: 4096,
+                                       expectedRate: 44_100, deadline: deadline))
+            XCTAssertNil(prepared.take(stamp: stamp, epoch: 7, expectedBoundary: 4096,
+                                       expectedRate: 44_100, deadline: deadline))
+        }
+        let successor = try XCTUnwrap(lifetime.reserve())
+        let successorStamp = FinitePublicationStamp(lifetime: lifetime, token: successor)
+        XCTAssertFalse(worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
+                                      stamp: successorStamp, epoch: 7, deadline: .now() + 2, observe: Self.workerObserver("pending")) { _ in })
+        let deadline = DispatchTime.now() + 2
+        let parcel: FiniteReplayPreparation.Parcel? = await withCheckedContinuation { continuation in
+            if !worker.prepare(verified: verified, rate: 44_100, boundary: 4096,
+                               stamp: stamp, epoch: 7, deadline: deadline,
+                               observe: Self.workerObserver("successor"), completion: { continuation.resume(returning: $0) }) {
+                continuation.resume(returning: nil)
+            }
+        }
+        let prepared = try XCTUnwrap(parcel)
+        XCTAssertTrue(lifetime.promote(successor))
+        XCTAssertTrue(successorStamp.isCurrent)
+        XCTAssertNil(prepared.take(stamp: successorStamp, epoch: 7, expectedBoundary: 4096,
+                                   expectedRate: 44_100, deadline: deadline))
+        XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+        print("G22_PARCEL_IDENTITY foreign=true alias=true epoch=true pending=true successor=true consumed=true requests=0")
     }
 
     private func makeConfiguration() -> URLSessionConfiguration {

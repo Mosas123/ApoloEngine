@@ -144,13 +144,84 @@ jobs:
           serial_delta = set(subprocess.check_output(["git","diff","--name-only",serial_base,serial_candidate],text=True).splitlines())
           assert serial_delta == {".github/workflows/ci.yml"}, serial_delta
           print("G22_SERIAL_CI_ONLY_SCOPE_PASS")
-          one_shot = set(subprocess.check_output(["git","diff","--name-only",serial_candidate,"HEAD"],text=True).splitlines())
+          one_shot_candidate = "7fc72e743b08fd9edb3306f5d3c686452cc06442"
+          subprocess.check_call(["git","merge-base","--is-ancestor",one_shot_candidate,"HEAD"])
+          one_shot = set(subprocess.check_output(["git","diff","--name-only",serial_candidate,one_shot_candidate],text=True).splitlines())
           assert one_shot == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, one_shot
           old_source = subprocess.check_output(["git","show",serial_candidate+":Sources/ApoloEngine/HTTPStream.swift"],text=True)
           new_source = Path("Sources/ApoloEngine/HTTPStream.swift").read_text()
           assert old_source.split("// Experimental #337",1)[0] == new_source.split("// Single-reader, sticky one-shot wake",1)[0]
           assert old_source.split("// Adapted from #252/#257",1)[1] == new_source.split("// Adapted from #252/#257",1)[1]
           print("G22_ONE_SHOT_SCOPE_PASS")
+          parcel_candidate = "acdcc301953536f80658876d60953f71383e4244"
+          subprocess.check_call(["git","merge-base","--is-ancestor",parcel_candidate,"HEAD"])
+          parcel_delta = set(subprocess.check_output(["git","diff","--name-only",one_shot_candidate,parcel_candidate],text=True).splitlines())
+          assert parcel_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, parcel_delta
+          old_host = subprocess.check_output(["git","show",one_shot_candidate+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
+          new_host = Path("Sources/ApoloEngine/LibavcodecAudioHost.swift").read_text()
+          assert old_host.split("final class FiniteReplayPreparation",1)[0] == new_host.split("final class FiniteReplayPreparation",1)[0]
+          assert old_host.split("/// libavcodec ->",1)[1] == new_host.split("/// libavcodec ->",1)[1]
+          print("G22_PARCEL_IDENTITY_SCOPE_PASS")
+          diagnostic_candidate = "073df6150ba25e80c820e337643b813bd5505566"
+          subprocess.check_call(["git","merge-base","--is-ancestor",diagnostic_candidate,"HEAD"])
+          diagnostic_delta = set(subprocess.check_output(["git","diff","--name-only",parcel_candidate,diagnostic_candidate],text=True).splitlines())
+          assert diagnostic_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, diagnostic_delta
+          previous_host = subprocess.check_output(["git","show",parcel_candidate+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
+          diagnostic_host = subprocess.check_output(["git","show",diagnostic_candidate+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
+          assert previous_host.split("    private let queue = DispatchQueue(label: \"com.apolo.engine.g22.prepare\"",1)[0] == diagnostic_host.split("    enum Outcome:",1)[0]
+          assert previous_host.split("/// libavcodec ->",1)[1] == new_host.split("/// libavcodec ->",1)[1]
+          print("G22_WORKER_DIAGNOSTIC_SCOPE_PASS")
+          native_candidate = "f7a1fa137d25013a65de2ae139bc321c727bbe4e"
+          subprocess.check_call(["git","merge-base","--is-ancestor",native_candidate,"HEAD"])
+          native_delta = set(subprocess.check_output(["git","diff","--name-only",diagnostic_candidate,native_candidate],text=True).splitlines())
+          assert native_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Sources/ApoloEngine/AudioDecoder.swift"}, native_delta
+          print("G22_NATIVE_READ_SCOPE_PASS")
+          resampler_candidate = "94f401fb954befd1f7d6bdc1963716f1a35f4d1f"
+          subprocess.check_call(["git","merge-base","--is-ancestor",resampler_candidate,"HEAD"])
+          resampler_delta = set(subprocess.check_output(["git","diff","--name-only",native_candidate,resampler_candidate],text=True).splitlines())
+          assert resampler_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/AudioDecoder.swift"}, resampler_delta
+          before_decoder = subprocess.check_output(["git","show",native_candidate+":Sources/ApoloEngine/AudioDecoder.swift"],text=True)
+          after_decoder = subprocess.check_output(["git","show",resampler_candidate+":Sources/ApoloEngine/AudioDecoder.swift"],text=True)
+          assert before_decoder.split("    private func makeResampler(from",1)[0] == after_decoder.split("    private func makeResampler(from",1)[0]
+          assert before_decoder.split("    private func ensurePacket",1)[1] == after_decoder.split("    private func ensurePacket",1)[1]
+          print("G22_RESAMPLER_SUBSTAGES_SCOPE_PASS")
+          contrast_candidate = "f3a1e2f0ea893b28bfba058c0e4acb82e1eaea95"
+          subprocess.check_call(["git","merge-base","--is-ancestor",contrast_candidate,"HEAD"])
+          contrast_delta = set(subprocess.check_output(["git","diff","--name-only",resampler_candidate,contrast_candidate],text=True).splitlines())
+          assert contrast_delta == {".github/workflows/ci.yml","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, contrast_delta
+          print("G22_FORMAT_CONTRAST_SCOPE_PASS")
+          gate_candidate = "14873d71a5a7ad3d5f779d231a8cd885645ebba2"
+          subprocess.check_call(["git","merge-base","--is-ancestor",gate_candidate,"HEAD"])
+          gate_delta = set(subprocess.check_output(["git","diff","--name-only",contrast_candidate,gate_candidate],text=True).splitlines())
+          assert gate_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, gate_delta
+          old_gate_host = subprocess.check_output(["git","show",contrast_candidate+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
+          assert old_gate_host.split("final class FiniteReplayPreparation",1)[0] == new_host.split("final class FiniteReplayPreparation",1)[0]
+          gate_host = subprocess.check_output(["git","show","14873d71a5a7ad3d5f779d231a8cd885645ebba2:Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
+          assert old_gate_host.split("    enum Outcome:",1)[1] == gate_host.split("    enum Outcome:",1)[1]
+          print("G22_DETERMINISTIC_PARCEL_SCOPE_PASS")
+          clock_candidate = "9e995bea1ab5046a4cbb2d75703fb9471a3cdcab"
+          subprocess.check_call(["git","merge-base","--is-ancestor",clock_candidate,"HEAD"])
+          clock_delta = set(subprocess.check_output(["git","diff","--name-only",gate_candidate,clock_candidate],text=True).splitlines())
+          assert clock_delta == {".github/workflows/ci.yml","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, clock_delta
+          old_clock_tests = subprocess.check_output(["git","show",gate_candidate+":Tests/ApoloEngineTests/HTTPStreamTests.swift"],text=True)
+          new_clock_tests = subprocess.check_output(["git","show",clock_candidate+":Tests/ApoloEngineTests/HTTPStreamTests.swift"],text=True)
+          assert old_clock_tests.split("    func testDeterministicReplayParcelGateIdentityAndDeadline",1)[0] == new_clock_tests.split("    func testDeterministicReplayParcelGateIdentityAndDeadline",1)[0]
+          assert old_clock_tests.split("    // Independent CoreMedia contrast:",1)[1] == new_clock_tests.split("    // Independent CoreMedia contrast:",1)[1]
+          print("G22_PARCEL_CLOCK_SCOPE_PASS")
+          format_candidate = "4cf72b1dceab52d2a9475a63a4b36cd828ee22c0"
+          subprocess.check_call(["git","merge-base","--is-ancestor",format_candidate,"HEAD"])
+          format_delta = set(subprocess.check_output(["git","diff","--name-only",clock_candidate,format_candidate],text=True).splitlines())
+          assert format_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/AudioDecoder.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, format_delta
+          prior_format_host = subprocess.check_output(["git","show",clock_candidate+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
+          format_host = subprocess.check_output(["git","show",format_candidate+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
+          assert prior_format_host.split("    enum Outcome:",1)[0] == format_host.split("    enum Outcome:",1)[0]
+          assert prior_format_host.split("/// libavcodec ->",1)[1] == new_host.split("/// libavcodec ->",1)[1]
+          print("G22_PRECREATED_PCM_SCOPE_PASS")
+          availability_delta = set(subprocess.check_output(["git","diff","--name-only",format_candidate,"HEAD"],text=True).splitlines())
+          assert availability_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, availability_delta
+          assert format_host.split("    enum Outcome:",1)[0] == new_host.split("    // One lifetime-scoped warmup",1)[0]
+          assert format_host.split("/// libavcodec ->",1)[1] == new_host.split("/// libavcodec ->",1)[1]
+          print("G22_FORMAT_AVAILABILITY_SCOPE_PASS")
           engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
           native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
           e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]
@@ -239,10 +310,55 @@ jobs:
             -disableAutomaticPackageResolution \
             -parallel-testing-enabled NO \
             -resultBundlePath "$RUNNER_TEMP/g22-focused-serial.xcresult" \
+            -only-testing:ApoloEngineTests/HTTPStreamTests/testDeterministicReplayParcelGateIdentityAndDeadline \
+            -only-testing:ApoloEngineTests/HTTPStreamTests/testIntegratedWorkerParcelRejectsForeignIdentityAndEpoch \
             -only-testing:ApoloEngineTests/HTTPStreamTests/testOneShotSpeculativeWakeAdmissionAndCancellation \
             -only-testing:ApoloEngineTests/HTTPStreamTests/testBoundedReceivePrefetchCancellationWakesDemand \
             -only-testing:ApoloEngineTests/HTTPStreamTests/testIntegratedPrefetchCancellationWakesDemand \
             -only-testing:ApoloEngineTests/HTTPStreamTests/testFiniteCancellationDuringBlockedRange \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 120 \
+            -maximum-test-execution-time-allowance 300
+
+      - name: Independent CoreMedia contrast
+        id: format_contrast
+        if: ${{ !cancelled() && steps.focused.outcome != 'skipped' }}
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -scheme ApoloEngine \
+            -destination "platform=iOS Simulator,name=${{ steps.sim.outputs.name }}" \
+            -derivedDataPath .build/DerivedData \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/a2-full-packages" \
+            -disableAutomaticPackageResolution \
+            -parallel-testing-enabled NO \
+            -resultBundlePath "$RUNNER_TEMP/g22-format-contrast.xcresult" \
+            -only-testing:ApoloEngineTests/HTTPStreamTests/testIndependentCoreMediaFirstAndRepeatedFormatCreation \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 120 \
+            -maximum-test-execution-time-allowance 300
+
+      - name: Experimental precreated PCM parity
+        id: precreated_pcm
+        if: ${{ !cancelled() && steps.focused.outcome != 'skipped' }}
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -scheme ApoloEngine \
+            -destination "platform=iOS Simulator,name=${{ steps.sim.outputs.name }}" \
+            -derivedDataPath .build/DerivedData \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/a2-full-packages" \
+            -disableAutomaticPackageResolution \
+            -parallel-testing-enabled NO \
+            -resultBundlePath "$RUNNER_TEMP/g22-precreated-pcm.xcresult" \
+            -only-testing:ApoloEngineTests/HTTPStreamTests/testExperimentalPrecreatedReplayPCMFormatParity \
+            -only-testing:ApoloEngineTests/HTTPStreamTests/testReplayFormatAvailabilityAdmissionAndRetirement \
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=YES \
             CODE_SIGNING_ALLOWED=NO \
