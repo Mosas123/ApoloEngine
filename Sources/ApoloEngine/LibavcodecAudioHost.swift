@@ -1713,7 +1713,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 guard self.recoveredOwner === original, self.recoveredReplacementPending,
                       self.matchesRecoveredControl(stamp.lifetime, generation: generation),
                       self.recoveredCommittedFrames == boundary, stamp.isCurrent else {
-                    DispatchQueue.global(qos: .userInitiated).async { try? lease?.abandon() }
+                    self.abandonRecoveredReplacement(lease, epoch: snapshot.epoch, boundary: boundary)
                     if self.recoveredOwner === original {
                         self.failRecoveredRefill("Recovered replacement invalidated")
                     }
@@ -1743,11 +1743,33 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 self.startRequesting()
             }
         }
-        if !admitted {
+        if admitted {
+            // This diagnostic is emitted on the host queue after submission,
+            // before any completion can adopt the candidate on that queue.
+            diagnostics.emit("renderer.recoveredReplacementSubmitted epoch=\(snapshot.epoch) boundary=\(boundary)")
+        } else {
             plan.formats.retire()
             recoveredReplacementPending = false
             diagnostics.emit("renderer.recoveredReplacement committed=false boundary=\(boundary)")
             startRequesting()
+        }
+    }
+
+    private func abandonRecoveredReplacement(_ lease: FiniteDecoderLease?, epoch: UInt64, boundary: Int64) {
+        let diagnostics = self.diagnostics
+        DispatchQueue.global(qos: .userInitiated).async {
+            // A failed preparation may include a cleanup failure. Only
+            // acknowledge a concrete lease close when it actually succeeds.
+            guard let lease else {
+                diagnostics.emit("renderer.recoveredReplacementRetired epoch=\(epoch) boundary=\(boundary) result=noLease")
+                return
+            }
+            do {
+                try lease.abandon()
+                diagnostics.emit("renderer.recoveredReplacementRetired epoch=\(epoch) boundary=\(boundary) result=closed")
+            } catch {
+                diagnostics.emit("renderer.recoveredReplacementRetired epoch=\(epoch) boundary=\(boundary) result=cleanupFailed")
+            }
         }
     }
 

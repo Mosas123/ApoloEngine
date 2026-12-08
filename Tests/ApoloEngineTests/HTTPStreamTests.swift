@@ -2623,6 +2623,64 @@ final class HTTPStreamTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testExperimentalPersistentReplacementRetiredBeforeAdoption() async throws {
+        let rate: Int32 = 48_000
+        let original = makeRecoveryFLAC(rate: Int(rate), blocks: 4)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-replace-retired.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let reference = try decodeIntegratedHandoffPCM(url)
+        for stop in [false, true] {
+            let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+            let verified = FiniteSourceIdentity.observeIdentity(
+                url: url, configuration: makeConfiguration(), cancellation: token,
+                expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+            XCTAssertEqual(verified.verdict, .match)
+            MockURLProtocol.resetFailures()
+            let capture = FiniteAcceptanceCapture(oldEpoch: 960, newEpoch: 961)
+            let events = DiagnosticEvents()
+            let diagnostics = AudioDiagnostics()
+            let host = LibavcodecAudioHost(onState: { state, epoch in
+                events.append("test.retired epoch=\(epoch) state=\(state)")
+            }, onTime: { _, _ in }, onTrackChange: { _, _ in }, diagnostics: diagnostics)
+            host.volume = 0
+            host.setFiniteCommitObserver { buffer, epoch in capture.record(buffer, epoch: epoch) }
+            diagnostics.setHandler { [weak host] event in
+                events.append(event)
+                if event == "renderer.recoveredReplacementSubmitted epoch=961 boundary=4096", events.claimOnce() {
+                    if stop { host?.stop() }
+                    else { host?.seek(to: 0.1) }
+                }
+            }
+            defer { host.stop(); diagnostics.setHandler(nil) }
+            let accepted = await host.loadRecoveredOwnerForAcceptance(
+                verified: verified, rate: rate, epoch: 961, cancellation: token,
+                replaceAfterFirstCommit: true)
+            XCTAssertTrue(accepted)
+            let retiredPrefix = "renderer.recoveredReplacementRetired epoch=961 boundary=4096 result="
+            guard await Self.awaitCancellationGate(seconds: 10, ready: {
+                let snapshot = events.snapshot()
+                return snapshot.contains("renderer.recoveredRefillCleanup success=true")
+                    && snapshot.contains { $0.hasPrefix(retiredPrefix) }
+            }) else { XCTFail("Retirement missing: \(events.snapshot())"); return }
+            let observed = events.snapshot()
+            XCTAssertFalse(observed.contains(retiredPrefix + "cleanupFailed"))
+            XCTAssertFalse(observed.contains("renderer.recoveredReplacement committed=true boundary=4096"))
+            XCTAssertFalse(observed.contains("test.retired epoch=961 state=finished"))
+            host.stop()
+            let released = await host.finiteOwnerReleasedForAcceptance()
+            XCTAssertTrue(released)
+            let pcm = capture.snapshot()
+            XCTAssertEqual(pcm.frames, 4096)
+            XCTAssertEqual(pcm.pcm, reference.bytes.prefix(4096 * 8))
+            XCTAssertFalse(pcm.invalid)
+            XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+            let concreteClose = observed.contains(retiredPrefix + "closed")
+            print("G22_REPLACE_RETIRED stop=\(stop) frames=\(pcm.frames) bytes=\(pcm.pcm.count) requests=0 originalCleanup=true candidateClosed=\(concreteClose) released=\(released)")
+        }
+    }
+
     func testIntegratedVerifiedHandoffCleanupAndCancellation() throws {
         let original = makeWAV(sampleRate: 48_000, seconds: 0.25)
         let url = try XCTUnwrap(URL(string: "https://mock.local/g22-handoff-cleanup.wav"))

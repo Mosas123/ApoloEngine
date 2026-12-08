@@ -185,10 +185,17 @@ jobs:
           control_host = subprocess.check_output(["git","show",control_candidate+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
           assert control_host.split("/// libavcodec ->",1)[0] == refill_host.split("/// libavcodec ->",1)[0]
           print("G22_REFILL_CONTROL_SCOPE_PASS")
-          replace_delta = set(subprocess.check_output(["git","diff","--name-only",control_candidate,"HEAD"],text=True).splitlines())
+          replace_candidate = "293715beacac9e24db9cef77b6c1a92051dc1197"
+          subprocess.check_call(["git","merge-base","--is-ancestor",replace_candidate,"HEAD"])
+          replace_delta = set(subprocess.check_output(["git","diff","--name-only",control_candidate,replace_candidate],text=True).splitlines())
           assert replace_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, replace_delta
-          assert new_host.split("/// libavcodec ->",1)[0] == control_host.split("/// libavcodec ->",1)[0]
+          replace_host = subprocess.check_output(["git","show",replace_candidate+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
+          assert replace_host.split("/// libavcodec ->",1)[0] == control_host.split("/// libavcodec ->",1)[0]
           print("G22_PERSISTENT_REPLACE_SCOPE_PASS")
+          retirement_delta = set(subprocess.check_output(["git","diff","--name-only",replace_candidate,"HEAD"],text=True).splitlines())
+          assert retirement_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, retirement_delta
+          assert new_host.split("/// libavcodec ->",1)[0] == replace_host.split("/// libavcodec ->",1)[0]
+          print("G22_REPLACE_RETIREMENT_SCOPE_PASS")
           engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
           native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
           e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]
