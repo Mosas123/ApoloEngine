@@ -71,7 +71,12 @@ jobs:
           subprocess.check_call(["git","merge-base","--is-ancestor",windowed_head,"HEAD"])
           admission_head = "3047b63ae41b536dd6d034164879d7a9620abc8f"
           subprocess.check_call(["git","merge-base","--is-ancestor",admission_head,"HEAD"])
-          timing_delta = set(subprocess.check_output(["git","diff","--name-only",admission_head,"HEAD"],text=True).splitlines())
+          timing_head = "057989c33f39be5fecf7470d6e03004198d16658"
+          subprocess.check_call(["git","merge-base","--is-ancestor",timing_head,"HEAD"])
+          refill_delta = set(subprocess.check_output(["git","diff","--name-only",timing_head,"HEAD"],text=True).splitlines())
+          assert refill_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, refill_delta
+          print("G22_CLEAR_SUCCESSOR_INITIAL_REFILL_SCOPE_PASS")
+          timing_delta = set(subprocess.check_output(["git","diff","--name-only",admission_head,timing_head],text=True).splitlines())
           assert timing_delta == {".github/workflows/ci.yml","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, timing_delta
           print("G22_CLEAR_SUCCESSOR_TIMING_SCOPE_PASS")
           admission_delta = set(subprocess.check_output(["git","diff","--name-only",windowed_head,admission_head],text=True).splitlines())

@@ -622,6 +622,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private var lastPCMRouteWasExternal = false
     private var awaitingManualRouteRecovery = false
     private var requesting = false
+    #if DEBUG
+    private var traceInitialRefill = false
+    #endif
     private var started = false
     private var isLive = false
     private var wantsToPlay = false
@@ -1139,6 +1142,12 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         guard !requesting, !recoveredReplacementPending, decoder != nil || recoveredOwner != nil,
               finiteCancellation?.isCancelled != true else { return }
         requesting = true
+        #if DEBUG
+        traceInitialRefill = !started && !isLive && finiteCancellation != nil && recoveredOwner == nil
+        if traceInitialRefill {
+            diagnostics.emit("renderer.initialRefillRequested epoch=\(currentPlaybackEpoch)")
+        }
+        #endif
         renderer.requestMediaDataWhenReady(on: queue) { [weak self] in
             self?.provideMoreMedia()
         }
@@ -1173,10 +1182,22 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             return
         }
 
+        #if DEBUG
+        let traceRefill = traceInitialRefill
+        traceInitialRefill = false
+        if traceRefill {
+            diagnostics.emit("renderer.initialRefillReady epoch=\(currentPlaybackEpoch)")
+        }
+        #endif
         let buffer: CMSampleBuffer?
         let readStarted = DispatchTime.now().uptimeNanoseconds
         let beforeClock = synchronizer.currentTime().seconds
         let beforeAhead = max(0, timelineEnd - beforeClock)
+        #if DEBUG
+        if traceRefill {
+            diagnostics.emit("renderer.initialReadStarted epoch=\(currentPlaybackEpoch)")
+        }
+        #endif
         do {
             if let owner = recoveredOwner {
                 let snapshot = publicationSnapshot()
@@ -1186,6 +1207,11 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 buffer = try decoder?.readNextBuffer()
             }
         } catch {
+            #if DEBUG
+            if traceRefill {
+                diagnostics.emit("renderer.initialReadReturned epoch=\(currentPlaybackEpoch) outcome=error")
+            }
+            #endif
             if stopCancelledFiniteRead() { return }
             if recoveredSession {
                 failRecoveredRefill(Self.describe(error))
@@ -1204,6 +1230,11 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             return
         }
 
+        #if DEBUG
+        if traceRefill {
+            diagnostics.emit("renderer.initialReadReturned epoch=\(currentPlaybackEpoch) outcome=\(buffer == nil ? "eof" : "pcm")")
+        }
+        #endif
         if stopCancelledFiniteRead() { return }
         let readMs = AudioDiagnostics.elapsedMs(since: readStarted)
         if readMs >= 120, !isLive {
@@ -2074,6 +2105,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         let begin = measured ? DispatchTime.now().uptimeNanoseconds : 0
         isLive = false
         requesting = false
+        #if DEBUG
+        traceInitialRefill = false
+        #endif
         renderer.stopRequestingMediaData()
         renderer.flush()
         let flushed = measured ? DispatchTime.now().uptimeNanoseconds : 0

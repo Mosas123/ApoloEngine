@@ -962,7 +962,9 @@ final class HTTPStreamTests: XCTestCase {
         let timedPhases: Set<Substring> = [
             "probe.streamInfo", "probe.finiteCancelled", "renderer.finitePCMPrepared",
             "renderer.firstPCM", "renderer.decoderEOF", "renderer.finiteSuccessorOpening",
-            "renderer.finiteSuccessorCommitted", "renderer.finiteSuccessorFirstPCM"
+            "renderer.finiteSuccessorCommitted", "renderer.finiteSuccessorFirstPCM",
+            "renderer.initialRefillRequested", "renderer.initialRefillReady",
+            "renderer.initialReadStarted", "renderer.initialReadReturned"
         ]
         engine.setDiagnosticHandler { event in
             let observedAt = DispatchTime.now().uptimeNanoseconds
