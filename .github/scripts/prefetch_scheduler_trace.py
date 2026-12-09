@@ -234,6 +234,7 @@ def export_scheduler_windows(source, toc, output, schemas):
     summary = run.find("./info/summary")
     start_date = summary.findtext("start-date")
     end_date = summary.findtext("end-date")
+    recording_mode = summary.findtext("recording-mode", default="unknown")
     trace_start, trace_end = (
         int(datetime.fromisoformat(date).timestamp() * 1e9) for date in (start_date, end_date)
     )
@@ -242,7 +243,8 @@ def export_scheduler_windows(source, toc, output, schemas):
         if trace_start <= entry["signal_unix_ns"] <= entry["return_unix_ns"] <= trace_end
     ]
     print(f"G22_SCHEDULER_TRACE_COVERAGE completed_intervals={len(intervals)} "
-          f"fully_covered={len(covered)} slow_covered={sum(x['latency_ms'] > 1000 for x in covered)}", flush=True)
+          f"fully_covered={len(covered)} slow_covered={sum(x['latency_ms'] > 1000 for x in covered)} "
+          f"recording_mode={recording_mode!r} trace_span_ms={(trace_end - trace_start) / 1e6}", flush=True)
     run_number = run.attrib["number"]
     selected = []
     for interval in covered:
@@ -267,6 +269,7 @@ def export_scheduler_windows(source, toc, output, schemas):
         ]
     (output / "scheduler-windows.json").write_text(json.dumps({
         "trace_start_unix_ns": trace_start, "trace_end_unix_ns": trace_end,
+        "recording_mode": recording_mode,
         "intervals": intervals, "covered_intervals": covered, "windows": selected,
     }, indent=2) + "\n")
     return sum(bool(window["exported"]) for window in selected)
@@ -404,11 +407,16 @@ def main():
         log.seek(0)
         points_of_interest = "Points of Interest" in log.read()
 
-    record_seconds = 60
+    # The limit matches retention so the comparator's first interval can
+    # remain in the ring until the recorder finalizes naturally.
+    record_seconds = 20
+    trace_duration = f"{record_seconds}s"
     recorder = [
         "xcrun", "xctrace", "record", "--template", "System Trace",
-        "--all-processes", "--time-limit", f"{record_seconds}s", "--no-prompt", "--output", str(trace),
+        "--all-processes", "--time-limit", trace_duration, "--window", trace_duration,
+        "--no-prompt", "--output", str(trace),
     ]
+    print(f"G22_SCHEDULER_RECORD_REQUEST limit={trace_duration} window={trace_duration}", flush=True)
     if points_of_interest:
         recorder.extend(["--instrument", "Points of Interest"])
     test = [
