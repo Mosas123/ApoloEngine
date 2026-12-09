@@ -55,7 +55,12 @@ jobs:
           subprocess.check_call(["git","merge-base","--is-ancestor",scheduler_head,"HEAD"])
           retry_head = "f800b8a2dbc6f00abd0eea1dd1b315f5164a3baf"
           subprocess.check_call(["git","merge-base","--is-ancestor",retry_head,"HEAD"])
-          build_delta = set(subprocess.check_output(["git","diff","--name-only",retry_head,"HEAD"],text=True).splitlines())
+          capture_head = "c5fc262c9e2fc8c8d709088cdbe554c5c814961e"
+          subprocess.check_call(["git","merge-base","--is-ancestor",capture_head,"HEAD"])
+          export_delta = set(subprocess.check_output(["git","diff","--name-only",capture_head,"HEAD"],text=True).splitlines())
+          assert export_delta == {".github/scripts/prefetch_scheduler_trace.py",".github/workflows/ci.yml"}, export_delta
+          print("G22_SCHEDULER_EXPORT_RECOVERY_SCOPE_PASS")
+          build_delta = set(subprocess.check_output(["git","diff","--name-only",retry_head,capture_head],text=True).splitlines())
           assert build_delta == {".github/scripts/prefetch_scheduler_trace.py",".github/workflows/ci.yml"}, build_delta
           print("G22_SCHEDULER_BUILD_RECOVERY_SCOPE_PASS")
           boot_delta = set(subprocess.check_output(["git","diff","--name-only",scheduler_head,retry_head],text=True).splitlines())

@@ -43,6 +43,12 @@ def capture(recorder_args, test_args, output):
                     print(line, end="")
                     test_log.write(line)
                 test_status = test.wait()
+            # Let xctrace finish writing its document at the configured
+            # recording limit before falling back to an interrupt.
+            try:
+                recorder.wait(timeout=65)
+            except subprocess.TimeoutExpired:
+                pass
         finally:
             recorder_status = stop_recorder(recorder)
     print(recording_log.read_text(errors="replace"), flush=True)
@@ -50,31 +56,62 @@ def capture(recorder_args, test_args, output):
     return test_status
 
 
+def read_trace_index(source, toc, log):
+    try:
+        with log.open("wb") as output:
+            result = subprocess.run(
+                ["xcrun", "xctrace", "export", "--input", str(source), "--toc", "--output", str(toc)],
+                stdout=output, stderr=subprocess.STDOUT, timeout=90, check=False,
+            )
+        if result.returncode == 0 and toc.is_file():
+            root = ET.parse(toc).getroot()
+            return sorted({schema for node in root.iter() if (schema := node.get("schema"))})
+    except (subprocess.TimeoutExpired, ET.ParseError) as error:
+        print(f"G22_SCHEDULER_INDEX_ERROR source={source.name} error={error}", flush=True)
+    return []
+
+
+def has_scheduler_tables(schemas):
+    return any("thread-state" in schema or "context-switch" in schema or "schedul" in schema
+               for schema in schemas)
+
+
 def export_index(trace, output):
     if not trace.is_dir():
         return False
-    toc_path = output / "trace-toc.xml"
-    with (output / "export.log").open("wb") as log:
-        result = subprocess.run(
-            ["xcrun", "xctrace", "export", "--input", str(trace), "--toc", "--output", str(toc_path)],
-            stdout=log, stderr=subprocess.STDOUT, timeout=60, check=False,
-        )
-    if result.returncode != 0 or not toc_path.is_file():
-        return False
-    root = ET.parse(toc_path).getroot()
-    schemas = sorted({schema for node in root.iter() if (schema := node.get("schema"))})
-    print("G22_SCHEDULER_TRACE_SCHEMAS=" + ",".join(schemas), flush=True)
+    source = trace
+    schemas = read_trace_index(source, output / "trace-toc.xml", output / "export.log")
+    if not has_scheduler_tables(schemas):
+        raw_capture = next(trace.glob("*/Attachments/*.atrc"), None)
+        if raw_capture is not None:
+            source = raw_capture
+            schemas = read_trace_index(source, output / "raw-trace-toc.xml", output / "raw-export.log")
+            if not has_scheduler_tables(schemas):
+                recovered = output / "recovered.trace"
+                try:
+                    with (output / "raw-import.log").open("wb") as log:
+                        subprocess.run(
+                            ["xcrun", "xctrace", "import", "--template", "System Trace",
+                             "--input", str(raw_capture), "--output", str(recovered)],
+                            stdout=log, stderr=subprocess.STDOUT, timeout=120, check=False,
+                        )
+                except subprocess.TimeoutExpired:
+                    print("G22_SCHEDULER_RAW_IMPORT_TIMEOUT", flush=True)
+                if recovered.is_dir():
+                    source = recovered
+                    schemas = read_trace_index(source, output / "recovered-toc.xml", output / "recovered-export.log")
+    print(f"G22_SCHEDULER_TRACE_SOURCE={source.name} schemas=" + ",".join(schemas), flush=True)
     if "os-signpost" in schemas:
         signposts_path = output / "signposts.xml"
         with (output / "export-signposts.log").open("wb") as log:
             subprocess.run(
-                ["xcrun", "xctrace", "export", "--input", str(trace), "--output", str(signposts_path),
+                ["xcrun", "xctrace", "export", "--input", str(source), "--output", str(signposts_path),
                  "--xpath", '/trace-toc/run/data/table[@schema="os-signpost"]'],
                 stdout=log, stderr=subprocess.STDOUT, timeout=60, check=False,
             )
         found = signposts_path.is_file() and "PrefetchWake" in signposts_path.read_text(errors="replace")
         print(f"G22_SCHEDULER_SIGNPOSTS_FOUND={found}", flush=True)
-    return any("thread-state" in schema or "context-switch" in schema or "schedul" in schema for schema in schemas)
+    return has_scheduler_tables(schemas)
 
 
 def main():
