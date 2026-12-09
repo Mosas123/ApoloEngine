@@ -35,7 +35,12 @@ jobs:
           from pathlib import Path
           accepted_head = "ba63ceeaf6eed17853b8bd7337b18b990526222a"
           subprocess.check_call(["git","merge-base","--is-ancestor",accepted_head,"HEAD"])
-          trace_delta = set(subprocess.check_output(["git","diff","--name-only",accepted_head,"HEAD"],text=True).splitlines())
+          trace_head = "6590f5ab8a07734e699e6e37ac37800e85882663"
+          subprocess.check_call(["git","merge-base","--is-ancestor",trace_head,"HEAD"])
+          experiment = set(subprocess.check_output(["git","diff","--name-only",trace_head,"HEAD"],text=True).splitlines())
+          assert experiment == {".github/workflows/ci.yml","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, experiment
+          print("G22_PREFETCH_TRACE_COMPARISON_SCOPE_PASS")
+          trace_delta = set(subprocess.check_output(["git","diff","--name-only",accepted_head,trace_head],text=True).splitlines())
           assert trace_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, trace_delta
           print("G22_PREFETCH_WAKE_TRACE_SCOPE_PASS")
           base = "ce6d6c32a87435a9e0cfdf3ddddc84257685d86a"

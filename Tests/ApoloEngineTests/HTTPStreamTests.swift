@@ -1821,18 +1821,91 @@ final class HTTPStreamTests: XCTestCase {
         await exerciseIntegratedPrefetchCancellation(bounded: false)
     }
 
-    private func exerciseIntegratedPrefetchCancellation(bounded: Bool) async {
+    private enum PrefetchTraceMode: String, Sendable {
+        case full
+        case markers
+        case off
+    }
+
+    func testBoundedPrefetchWakeTraceComparison() async {
+        // Rotate the order so each mode runs first, second, and third once.
+        let orders: [[PrefetchTraceMode]] = [
+            [.full, .markers, .off],
+            [.markers, .off, .full],
+            [.off, .full, .markers],
+        ]
+        for (index, order) in orders.enumerated() {
+            let round = index + 1
+            await checkPrefetchDispatchGroupControl(round: round)
+            for mode in order {
+                let drained = await exerciseIntegratedPrefetchCancellation(
+                    bounded: true, mode: mode, round: round
+                )
+                guard drained else { return }
+            }
+        }
+    }
+
+    private func checkPrefetchDispatchGroupControl(round: Int) async {
         let gate = CancellationReadGate()
+        let group = DispatchGroup()
+        group.enter()
+        let reader = DispatchQueue(label: "g22.prefetch-group-control", qos: .userInitiated)
+        reader.async {
+            let deadline = DispatchTime.now() + 5
+            gate.trace("control.enter")
+            let result = group.wait(timeout: deadline)
+            gate.trace(result == .success ? "control.success" : "control.timeout")
+        }
+        let ready = await Self.awaitCancellationGate(seconds: 5, ready: { gate.hasPhase("control.enter") })
+        gate.trace("control.signal")
+        group.leave()
+        let finished = await Self.awaitCancellationGate(seconds: 8, ready: {
+            gate.hasPhase("control.success") || gate.hasPhase("control.timeout")
+        })
+        let success = gate.hasPhase("control.success")
+        let outcome = success ? "success" : (finished ? "timeout" : "missing")
+        let ms = gate.intervalMS(from: "control.signal", to: "control.\(outcome)")
+        print("G22_PREFETCH_GROUP_CONTROL round=\(round) ready=\(ready) outcome=\(outcome) signalToReturnMs=\(ms)")
+        XCTAssertTrue(ready && finished && success, "DispatchGroup control round \(round)")
+        if let ms = Double(ms) {
+            XCTAssertGreaterThanOrEqual(ms, 0, "DispatchGroup control round \(round)")
+            XCTAssertLessThanOrEqual(ms, 1000, "DispatchGroup control round \(round)")
+        }
+    }
+
+    @discardableResult
+    private func exerciseIntegratedPrefetchCancellation(
+        bounded: Bool, mode: PrefetchTraceMode = .full, round: Int? = nil
+    ) async -> Bool {
+        let gate = CancellationReadGate()
+        let label = "bounded=\(bounded) round=\(round.map { String($0) } ?? "regression") trace=\(mode.rawValue)"
         defer {
-            print("G22_PREFETCH_PHASE_TRACE bounded=\(bounded) " + gate.traceReport())
-            print("G22_PREFETCH_TIMING bounded=\(bounded) "
+            let outcome = gate.hasPhase("wake.waitSuccess") ? "success"
+                : (gate.hasPhase("wake.waitTimedOut") ? "timeout" : "missing")
+            if mode == .full { print("G22_PREFETCH_PHASE_TRACE \(label) " + gate.traceReport()) }
+            print("G22_PREFETCH_TIMING \(label) waitOutcome=\(outcome) "
                   + "signalMs=\(gate.intervalMS(from: "cancel.beforeSignal", to: "cancel.afterSignal")) "
                   + "signalToWaitReturnMs=\(gate.intervalMS(from: "cancel.beforeSignal", to: "prefetch.afterWait")) "
                   + "waitReturnToReadMs=\(gate.intervalMS(from: "prefetch.afterWait", to: "worker.readReturned"))")
         }
-        let token = FiniteReadCancellation(prefetchEnabled: true, boundedReceiveEnabled: bounded,
-                                           trace: { phase, ns in gate.trace(phase, ns: ns) })
-        let url = URL(string: "https://cancel.local/prefetch")!
+        let trace: (@Sendable (String, UInt64) -> Void)?
+        switch mode {
+        case .full:
+            trace = { phase, ns in gate.trace(phase, ns: ns) }
+        case .markers:
+            let markers: Set<String> = [
+                "prefetch.beforeWait", "prefetch.afterWait", "wake.waitEnter",
+                "wake.waitSuccess", "wake.waitTimedOut", "cancel.beforeSignal", "cancel.afterSignal",
+            ]
+            trace = { phase, ns in
+                if markers.contains(phase) { gate.trace(phase, ns: ns) }
+            }
+        case .off:
+            trace = nil
+        }
+        let token = FiniteReadCancellation(prefetchEnabled: true, boundedReceiveEnabled: bounded, trace: trace)
+        let url = URL(string: "https://cancel.local/prefetch?trial=\(UUID().uuidString)")!
         CancellationURLProtocol.install(gate, expectedURL: url)
         defer { token.cancel(); CancellationURLProtocol.remove(gate) }
         let stream = HTTPStream(url: url, headers: [:], configuration: makeCancellationConfiguration(), cancellation: token)
@@ -1843,36 +1916,54 @@ final class HTTPStreamTests: XCTestCase {
             let n = first.withUnsafeMutableBufferPointer { stream.read(into: $0.baseAddress!, count: $0.count) }
             gate.trace(n == (1 << 20) ? "prefetch.firstWindowExact" : "prefetch.firstWindowFailed")
             var next = [UInt8](repeating: 0xee, count: 4)
+            // With the token trace disabled, this and protocol.started are
+            // the last observable points before cancellation.
+            gate.trace("worker.beforeSpeculativeRead")
             let count = next.withUnsafeMutableBufferPointer { stream.read(into: $0.baseAddress!, count: $0.count) }
             let returned = DispatchTime.now().uptimeNanoseconds
             gate.trace("worker.readReturned", ns: returned)
             gate.record(count: count, bytes: next, error: stream.hasError, returned: returned)
         }
+        let readyPhase: String
+        if mode == .off {
+            readyPhase = "worker.beforeSpeculativeRead"
+        } else {
+            readyPhase = round != nil && bounded ? "wake.waitEnter" : "prefetch.beforeWait"
+        }
         guard await Self.awaitCancellationGate(seconds: 5, ready: {
-            gate.requests() == 1 && gate.traceReport().contains("prefetch.beforeWait=")
+            gate.requests() == 1 && gate.hasPhase(readyPhase)
         }) else {
             token.cancel()
-            _ = await Self.awaitCancellationGate(seconds: 5, ready: { gate.result() != nil })
-            XCTFail("Speculative waiter not registered"); return
+            let drained = await Self.awaitCancellationGate(seconds: 8, ready: { gate.result() != nil })
+            XCTFail("Speculative waiter not registered \(label)")
+            return drained
         }
         let command = DispatchTime.now().uptimeNanoseconds
         gate.trace("test.command", ns: command)
         token.cancel()
         let cancelReturned = DispatchTime.now().uptimeNanoseconds
         gate.trace("test.cancelReturned", ns: cancelReturned)
-        guard await Self.awaitCancellationGate(seconds: 5, ready: { gate.result() != nil }),
-              let result = gate.result() else { XCTFail("Speculative waiter not released"); return }
+        let observationWindow: Double = round == nil ? 5 : 8
+        guard await Self.awaitCancellationGate(seconds: observationWindow, ready: { gate.result() != nil }),
+              let result = gate.result() else {
+            XCTFail("Speculative waiter not released \(label)")
+            return false
+        }
         let ms = Double(result.returned - min(command, result.returned)) / 1e6
-        XCTAssertLessThanOrEqual(ms, 1000)
         let cancelMs = Double(cancelReturned - command) / 1e6
-        XCTAssertLessThanOrEqual(cancelMs, 1000)
-        XCTAssertGreaterThanOrEqual(result.returned, command)
-        XCTAssertEqual(result.count, 0)
-        XCTAssertEqual(result.bytes, [0xee, 0xee, 0xee, 0xee])
-        XCTAssertTrue(result.error)
-        XCTAssertEqual(gate.requests(), 1)
-        XCTAssertTrue(gate.traceReport().contains("prefetch.firstWindowExact="))
-        print("G22_PREFETCH_CANCEL readMs=\(ms) speculativeRequests=\(gate.requests()) bounded=\(bounded) cancelMs=\(cancelMs)")
+        print("G22_PREFETCH_CANCEL \(label) readyAt=\(readyPhase) readMs=\(ms) speculativeRequests=\(gate.requests()) cancelMs=\(cancelMs)")
+        XCTAssertLessThanOrEqual(ms, 1000, label)
+        XCTAssertLessThanOrEqual(cancelMs, 1000, label)
+        if round != nil, mode != .off {
+            XCTAssertTrue(gate.hasPhase("wake.waitSuccess"), "Expected group signal \(label)")
+        }
+        XCTAssertGreaterThanOrEqual(result.returned, command, label)
+        XCTAssertEqual(result.count, 0, label)
+        XCTAssertEqual(result.bytes, [0xee, 0xee, 0xee, 0xee], label)
+        XCTAssertTrue(result.error, label)
+        XCTAssertEqual(gate.requests(), 1, label)
+        XCTAssertTrue(gate.hasPhase("prefetch.firstWindowExact"), label)
+        return true
     }
 
     // Reuse #257/#258's 8 MiB+137 fixture and 12 MiB shared budget.
@@ -3202,6 +3293,12 @@ private final class CancellationReadGate: @unchecked Sendable {
         let snapshot = phases.sorted { $0.1 < $1.1 }
         lock.unlock()
         return snapshot.map { "\($0.0)=\($0.1)" }.joined(separator: " ")
+    }
+
+    func hasPhase(_ name: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return phases.contains { $0.0 == name }
     }
 
     func intervalMS(from start: String, to end: String) -> String {
