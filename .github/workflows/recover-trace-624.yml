@@ -1,0 +1,74 @@
+name: Recover Instruments trace 624
+
+on:
+  push:
+    branches: [lab/recover-trace-624]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  export:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - name: Select capture's Xcode version
+        uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: '26.6'
+
+      - name: Download capture from CI 624
+        uses: actions/download-artifact@v4
+        with:
+          name: prefetch-scheduler-trace
+          run-id: '48268992597'
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/source-trace
+
+      - name: Export scheduler tables
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_trace="$RUNNER_TEMP/source-trace"
+          output="$RUNNER_TEMP/recovered-trace"
+          mkdir -p "$output"
+          cp "$source_trace/scheduler-windows.json" "$output/"
+          xcodebuild -version
+          failed=0
+          for schema in thread-state context-switch; do
+            xpath="/trace-toc/run[@number=\"1\"]/data/table[@schema=\"$schema\"]"
+            xml="$RUNNER_TEMP/$schema.xml"
+            if xcrun xctrace export --input "$source_trace/prefetch.trace" \
+                --xpath "$xpath" --output "$xml" >"$output/$schema.log" 2>&1 \
+                && test -s "$xml"; then
+              gzip -c "$xml" > "$output/$schema.xml.gz"
+              python3 - "$xml" > "$output/$schema.rows" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          rows = 0
+          for _, element in ET.iterparse(sys.argv[1]):
+              if element.tag == "row":
+                  rows += 1
+              element.clear()
+          print(rows)
+          PY
+              rows="$(cat "$output/$schema.rows")"
+              echo "$schema exported $rows rows"
+              if [[ "$rows" == 0 ]]; then failed=1; fi
+            else
+              cat "$output/$schema.log"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+      - name: Upload recovered tables and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: recovered-trace-624
+          path: ${{ runner.temp }}/recovered-trace
+          if-no-files-found: warn
