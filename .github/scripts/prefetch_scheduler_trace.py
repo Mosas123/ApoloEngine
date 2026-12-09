@@ -1,5 +1,6 @@
-"""Record a bounded host System Trace around the focused iOS Simulator test."""
+"""Synchronize a host System Trace with the prefetch comparator in XCTest."""
 
+import ctypes
 from datetime import datetime
 import json
 import os
@@ -7,7 +8,9 @@ import pathlib
 import re
 import signal
 import subprocess
+from threading import Thread
 import time
+from uuid import uuid4
 import xml.etree.ElementTree as ET
 
 
@@ -26,36 +29,119 @@ def stop_recorder(proc):
     return proc.returncode
 
 
+class TraceNotification:
+    def __init__(self, name):
+        self.token = ctypes.c_int32()
+        self.lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        self.lib.notify_register_check.argtypes = (ctypes.c_char_p, ctypes.POINTER(ctypes.c_int32))
+        self.lib.notify_check.argtypes = (ctypes.c_int32, ctypes.POINTER(ctypes.c_int32))
+        self.lib.notify_cancel.argtypes = (ctypes.c_int32,)
+        for fn in (self.lib.notify_register_check, self.lib.notify_check, self.lib.notify_cancel):
+            fn.restype = ctypes.c_uint32
+        if self.lib.notify_register_check(name.encode(), ctypes.byref(self.token)):
+            raise RuntimeError("Unable to subscribe to Instruments recording-start notification")
+        self.posted()  # Darwin returns true on the initial read; discard it before launching xctrace.
+
+    def posted(self):
+        changed = ctypes.c_int32()
+        status = self.lib.notify_check(self.token, ctypes.byref(changed))
+        return status == 0 and bool(changed.value)
+
+    def close(self):
+        self.lib.notify_cancel(self.token)
+
+
+def find_gate_file(output, device_root, name):
+    shared = output / name
+    if shared.is_file():
+        return shared
+    for pattern in (
+        f"*/data/tmp/{name}",
+        f"*/data/Containers/Data/Application/*/tmp/{name}",
+        f"*/data/Containers/Data/PluginKitPlugin/*/tmp/{name}",
+    ):
+        candidate = next(device_root.glob(pattern), None)
+        if candidate is not None and candidate.is_file():
+            return candidate
+    return None
+
+
+def relay_test_log(test, path):
+    with path.open("w") as log:
+        for line in test.stdout:
+            print(line, end="", flush=True)
+            log.write(line)
+
+
 def capture(recorder_args, test_args, output):
+    gate_id = str(uuid4()).upper()
+    gate_name = f"apolo-scheduler-{gate_id}"
+    notification_name = f"org.apoloengine.scheduler.{gate_id}"
+    environment = os.environ.copy()
+    environment["TEST_RUNNER_APOLO_SCHEDULER_GATE_ID"] = gate_id
+    environment["TEST_RUNNER_APOLO_SCHEDULER_GATE_DIRECTORY"] = str(output)
+    device_root = pathlib.Path.home() / "Library/Developer/CoreSimulator/Devices"
     recording_log = output / "recording.log"
+    recorder = None
+    confirmation = False
+    recorder_status = None
+
     with recording_log.open("wb") as log:
-        recorder = subprocess.Popen(recorder_args, stdout=log, stderr=subprocess.STDOUT)
+        test = subprocess.Popen(test_args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, env=environment)
+        relay = Thread(target=relay_test_log, args=(test, output / "xcodebuild.log"))
+        relay.start()
+        notify = None
         try:
-            deadline = time.monotonic() + 12
-            while recorder.poll() is None and time.monotonic() < deadline:
-                text = recording_log.read_text(errors="replace").lower()
-                if "starting recording" in text:
-                    time.sleep(2)
-                    break
-                time.sleep(0.25)
-            print(f"G22_SCHEDULER_TEST_START recorder_active={recorder.poll() is None}", flush=True)
-            with (output / "xcodebuild.log").open("w") as test_log:
-                test = subprocess.Popen(test_args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-                for line in test.stdout:
-                    print(line, end="")
-                    test_log.write(line)
-                test_status = test.wait()
-            # Allow an already-finishing recording to save, then end the
-            # trace without adding a long idle period after the suite.
-            try:
-                recorder.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                pass
+            ready = None
+            while test.poll() is None and ready is None:
+                ready = find_gate_file(output, device_root, f"{gate_name}.ready")
+                if ready is None:
+                    time.sleep(0.25)
+            if ready is not None:
+                print(f"G22_SCHEDULER_GATE_READY shared={ready.parent == output}", flush=True)
+                try:
+                    notify = TraceNotification(notification_name)
+                    recorder = subprocess.Popen(
+                        [*recorder_args, "--notify-tracing-started", notification_name],
+                        stdout=log, stderr=subprocess.STDOUT,
+                    )
+                    deadline = time.monotonic() + 25
+                    while recorder.poll() is None and time.monotonic() < deadline:
+                        if notify.posted():
+                            confirmation = True
+                            break
+                        time.sleep(0.1)
+                except (OSError, RuntimeError) as error:
+                    print(f"G22_SCHEDULER_GATE_SETUP_ERROR {error}", flush=True)
+                finally:
+                    release = ready.with_suffix(".release")
+                    pending = release.with_suffix(".pending")
+                    pending.write_text("started" if confirmation else "unavailable")
+                    pending.replace(release)
+                    print(f"G22_SCHEDULER_GATE_RELEASED confirmed={confirmation}", flush=True)
+
+                if recorder is not None:
+                    finished = ready.with_suffix(".finished")
+                    while test.poll() is None and recorder.poll() is None and not finished.is_file():
+                        time.sleep(0.1)
+                    print(f"G22_SCHEDULER_GATE_FINISHED marker={finished.is_file()}", flush=True)
+                    recorder_status = stop_recorder(recorder)
+            else:
+                print("G22_SCHEDULER_GATE_MISSING", flush=True)
+            test_status = test.wait()
         finally:
-            recorder_status = stop_recorder(recorder)
+            if notify is not None:
+                notify.close()
+            if recorder is not None and recorder.poll() is None:
+                stop_recorder(recorder)
+            if test.poll() is None:
+                test.terminate()
+                test.wait()
+            relay.join()
     print(recording_log.read_text(errors="replace"), flush=True)
     print(f"G22_SCHEDULER_RECORDER_EXIT={recorder_status}", flush=True)
-    return test_status
+    return test_status, confirmation
 
 
 def read_trace_index(source, toc, log):
@@ -277,10 +363,17 @@ def main():
 
     recorder = [
         "xcrun", "xctrace", "record", "--template", "System Trace",
-        "--all-processes", "--time-limit", "360s", "--no-prompt", "--output", str(trace),
+        "--all-processes", "--time-limit", "60s", "--no-prompt", "--output", str(trace),
     ]
     if points_of_interest:
         recorder.extend(["--instrument", "Points of Interest"])
+    with (output / "recording-options.log").open("wb") as log:
+        try:
+            subprocess.run(["xcrun", "xctrace", "record", "--template", "System Trace",
+                            "--show-recording-options"], stdout=log, stderr=subprocess.STDOUT,
+                           check=False, timeout=20)
+        except subprocess.TimeoutExpired:
+            print("G22_SCHEDULER_RECORDING_OPTIONS_TIMEOUT", flush=True)
     test = [
         "xcodebuild", "test-without-building", *xcode,
         "-skip-testing:ApoloEngineTests/HTTPStreamTests/testBoundedPrefetchWakeTraceComparison",
@@ -289,12 +382,13 @@ def main():
         "-test-timeouts-enabled", "YES", "-default-test-execution-time-allowance", "120",
         "-maximum-test-execution-time-allowance", "300",
     ]
-    test_status = capture(recorder, test, output)
+    test_status, confirmed = capture(recorder, test, output)
     marker_count = sum("G22_SCHEDULER_EVENT " in line for line in (output / "xcodebuild.log").read_text().splitlines())
     sched_tables = export_index(trace, output)
-    print(f"G22_SCHEDULER_RESULT test_exit={test_status} marker_count={marker_count} scheduler_tables={sched_tables}")
+    print(f"G22_SCHEDULER_RESULT test_exit={test_status} marker_count={marker_count} "
+          f"scheduler_tables={sched_tables} start_confirmed={confirmed}")
     # Availability of the trace is reported independently of the XCTest gate.
-    return test_status or (0 if sched_tables and marker_count else 1)
+    return test_status or (0 if confirmed and sched_tables and marker_count else 1)
 
 
 if __name__ == "__main__":

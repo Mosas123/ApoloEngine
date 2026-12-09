@@ -1847,7 +1847,39 @@ final class HTTPStreamTests: XCTestCase {
     }
 
     func testBoundedPrefetchWakeSchedulerTrace() async {
+        let finished = await waitForSchedulerTrace()
+        defer { if let finished { try? Data().write(to: finished, options: .atomic) } }
         await exerciseBoundedPrefetchWakeTraceComparison(startingAt: 0, captureScheduler: true)
+    }
+
+    private func waitForSchedulerTrace() async -> URL? {
+        let environment = ProcessInfo.processInfo.environment
+        guard let id = environment["APOLO_SCHEDULER_GATE_ID"],
+              UUID(uuidString: id) != nil else { return nil }
+        let fileManager = FileManager.default
+        var directories = [fileManager.temporaryDirectory]
+        if let shared = environment["APOLO_SCHEDULER_GATE_DIRECTORY"] {
+            directories.insert(URL(fileURLWithPath: shared, isDirectory: true), at: 0)
+        }
+        let name = "apolo-scheduler-\(id)"
+        for directory in directories {
+            let ready = directory.appendingPathComponent("\(name).ready")
+            do {
+                try Data().write(to: ready, options: .atomic)
+            } catch {
+                continue
+            }
+            let release = directory.appendingPathComponent("\(name).release")
+            let released = await Self.awaitCancellationGate(seconds: 45, ready: {
+                FileManager.default.fileExists(atPath: release.path)
+            })
+            let status = try? String(contentsOf: release, encoding: .utf8)
+            XCTAssertTrue(released && status == "started", "System Trace did not confirm recording before comparator")
+            print("G22_SCHEDULER_GATE_RELEASED status=\(status ?? "missing")")
+            return directory.appendingPathComponent("\(name).finished")
+        }
+        XCTFail("Unable to write the System Trace readiness marker")
+        return nil
     }
 
     private func exerciseBoundedPrefetchWakeTraceComparison(
