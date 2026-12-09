@@ -1823,7 +1823,13 @@ final class HTTPStreamTests: XCTestCase {
 
     private func exerciseIntegratedPrefetchCancellation(bounded: Bool) async {
         let gate = CancellationReadGate()
-        defer { print("G22_PREFETCH_PHASE_TRACE bounded=\(bounded) " + gate.traceReport()) }
+        defer {
+            print("G22_PREFETCH_PHASE_TRACE bounded=\(bounded) " + gate.traceReport())
+            print("G22_PREFETCH_TIMING bounded=\(bounded) "
+                  + "signalMs=\(gate.intervalMS(from: "cancel.beforeSignal", to: "cancel.afterSignal")) "
+                  + "signalToWaitReturnMs=\(gate.intervalMS(from: "cancel.beforeSignal", to: "prefetch.afterWait")) "
+                  + "waitReturnToReadMs=\(gate.intervalMS(from: "prefetch.afterWait", to: "worker.readReturned"))")
+        }
         let token = FiniteReadCancellation(prefetchEnabled: true, boundedReceiveEnabled: bounded,
                                            trace: { phase, ns in gate.trace(phase, ns: ns) })
         let url = URL(string: "https://cancel.local/prefetch")!
@@ -3196,6 +3202,14 @@ private final class CancellationReadGate: @unchecked Sendable {
         let snapshot = phases.sorted { $0.1 < $1.1 }
         lock.unlock()
         return snapshot.map { "\($0.0)=\($0.1)" }.joined(separator: " ")
+    }
+
+    func intervalMS(from start: String, to end: String) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let from = phases.first(where: { $0.0 == start })?.1,
+              let through = phases.first(where: { $0.0 == end })?.1 else { return "missing" }
+        return String((Double(through) - Double(from)) / 1e6)
     }
 
     func requestStarted() {

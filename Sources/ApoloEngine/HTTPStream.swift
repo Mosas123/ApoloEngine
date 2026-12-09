@@ -427,7 +427,8 @@ final class HTTPStream: @unchecked Sendable {
     private func makeRangeFetch(start: Int64, end: Int64, speculative: Bool)
         -> (URLSessionDataTask, FetchResult, DispatchSemaphore) {
         let result = FetchResult(start: start, end: end, speculative: speculative, budget: spoolBudget,
-                                 boundedSpeculative: boundedDelegate != nil && speculative)
+                                 boundedSpeculative: boundedDelegate != nil && speculative,
+                                 cancellation: cancellation)
         let request = rangeRequest(from: start, through: end)
         if let boundedDelegate {
             let task = session.dataTask(with: request)
@@ -455,7 +456,7 @@ final class HTTPStream: @unchecked Sendable {
         let (task, result, waiter) = makeRangeFetch(start: start, end: start + length - 1, speculative: true)
         let started: Bool
         if let wake = result.speculativeWake {
-            started = cancellation.start(task, wake: { wake.signal() })
+            started = cancellation.start(task, wake: { wake.signal(source: "cancel") })
         } else {
             started = cancellation.start(task, waiter: waiter)
         }
@@ -713,22 +714,35 @@ private final class B06SpeculativeWake: @unchecked Sendable {
     private let group = DispatchGroup()
     private let lock = NSLock()
     private var signalled = false
+    private weak var cancellation: FiniteReadCancellation?
 
-    init() { group.enter() }
+    init(cancellation: FiniteReadCancellation?) {
+        self.cancellation = cancellation
+        group.enter()
+    }
 
     // Balance the enter even when a never-started task is discarded.
-    deinit { signal() }
+    deinit { signal(source: "deinit") }
 
-    func signal() {
+    func signal(source: String) {
         lock.lock()
-        guard !signalled else { lock.unlock(); return }
+        let first = !signalled
         signalled = true
         lock.unlock()
+        guard first else {
+            cancellation?.tracePhase("wake.\(source).alreadySignalled")
+            return
+        }
+        cancellation?.tracePhase("wake.\(source).beforeLeave")
         group.leave()
+        cancellation?.tracePhase("wake.\(source).afterLeave")
     }
 
     func wait(timeout: DispatchTime) -> DispatchTimeoutResult {
-        group.wait(timeout: timeout)
+        cancellation?.tracePhase("wake.waitEnter")
+        let result = group.wait(timeout: timeout)
+        cancellation?.tracePhase(result == .success ? "wake.waitSuccess" : "wake.waitTimedOut")
+        return result
     }
 }
 
@@ -752,9 +766,10 @@ private final class FetchResult: @unchecked Sendable {
     private var limit = 0
     private var accepted = 0
 
-    init(start: Int64, end: Int64, speculative: Bool, budget: B06SpoolBudget, boundedSpeculative: Bool) {
+    init(start: Int64, end: Int64, speculative: Bool, budget: B06SpoolBudget,
+         boundedSpeculative: Bool, cancellation: FiniteReadCancellation?) {
         self.start = start; self.end = end; self.speculative = speculative; self.budget = budget
-        speculativeWake = boundedSpeculative ? B06SpeculativeWake() : nil
+        speculativeWake = boundedSpeculative ? B06SpeculativeWake(cancellation: cancellation) : nil
     }
 
     // Completion handler for the unchanged, non-opt-in path.
@@ -766,7 +781,7 @@ private final class FetchResult: @unchecked Sendable {
         self.error = error ?? (data == nil ? URLError(.badServerResponse) : nil)
         completed = true
         lock.unlock()
-        speculativeWake?.signal()
+        speculativeWake?.signal(source: "result")
         done.signal()
     }
 
@@ -843,7 +858,7 @@ private final class FetchResult: @unchecked Sendable {
         if rejected { self.error = self.error ?? URLError(.badServerResponse) }
         if self.error != nil { body = Data(); spool = nil }
         lock.unlock()
-        speculativeWake?.signal()
+        speculativeWake?.signal(source: "result")
         done.signal()
     }
 
