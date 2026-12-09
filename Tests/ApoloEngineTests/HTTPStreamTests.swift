@@ -1828,11 +1828,14 @@ final class HTTPStreamTests: XCTestCase {
     }
 
     func testBoundedPrefetchWakeTraceComparison() async {
-        // Rotate the order so each mode runs first, second, and third once.
+        // Use every order so each mode runs twice in every position.
         let orders: [[PrefetchTraceMode]] = [
             [.full, .markers, .off],
             [.markers, .off, .full],
             [.off, .full, .markers],
+            [.off, .markers, .full],
+            [.markers, .full, .off],
+            [.full, .off, .markers],
         ]
         for (index, order) in orders.enumerated() {
             let round = index + 1
@@ -1881,13 +1884,21 @@ final class HTTPStreamTests: XCTestCase {
         let gate = CancellationReadGate()
         let label = "bounded=\(bounded) round=\(round.map { String($0) } ?? "regression") trace=\(mode.rawValue)"
         defer {
-            let outcome = gate.hasPhase("wake.waitSuccess") ? "success"
-                : (gate.hasPhase("wake.waitTimedOut") ? "timeout" : "missing")
+            let success = round == nil ? "wake.waitSuccess" : "probe.success"
+            let timeout = round == nil ? "wake.waitTimedOut" : "probe.timeout"
+            let outcome = gate.hasPhase(success) ? "success" : (gate.hasPhase(timeout) ? "timeout" : "missing")
             if mode == .full { print("G22_PREFETCH_PHASE_TRACE \(label) " + gate.traceReport()) }
             print("G22_PREFETCH_TIMING \(label) waitOutcome=\(outcome) "
                   + "signalMs=\(gate.intervalMS(from: "cancel.beforeSignal", to: "cancel.afterSignal")) "
                   + "signalToWaitReturnMs=\(gate.intervalMS(from: "cancel.beforeSignal", to: "prefetch.afterWait")) "
                   + "waitReturnToReadMs=\(gate.intervalMS(from: "prefetch.afterWait", to: "worker.readReturned"))")
+            if round != nil {
+                let returnedPhase = outcome == "success" ? success : timeout
+                print("G22_PREFETCH_COMMON_PROBE \(label) outcome=\(outcome) "
+                      + "enterToCommandMs=\(gate.intervalMS(from: "probe.enter", to: "test.command")) "
+                      + "leaveToWaitReturnMs=\(gate.intervalMS(from: "probe.signal", to: returnedPhase)) "
+                      + "waitReturnToReadMs=\(gate.intervalMS(from: returnedPhase, to: "worker.readReturned"))")
+            }
         }
         let trace: (@Sendable (String, UInt64) -> Void)?
         switch mode {
@@ -1904,7 +1915,15 @@ final class HTTPStreamTests: XCTestCase {
         case .off:
             trace = nil
         }
-        let token = FiniteReadCancellation(prefetchEnabled: true, boundedReceiveEnabled: bounded, trace: trace)
+        let token: FiniteReadCancellation
+        if round != nil {
+            token = FiniteReadCancellation(
+                prefetchEnabled: true, boundedReceiveEnabled: bounded, trace: trace,
+                speculativeWaitProbe: { phase, ns in gate.trace(phase, ns: ns) }
+            )
+        } else {
+            token = FiniteReadCancellation(prefetchEnabled: true, boundedReceiveEnabled: bounded, trace: trace)
+        }
         let url = URL(string: "https://cancel.local/prefetch?trial=\(UUID().uuidString)")!
         CancellationURLProtocol.install(gate, expectedURL: url)
         defer { token.cancel(); CancellationURLProtocol.remove(gate) }
@@ -1916,20 +1935,13 @@ final class HTTPStreamTests: XCTestCase {
             let n = first.withUnsafeMutableBufferPointer { stream.read(into: $0.baseAddress!, count: $0.count) }
             gate.trace(n == (1 << 20) ? "prefetch.firstWindowExact" : "prefetch.firstWindowFailed")
             var next = [UInt8](repeating: 0xee, count: 4)
-            // With the token trace disabled, this and protocol.started are
-            // the last observable points before cancellation.
-            gate.trace("worker.beforeSpeculativeRead")
             let count = next.withUnsafeMutableBufferPointer { stream.read(into: $0.baseAddress!, count: $0.count) }
             let returned = DispatchTime.now().uptimeNanoseconds
             gate.trace("worker.readReturned", ns: returned)
             gate.record(count: count, bytes: next, error: stream.hasError, returned: returned)
         }
-        let readyPhase: String
-        if mode == .off {
-            readyPhase = "worker.beforeSpeculativeRead"
-        } else {
-            readyPhase = round != nil && bounded ? "wake.waitEnter" : "prefetch.beforeWait"
-        }
+        // The probe marks the same call site even with phase tracing disabled.
+        let readyPhase = round == nil ? "prefetch.beforeWait" : "probe.enter"
         guard await Self.awaitCancellationGate(seconds: 5, ready: {
             gate.requests() == 1 && gate.hasPhase(readyPhase)
         }) else {
@@ -1954,8 +1966,11 @@ final class HTTPStreamTests: XCTestCase {
         print("G22_PREFETCH_CANCEL \(label) readyAt=\(readyPhase) readMs=\(ms) speculativeRequests=\(gate.requests()) cancelMs=\(cancelMs)")
         XCTAssertLessThanOrEqual(ms, 1000, label)
         XCTAssertLessThanOrEqual(cancelMs, 1000, label)
-        if round != nil, mode != .off {
-            XCTAssertTrue(gate.hasPhase("wake.waitSuccess"), "Expected group signal \(label)")
+        if round != nil {
+            XCTAssertTrue(gate.hasPhase("probe.signal"), "Cancellation did not signal the group \(label)")
+            XCTAssertTrue(gate.hasPhase("probe.success"), "Expected group signal \(label)")
+            let wakeMs = try? XCTUnwrap(Double(gate.intervalMS(from: "probe.signal", to: "probe.success")), label)
+            if let wakeMs { XCTAssertGreaterThanOrEqual(wakeMs, 0, label) }
         }
         XCTAssertGreaterThanOrEqual(result.returned, command, label)
         XCTAssertEqual(result.count, 0, label)

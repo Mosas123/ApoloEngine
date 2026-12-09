@@ -620,6 +620,19 @@ final class FiniteReadCancellation: @unchecked Sendable {
     private var active: (task: URLSessionDataTask, wake: @Sendable () -> Void)?
     private let trace: (@Sendable (String, UInt64) -> Void)?
 
+    #if DEBUG
+    // Configured before publishing the token to either worker. The common
+    // probe is independent of the optional diagnostic phase trace.
+    private(set) var speculativeWaitProbe: (@Sendable (String, UInt64) -> Void)?
+
+    convenience init(prefetchEnabled: Bool, boundedReceiveEnabled: Bool,
+                     trace: (@Sendable (String, UInt64) -> Void)?,
+                     speculativeWaitProbe: @escaping @Sendable (String, UInt64) -> Void) {
+        self.init(prefetchEnabled: prefetchEnabled, boundedReceiveEnabled: boundedReceiveEnabled, trace: trace)
+        self.speculativeWaitProbe = speculativeWaitProbe
+    }
+    #endif
+
     // Optional numeric phase observer for the focused cancellation regression.
     // No observer is invoked while the token or stream lock is held.
     let prefetchEnabled: Bool
@@ -734,13 +747,26 @@ private final class B06SpeculativeWake: @unchecked Sendable {
             return
         }
         cancellation?.tracePhase("wake.\(source).beforeLeave")
+        #if DEBUG
+        if source == "cancel" {
+            cancellation?.speculativeWaitProbe?("probe.signal", DispatchTime.now().uptimeNanoseconds)
+        }
+        #endif
         group.leave()
         cancellation?.tracePhase("wake.\(source).afterLeave")
     }
 
     func wait(timeout: DispatchTime) -> DispatchTimeoutResult {
         cancellation?.tracePhase("wake.waitEnter")
+        #if DEBUG
+        cancellation?.speculativeWaitProbe?("probe.enter", DispatchTime.now().uptimeNanoseconds)
+        #endif
         let result = group.wait(timeout: timeout)
+        #if DEBUG
+        cancellation?.speculativeWaitProbe?(
+            result == .success ? "probe.success" : "probe.timeout", DispatchTime.now().uptimeNanoseconds
+        )
+        #endif
         cancellation?.tracePhase(result == .success ? "wake.waitSuccess" : "wake.waitTimedOut")
         return result
     }

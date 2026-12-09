@@ -37,7 +37,12 @@ jobs:
           subprocess.check_call(["git","merge-base","--is-ancestor",accepted_head,"HEAD"])
           trace_head = "6590f5ab8a07734e699e6e37ac37800e85882663"
           subprocess.check_call(["git","merge-base","--is-ancestor",trace_head,"HEAD"])
-          experiment = set(subprocess.check_output(["git","diff","--name-only",trace_head,"HEAD"],text=True).splitlines())
+          comparison_head = "28b33bfce03eb29fbedf7462b7441fa9eaf07aa7"
+          subprocess.check_call(["git","merge-base","--is-ancestor",comparison_head,"HEAD"])
+          probe_delta = set(subprocess.check_output(["git","diff","--name-only",comparison_head,"HEAD"],text=True).splitlines())
+          assert probe_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, probe_delta
+          print("G22_PREFETCH_COMMON_PROBE_SCOPE_PASS")
+          experiment = set(subprocess.check_output(["git","diff","--name-only",trace_head,comparison_head],text=True).splitlines())
           assert experiment == {".github/workflows/ci.yml","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, experiment
           print("G22_PREFETCH_TRACE_COMPARISON_SCOPE_PASS")
           trace_delta = set(subprocess.check_output(["git","diff","--name-only",accepted_head,trace_head],text=True).splitlines())
@@ -314,6 +319,7 @@ jobs:
         run: |
           set -o pipefail
           xcodebuild test \
+            -configuration Debug \
             -scheme ApoloEngine \
             -destination "platform=iOS Simulator,name=${{ steps.sim.outputs.name }}" \
             -derivedDataPath .build/DerivedData \
