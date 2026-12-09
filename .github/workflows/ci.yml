@@ -77,7 +77,12 @@ jobs:
           subprocess.check_call(["git","merge-base","--is-ancestor",initial_refill_head,"HEAD"])
           paired_wake_head = "6a657ba9edcf3413f4636ba3eef0e97e355a72f0"
           subprocess.check_call(["git","merge-base","--is-ancestor",paired_wake_head,"HEAD"])
-          demand_wake_delta = set(subprocess.check_output(["git","diff","--name-only",paired_wake_head,"HEAD"],text=True).splitlines())
+          demand_wake_head = "3a555154de9bd945692a3331fc326f0b8f8f062d"
+          subprocess.check_call(["git","merge-base","--is-ancestor",demand_wake_head,"HEAD"])
+          heartbeat_delta = set(subprocess.check_output(["git","diff","--name-only",demand_wake_head,"HEAD"],text=True).splitlines())
+          assert heartbeat_delta == {".github/workflows/ci.yml","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, heartbeat_delta
+          print("G22_CLEAR_SUCCESSOR_HEARTBEAT_SCOPE_PASS")
+          demand_wake_delta = set(subprocess.check_output(["git","diff","--name-only",paired_wake_head,demand_wake_head],text=True).splitlines())
           assert demand_wake_delta == {".github/workflows/ci.yml",".github/scripts/prefetch_scheduler_trace.py","Sources/ApoloEngine/ApoloEngine.swift","Sources/ApoloEngine/HTTPStream.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, demand_wake_delta
           print("G22_CLEAR_SUCCESSOR_DEMAND_WAKE_SCOPE_PASS")
           wake_delta = set(subprocess.check_output(["git","diff","--name-only",initial_refill_head,paired_wake_head],text=True).splitlines())
@@ -425,20 +430,61 @@ jobs:
                                     -parallel-testing-enabled NO -test-iterations 6 -test-repetition-relaunch-enabled YES) ;;
             *) exit 1 ;;
           esac
-          xcodebuild test \
-            "${selection[@]}" \
-            -configuration Debug \
-            -scheme ApoloEngine \
-            -destination "platform=iOS Simulator,name=${{ steps.sim.outputs.name }}" \
-            -derivedDataPath .build/DerivedData \
-            -clonedSourcePackagesDirPath "$RUNNER_TEMP/a2-full-packages" \
-            -disableAutomaticPackageResolution \
-            ARCHS=arm64 \
-            ONLY_ACTIVE_ARCH=YES \
-            CODE_SIGNING_ALLOWED=NO \
-            -test-timeouts-enabled YES \
-            -default-test-execution-time-allowance 120 \
-            -maximum-test-execution-time-allowance 300
+          run_tests() {
+            xcodebuild test \
+              "${selection[@]}" \
+              -configuration Debug \
+              -scheme ApoloEngine \
+              -destination "platform=iOS Simulator,name=${{ steps.sim.outputs.name }}" \
+              -derivedDataPath .build/DerivedData \
+              -clonedSourcePackagesDirPath "$RUNNER_TEMP/a2-full-packages" \
+              -disableAutomaticPackageResolution \
+              ARCHS=arm64 \
+              ONLY_ACTIVE_ARCH=YES \
+              CODE_SIGNING_ALLOWED=NO \
+              -test-timeouts-enabled YES \
+              -default-test-execution-time-allowance 120 \
+              -maximum-test-execution-time-allowance 300
+          }
+          if [[ "$APOLO_COHORT" != clear-queue ]]; then
+            run_tests
+            exit
+          fi
+          evidence="$RUNNER_TEMP/clear-queue-heartbeats"
+          mkdir -p "$evidence"
+          cat > "$evidence/observer.swift" <<'SWIFT'
+          import Darwin
+          import Dispatch
+          import Foundation
+
+          while true {
+              print(DispatchTime.now().uptimeNanoseconds)
+              fflush(stdout)
+              Thread.sleep(forTimeInterval: 0.01)
+          }
+          SWIFT
+          xcrun swiftc -swift-version 5 "$evidence/observer.swift" -o "$RUNNER_TEMP/clear-queue-observer"
+          "$RUNNER_TEMP/clear-queue-observer" > "$evidence/observer-ns.txt" &
+          observer=$!
+          trap 'kill "$observer" 2>/dev/null || true; wait "$observer" 2>/dev/null || true' EXIT
+          for attempt in {1..50}; do
+            if test -s "$evidence/observer-ns.txt"; then break; fi
+            sleep 0.1
+          done
+          test -s "$evidence/observer-ns.txt"
+          run_tests 2>&1 | awk -v path="$evidence/xctest-markers.txt" '
+            { print; fflush() }
+            /G22_CLEAR_(HEARTBEAT|SUCCESSOR|CANCEL|WAKE_TRIAL)/ { print > path; fflush(path) }
+          '
+
+      - name: Preserve Clear Queue heartbeat evidence
+        if: always() && matrix.cohort == 'clear-queue'
+        uses: actions/upload-artifact@v4
+        with:
+          name: clear-queue-heartbeats
+          path: ${{ runner.temp }}/clear-queue-heartbeats
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Capture the scheduler trace
         if: matrix.cohort == 'scheduler-trace'

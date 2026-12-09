@@ -975,6 +975,28 @@ final class HTTPStreamTests: XCTestCase {
     private func runFiniteSuccessorClearQueue(useDemandGroup: Bool, pairPosition: Int? = nil) async throws {
         let mechanism = useDemandGroup ? "group" : "semaphore"
         print("G22_CLEAR_WAKE_TRIAL mode=\(mechanism) position=\(pairPosition ?? 0)")
+        if pairPosition != nil {
+            let heartbeat = ClearQueueHeartbeat()
+            let timer = DispatchSource.makeTimerSource(
+                queue: DispatchQueue(label: "g22.clear-queue-heartbeat", qos: .userInitiated)
+            )
+            timer.setEventHandler { heartbeat.record() }
+            timer.schedule(deadline: .now(), repeating: .milliseconds(10), leeway: .milliseconds(1))
+            timer.resume()
+            defer {
+                timer.cancel()
+                let samples = heartbeat.snapshot().map { String($0) }.joined(separator: ",")
+                print("G22_CLEAR_HEARTBEAT pid=\(ProcessInfo.processInfo.processIdentifier) mode=\(mechanism) position=\(pairPosition ?? 0) samples=\(samples)")
+            }
+            try await runFiniteSuccessorClearQueueTrial(useDemandGroup: useDemandGroup, pairPosition: pairPosition)
+        } else {
+            try await runFiniteSuccessorClearQueueTrial(useDemandGroup: useDemandGroup, pairPosition: nil)
+        }
+    }
+
+    @MainActor
+    private func runFiniteSuccessorClearQueueTrial(useDemandGroup: Bool, pairPosition: Int?) async throws {
+        let mechanism = useDemandGroup ? "group" : "semaphore"
         let gate = CancellationReadGate(recordsRangePhase: true)
         let events = DiagnosticEvents()
         let blocked = URL(string: "https://cancel.local/blocked?clear=\(UUID().uuidString)")!
@@ -3488,6 +3510,23 @@ private final class CancellationURLProtocol: URLProtocol {
     }
 
     override func stopLoading() {}
+}
+
+private final class ClearQueueHeartbeat: @unchecked Sendable {
+    private let lock = NSLock()
+    private var timestamps: [UInt64] = []
+
+    func record() {
+        lock.lock()
+        timestamps.append(DispatchTime.now().uptimeNanoseconds)
+        lock.unlock()
+    }
+
+    func snapshot() -> [UInt64] {
+        lock.lock()
+        defer { lock.unlock() }
+        return timestamps
+    }
 }
 
 private final class CancellationWakeControl: @unchecked Sendable {
