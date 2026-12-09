@@ -85,8 +85,6 @@ def main():
     devices = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
     udid = next(device["udid"] for runtime in devices["devices"].values() for device in runtime
                 if device["name"] == os.environ["APOLO_SIMULATOR_NAME"] and device["isAvailable"])
-    subprocess.run(["xcrun", "simctl", "bootstatus", udid, "-b"], check=True, timeout=120)
-
     xcode = [
         "-configuration", "Debug", "-scheme", "ApoloEngine",
         "-destination", f"platform=iOS Simulator,id={udid}",
@@ -95,7 +93,21 @@ def main():
         "-disableAutomaticPackageResolution", "ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES",
         "CODE_SIGNING_ALLOWED=NO", "-parallel-testing-enabled", "NO",
     ]
-    subprocess.run(["xcodebuild", "build-for-testing", *xcode], check=True)
+    boot_log = output / "simulator-boot.log"
+    with boot_log.open("wb") as log:
+        boot = subprocess.Popen(
+            ["xcrun", "simctl", "bootstatus", udid, "-b"], stdout=log, stderr=subprocess.STDOUT
+        )
+        try:
+            subprocess.run(["xcodebuild", "build-for-testing", *xcode], check=True, timeout=240)
+            boot_status = boot.wait(timeout=360)
+        finally:
+            if boot.poll() is None:
+                boot.kill()
+                boot.wait()
+    print(boot_log.read_text(errors="replace").splitlines()[-15:], flush=True)
+    if boot_status != 0:
+        raise SystemExit(f"Simulator bootstatus failed: {boot_status}")
     with (output / "templates.log").open("wb") as log:
         subprocess.run(["xcrun", "xctrace", "list", "templates"], stdout=log, stderr=subprocess.STDOUT, check=False)
 

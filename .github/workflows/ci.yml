@@ -51,7 +51,12 @@ jobs:
           subprocess.check_call(["git","merge-base","--is-ancestor",paired_head,"HEAD"])
           primitive_head = "7d2d12c9b15c99c7a929c3884d938aa6d618aa18"
           subprocess.check_call(["git","merge-base","--is-ancestor",primitive_head,"HEAD"])
-          scheduler_delta = set(subprocess.check_output(["git","diff","--name-only",primitive_head,"HEAD"],text=True).splitlines())
+          scheduler_head = "e365581ce94ee8cec9285d9ecbf43a90dda9cac8"
+          subprocess.check_call(["git","merge-base","--is-ancestor",scheduler_head,"HEAD"])
+          boot_delta = set(subprocess.check_output(["git","diff","--name-only",scheduler_head,"HEAD"],text=True).splitlines())
+          assert boot_delta == {".github/scripts/prefetch_scheduler_trace.py",".github/workflows/ci.yml"}, boot_delta
+          print("G22_SCHEDULER_BOOT_RECOVERY_SCOPE_PASS")
+          scheduler_delta = set(subprocess.check_output(["git","diff","--name-only",primitive_head,scheduler_head],text=True).splitlines())
           assert scheduler_delta == {".github/workflows/ci.yml",".github/scripts/prefetch_scheduler_trace.py","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, scheduler_delta
           print("G22_PREFETCH_SCHEDULER_TRACE_SCOPE_PASS")
           http_pair_delta = set(subprocess.check_output(["git","diff","--name-only",paired_head,primitive_head],text=True).splitlines())
