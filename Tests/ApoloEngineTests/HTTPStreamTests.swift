@@ -1,5 +1,7 @@
 import CoreMedia
 import CryptoKit
+import Darwin
+import os
 import AetherLibavformat
 import Foundation
 import XCTest
@@ -1844,7 +1846,13 @@ final class HTTPStreamTests: XCTestCase {
         await exerciseBoundedPrefetchWakeTraceComparison(startingAt: 2)
     }
 
-    private func exerciseBoundedPrefetchWakeTraceComparison(startingAt start: Int) async {
+    func testBoundedPrefetchWakeSchedulerTrace() async {
+        await exerciseBoundedPrefetchWakeTraceComparison(startingAt: 0, captureScheduler: true)
+    }
+
+    private func exerciseBoundedPrefetchWakeTraceComparison(
+        startingAt start: Int, captureScheduler: Bool = false
+    ) async {
         // Use every order so each mode runs twice in every position.
         let orders: [[PrefetchTraceMode]] = [
             [.full, .markers, .off],
@@ -1866,7 +1874,8 @@ final class HTTPStreamTests: XCTestCase {
                     ? [.group, .semaphore] : [.semaphore, .group]
                 for primitive in primitives {
                     let drained = await exerciseIntegratedPrefetchCancellation(
-                        bounded: true, mode: mode, round: round, primitive: primitive
+                        bounded: true, mode: mode, round: round, primitive: primitive,
+                        captureScheduler: captureScheduler
                     )
                     guard drained else { return }
                 }
@@ -1946,10 +1955,12 @@ final class HTTPStreamTests: XCTestCase {
     @discardableResult
     private func exerciseIntegratedPrefetchCancellation(
         bounded: Bool, mode: PrefetchTraceMode = .full, round: Int? = nil,
-        primitive: PrefetchWakePrimitive = .group
+        primitive: PrefetchWakePrimitive = .group, captureScheduler: Bool = false
     ) async -> Bool {
-        let gate = CancellationReadGate()
         let label = "bounded=\(bounded) round=\(round.map { String($0) } ?? "regression") trace=\(mode.rawValue) primitive=\(primitive.rawValue)"
+        let marker = captureScheduler ? PrefetchSchedulerMarker(trial: label) : nil
+        let gate = CancellationReadGate(scheduler: marker)
+        defer { marker?.report() }
         let readyPhase = round == nil ? "prefetch.beforeWait" : "probe.enter.\(primitive.rawValue)"
         defer {
             // One immutable snapshot drives the outcome and every interval.
@@ -3371,16 +3382,57 @@ private final class CancellationWakeControl: @unchecked Sendable {
     }
 }
 
+// Only the scheduler-trace test installs this recorder. The text fallback
+// and signposts identify the same process, thread, trial and monotonic mark.
+private final class PrefetchSchedulerMarker: @unchecked Sendable {
+    private let trial: String
+    private let log = OSLog(subsystem: "org.apoloengine.tests", category: .pointsOfInterest)
+    private let lock = NSLock()
+    private var events: [(phase: String, tid: UInt64, ns: UInt64)] = []
+
+    init(trial: String) {
+        self.trial = trial
+    }
+
+    func record(_ phase: String, ns: UInt64) {
+        guard phase.hasPrefix("probe.") || phase == "worker.readReturned" || phase == "test.cancelReturned" else {
+            return
+        }
+        var tid: UInt64 = 0
+        pthread_threadid_np(nil, &tid)
+        os_signpost(.event, log: log, name: "PrefetchWake",
+                    "%{public}@ phase=%{public}@ tid=%{public}llu uptimeNs=%{public}llu", trial, phase, tid, ns)
+        lock.lock()
+        events.append((phase, tid, ns))
+        lock.unlock()
+    }
+
+    func report() {
+        lock.lock()
+        let snapshot = events
+        lock.unlock()
+        for event in snapshot.sorted(by: { $0.ns < $1.ns }) {
+            print("G22_SCHEDULER_EVENT \(trial) pid=\(ProcessInfo.processInfo.processIdentifier) tid=\(event.tid) phase=\(event.phase) uptimeNs=\(event.ns)")
+        }
+    }
+}
+
 private final class CancellationReadGate: @unchecked Sendable {
     private let lock = NSLock()
+    private let scheduler: PrefetchSchedulerMarker?
     private var count = 0
     private var observation: (count: Int, bytes: [UInt8], error: Bool, returned: UInt64)?
     private var phases: [(String, UInt64)] = []
+
+    init(scheduler: PrefetchSchedulerMarker? = nil) {
+        self.scheduler = scheduler
+    }
 
     func trace(_ phase: String, ns: UInt64 = DispatchTime.now().uptimeNanoseconds) {
         lock.lock()
         phases.append((phase, ns))
         lock.unlock()
+        scheduler?.record(phase, ns: ns)
     }
 
     func phaseSnapshot() -> [(String, UInt64)] {

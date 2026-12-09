@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cohort: [suite, full-first, markers-first, off-first]
+        cohort: [suite, full-first, markers-first, off-first, scheduler-trace]
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -49,7 +49,12 @@ jobs:
           subprocess.check_call(["git","merge-base","--is-ancestor",matrix_head,"HEAD"])
           paired_head = "2acc9c02992966087f303b28cb36b62850e3acf5"
           subprocess.check_call(["git","merge-base","--is-ancestor",paired_head,"HEAD"])
-          http_pair_delta = set(subprocess.check_output(["git","diff","--name-only",paired_head,"HEAD"],text=True).splitlines())
+          primitive_head = "7d2d12c9b15c99c7a929c3884d938aa6d618aa18"
+          subprocess.check_call(["git","merge-base","--is-ancestor",primitive_head,"HEAD"])
+          scheduler_delta = set(subprocess.check_output(["git","diff","--name-only",primitive_head,"HEAD"],text=True).splitlines())
+          assert scheduler_delta == {".github/workflows/ci.yml",".github/scripts/prefetch_scheduler_trace.py","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, scheduler_delta
+          print("G22_PREFETCH_SCHEDULER_TRACE_SCOPE_PASS")
+          http_pair_delta = set(subprocess.check_output(["git","diff","--name-only",paired_head,primitive_head],text=True).splitlines())
           assert http_pair_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, http_pair_delta
           print("G22_PREFETCH_HTTP_PRIMITIVE_SCOPE_PASS")
           paired_delta = set(subprocess.check_output(["git","diff","--name-only",matrix_head,paired_head],text=True).splitlines())
@@ -335,13 +340,15 @@ jobs:
           echo "Testing on: $NAME"
 
       - name: Test
+        if: matrix.cohort != 'scheduler-trace'
         env:
           APOLO_COHORT: ${{ matrix.cohort }}
         run: |
           set -euo pipefail
           probe="ApoloEngineTests/HTTPStreamTests/testBoundedPrefetchWakeTraceComparison"
           case "$APOLO_COHORT" in
-            suite) selection=("-skip-testing:${probe}MarkersFirst" "-skip-testing:${probe}OffFirst") ;;
+            suite) selection=("-skip-testing:${probe}MarkersFirst" "-skip-testing:${probe}OffFirst"
+                              "-skip-testing:ApoloEngineTests/HTTPStreamTests/testBoundedPrefetchWakeSchedulerTrace") ;;
             full-first) selection=("-only-testing:$probe" -parallel-testing-enabled NO) ;;
             markers-first) selection=("-only-testing:${probe}MarkersFirst" -parallel-testing-enabled NO) ;;
             off-first) selection=("-only-testing:${probe}OffFirst" -parallel-testing-enabled NO) ;;
@@ -361,3 +368,18 @@ jobs:
             -test-timeouts-enabled YES \
             -default-test-execution-time-allowance 120 \
             -maximum-test-execution-time-allowance 300
+
+      - name: Capture the scheduler trace
+        if: matrix.cohort == 'scheduler-trace'
+        env:
+          APOLO_SIMULATOR_NAME: ${{ steps.sim.outputs.name }}
+        run: python3 .github/scripts/prefetch_scheduler_trace.py
+
+      - name: Preserve the scheduler trace and logs
+        if: always() && matrix.cohort == 'scheduler-trace'
+        uses: actions/upload-artifact@v4
+        with:
+          name: prefetch-scheduler-trace
+          path: ${{ runner.temp }}/prefetch-scheduler
+          if-no-files-found: warn
+          retention-days: 7
