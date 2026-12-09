@@ -959,13 +959,33 @@ final class HTTPStreamTests: XCTestCase {
         let engine = ApoloEngine(managesSystemMediaControls: false, managesAudioSession: false)
         engine.finiteHTTPConfiguration = config
         engine.volume = 0
-        engine.setDiagnosticHandler { events.append($0) }
+        let timedPhases: Set<Substring> = [
+            "probe.streamInfo", "probe.finiteCancelled", "renderer.finitePCMPrepared",
+            "renderer.firstPCM", "renderer.decoderEOF", "renderer.finiteSuccessorOpening",
+            "renderer.finiteSuccessorCommitted", "renderer.finiteSuccessorFirstPCM"
+        ]
+        engine.setDiagnosticHandler { event in
+            let observedAt = DispatchTime.now().uptimeNanoseconds
+            events.append(event)
+            if event.hasPrefix("renderer.finiteSuccessorAdmission "),
+               let phase = event.split(separator: " ").first(where: { $0.hasPrefix("phase=") }) {
+                gate.trace("renderer.admission.\(phase.dropFirst("phase=".count))", ns: observedAt)
+                return
+            }
+            if let phase = event.split(separator: " ", maxSplits: 1).first,
+               timedPhases.contains(phase) {
+                gate.trace(String(phase), ns: observedAt)
+            }
+        }
         defer { engine.stop(); engine.setDiagnosticHandler(nil) }
         let first = URL(string: "https://mock.local/clear-first-\(UUID().uuidString).flac")!
         let next = URL(string: "https://mock.local/clear-next-\(UUID().uuidString).flac")!
+        gate.trace("test.loadStarted")
         try await engine.load(url: first, sourceMIMEType: "audio/flac")
         let epoch = engine.loadEpoch
+        defer { print("G22_CLEAR_SUCCESSOR epoch=\(epoch) \(gate.traceReport())") }
         gate.trace("test.loadReturned")
+        gate.trace("test.enqueueStarted")
         await engine.enqueueNext(ApoloTrack(url: blocked, sourceMIMEType: "audio/flac"))
         gate.trace("test.enqueueReturned")
         guard await Self.awaitCancellationGate(seconds: 10, ready: { gate.requests() > 0 }) else {
@@ -973,7 +993,6 @@ final class HTTPStreamTests: XCTestCase {
             return
         }
         gate.trace("test.clearQueue")
-        print("G22_CLEAR_SUCCESSOR epoch=\(epoch) \(gate.traceReport())")
         engine.clearQueue()
         guard await Self.awaitCancellationGate(seconds: 10, ready: {
             events.snapshot().contains("probe.finiteCancelled")
@@ -986,6 +1005,7 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertEqual(engine.loadEpoch, epoch)
         XCTAssertFalse(events.snapshot().contains("renderer.finiteSuccessorCommitted epoch=\(epoch)"))
         XCTAssertEqual(gate.requests(), 1)
+        gate.trace("test.freshEnqueue")
         await engine.enqueueNext(ApoloTrack(url: next, sourceMIMEType: "audio/flac"))
         guard await Self.awaitCancellationGate(seconds: 10, ready: {
             events.snapshot().contains("renderer.finiteSuccessorFirstPCM epoch=\(epoch)")
