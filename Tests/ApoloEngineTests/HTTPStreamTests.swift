@@ -998,6 +998,7 @@ final class HTTPStreamTests: XCTestCase {
     private func runFiniteSuccessorClearQueueTrial(useDemandGroup: Bool, pairPosition: Int?) async throws {
         let mechanism = useDemandGroup ? "group" : "semaphore"
         let gate = CancellationReadGate(recordsRangePhase: true)
+        let recordsThreadTiming = pairPosition != nil
         let events = DiagnosticEvents()
         let blocked = URL(string: "https://cancel.local/blocked?clear=\(UUID().uuidString)")!
         let control = CancellationWakeControl()
@@ -1013,7 +1014,13 @@ final class HTTPStreamTests: XCTestCase {
         engine.finiteSuccessorUseDemandGroup = useDemandGroup
         engine.finiteSuccessorCancellationTrace = { url in
             guard url == blocked else { return nil }
-            return { phase, ns in gate.trace(phase, ns: ns) }
+            return { phase, ns in
+                gate.trace(phase, ns: ns)
+                if recordsThreadTiming && ["request.beforeWait", "request.afterWait",
+                                          "cancel.beforeSignal", "cancel.afterSignal"].contains(phase) {
+                    gate.traceCurrentThread(for: phase, ns: ns)
+                }
+            }
         }
         let timedPhases: Set<Substring> = [
             "probe.streamInfo", "probe.finiteCancelled", "renderer.finitePCMPrepared",
@@ -1033,6 +1040,9 @@ final class HTTPStreamTests: XCTestCase {
             if let phase = event.split(separator: " ", maxSplits: 1).first,
                timedPhases.contains(phase) {
                 gate.trace(String(phase), ns: observedAt)
+                if recordsThreadTiming && (phase == "renderer.initialReadStarted" || phase == "renderer.initialReadReturned") {
+                    gate.traceCurrentThread(for: String(phase), ns: observedAt)
+                }
             }
         }
         defer { engine.stop(); engine.setDiagnosticHandler(nil) }
@@ -3615,6 +3625,16 @@ private final class CancellationReadGate: @unchecked Sendable {
         phases.append((phase, ns))
         lock.unlock()
         scheduler?.record(phase, ns: ns)
+    }
+
+    func traceCurrentThread(for phase: String, ns: UInt64) {
+        var tid: UInt64 = 0
+        var cpuTime = timespec()
+        let threadID = pthread_threadid_np(nil, &tid) == 0 ? String(tid) : "missing"
+        let cpuNS = clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpuTime) == 0
+            ? String(UInt64(cpuTime.tv_sec) * 1_000_000_000 + UInt64(cpuTime.tv_nsec))
+            : "missing"
+        trace("thread.\(phase).tid.\(threadID).cpuNS.\(cpuNS)", ns: ns)
     }
 
     func phaseSnapshot() -> [(String, UInt64)] {

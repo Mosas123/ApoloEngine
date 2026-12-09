@@ -79,7 +79,12 @@ jobs:
           subprocess.check_call(["git","merge-base","--is-ancestor",paired_wake_head,"HEAD"])
           demand_wake_head = "3a555154de9bd945692a3331fc326f0b8f8f062d"
           subprocess.check_call(["git","merge-base","--is-ancestor",demand_wake_head,"HEAD"])
-          heartbeat_delta = set(subprocess.check_output(["git","diff","--name-only",demand_wake_head,"HEAD"],text=True).splitlines())
+          heartbeat_head = "b74be69db173079baaae9cb079c16e4936835e1b"
+          subprocess.check_call(["git","merge-base","--is-ancestor",heartbeat_head,"HEAD"])
+          thread_delta = set(subprocess.check_output(["git","diff","--name-only",heartbeat_head,"HEAD"],text=True).splitlines())
+          assert thread_delta == {".github/workflows/ci.yml","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, thread_delta
+          print("G22_CLEAR_SUCCESSOR_THREAD_SCOPE_PASS")
+          heartbeat_delta = set(subprocess.check_output(["git","diff","--name-only",demand_wake_head,heartbeat_head],text=True).splitlines())
           assert heartbeat_delta == {".github/workflows/ci.yml","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, heartbeat_delta
           print("G22_CLEAR_SUCCESSOR_HEARTBEAT_SCOPE_PASS")
           demand_wake_delta = set(subprocess.check_output(["git","diff","--name-only",paired_wake_head,demand_wake_head],text=True).splitlines())
