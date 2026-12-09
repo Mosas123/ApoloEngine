@@ -14,13 +14,14 @@ final class FiniteSuccessorLifetime: @unchecked Sendable {
 
     init(initial: FiniteReadCancellation) { active = initial }
 
-    func reserve(trace: (@Sendable (String, UInt64) -> Void)? = nil) -> FiniteReadCancellation? {
+    func reserve(useDemandGroup: Bool = false,
+                 trace: (@Sendable (String, UInt64) -> Void)? = nil) -> FiniteReadCancellation? {
         lock.lock()
         guard !invalidated else { lock.unlock(); return nil }
         let old = pending
         let fresh = FiniteReadCancellation(prefetchEnabled: active?.prefetchEnabled == true,
                                            boundedReceiveEnabled: active?.boundedReceiveEnabled == true,
-                                           trace: trace)
+                                           useDemandGroup: useDemandGroup, trace: trace)
         pending = fresh
         lock.unlock()
         old?.cancel()
@@ -1994,14 +1995,15 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         queue.async { [weak self] in self?.finiteCommitObserver = observer }
     }
 
-    func enqueueNext(_ track: ApoloTrack, cancellationTrace: (@Sendable (String, UInt64) -> Void)? = nil) {
+    func enqueueNext(_ track: ApoloTrack, useDemandGroup: Bool = false,
+                     cancellationTrace: (@Sendable (String, UInt64) -> Void)? = nil) {
         guard let lifetime = submittedSnapshot() else {
             #if DEBUG
             diagnostics.emit("renderer.finiteSuccessorAdmission epoch=\(currentPlaybackEpoch) phase=noLifetime")
             #endif
             return
         }
-        guard let reservation = lifetime.reserve(trace: cancellationTrace) else {
+        guard let reservation = lifetime.reserve(useDemandGroup: useDemandGroup, trace: cancellationTrace) else {
             #if DEBUG
             diagnostics.emit("renderer.finiteSuccessorAdmission epoch=\(currentPlaybackEpoch) phase=reservationRejected")
             #endif

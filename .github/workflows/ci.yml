@@ -75,7 +75,12 @@ jobs:
           subprocess.check_call(["git","merge-base","--is-ancestor",timing_head,"HEAD"])
           initial_refill_head = "c6ad6fa94f768b80face553de1a88a92fc1a7355"
           subprocess.check_call(["git","merge-base","--is-ancestor",initial_refill_head,"HEAD"])
-          wake_delta = set(subprocess.check_output(["git","diff","--name-only",initial_refill_head,"HEAD"],text=True).splitlines())
+          paired_wake_head = "6a657ba9edcf3413f4636ba3eef0e97e355a72f0"
+          subprocess.check_call(["git","merge-base","--is-ancestor",paired_wake_head,"HEAD"])
+          demand_wake_delta = set(subprocess.check_output(["git","diff","--name-only",paired_wake_head,"HEAD"],text=True).splitlines())
+          assert demand_wake_delta == {".github/workflows/ci.yml",".github/scripts/prefetch_scheduler_trace.py","Sources/ApoloEngine/ApoloEngine.swift","Sources/ApoloEngine/HTTPStream.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, demand_wake_delta
+          print("G22_CLEAR_SUCCESSOR_DEMAND_WAKE_SCOPE_PASS")
+          wake_delta = set(subprocess.check_output(["git","diff","--name-only",initial_refill_head,paired_wake_head],text=True).splitlines())
           assert wake_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/ApoloEngine.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, wake_delta
           print("G22_CLEAR_SUCCESSOR_WAKE_SCOPE_PASS")
           refill_delta = set(subprocess.check_output(["git","diff","--name-only",timing_head,initial_refill_head],text=True).splitlines())
@@ -409,12 +414,15 @@ jobs:
           probe="ApoloEngineTests/HTTPStreamTests/testBoundedPrefetchWakeTraceComparison"
           case "$APOLO_COHORT" in
             suite) selection=("-skip-testing:${probe}MarkersFirst" "-skip-testing:${probe}OffFirst"
-                              "-skip-testing:ApoloEngineTests/HTTPStreamTests/testBoundedPrefetchWakeSchedulerTrace") ;;
+                              "-skip-testing:ApoloEngineTests/HTTPStreamTests/testBoundedPrefetchWakeSchedulerTrace"
+                              "-skip-testing:ApoloEngineTests/HTTPStreamTests/testClearQueueDemandWakeGroupFirst"
+                              "-skip-testing:ApoloEngineTests/HTTPStreamTests/testClearQueueDemandWakeSemaphoreFirst") ;;
             full-first) selection=("-only-testing:$probe" -parallel-testing-enabled NO) ;;
             markers-first) selection=("-only-testing:${probe}MarkersFirst" -parallel-testing-enabled NO) ;;
             off-first) selection=("-only-testing:${probe}OffFirst" -parallel-testing-enabled NO) ;;
-            clear-queue) selection=("-only-testing:ApoloEngineTests/HTTPStreamTests/testFiniteSuccessorClearQueueDuringBlockedOpen"
-                                    -parallel-testing-enabled NO -test-iterations 12 -test-repetition-relaunch-enabled YES) ;;
+            clear-queue) selection=("-only-testing:ApoloEngineTests/HTTPStreamTests/testClearQueueDemandWakeGroupFirst"
+                                    "-only-testing:ApoloEngineTests/HTTPStreamTests/testClearQueueDemandWakeSemaphoreFirst"
+                                    -parallel-testing-enabled NO -test-iterations 6 -test-repetition-relaunch-enabled YES) ;;
             *) exit 1 ;;
           esac
           xcodebuild test \

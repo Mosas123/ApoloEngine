@@ -424,6 +424,8 @@ def main():
         "-skip-testing:ApoloEngineTests/HTTPStreamTests/testBoundedPrefetchWakeTraceComparison",
         "-skip-testing:ApoloEngineTests/HTTPStreamTests/testBoundedPrefetchWakeTraceComparisonMarkersFirst",
         "-skip-testing:ApoloEngineTests/HTTPStreamTests/testBoundedPrefetchWakeTraceComparisonOffFirst",
+        "-skip-testing:ApoloEngineTests/HTTPStreamTests/testClearQueueDemandWakeGroupFirst",
+        "-skip-testing:ApoloEngineTests/HTTPStreamTests/testClearQueueDemandWakeSemaphoreFirst",
         "-test-timeouts-enabled", "YES", "-default-test-execution-time-allowance", "120",
         "-maximum-test-execution-time-allowance", "300",
     ]

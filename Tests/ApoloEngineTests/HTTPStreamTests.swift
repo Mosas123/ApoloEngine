@@ -947,6 +947,34 @@ final class HTTPStreamTests: XCTestCase {
 
     @MainActor
     func testFiniteSuccessorClearQueueDuringBlockedOpen() async throws {
+        try await runFiniteSuccessorClearQueue(useDemandGroup: false)
+    }
+
+    @MainActor
+    func testClearQueueDemandWakeGroupFirst() async {
+        await compareClearQueueDemandWake(groupFirst: true)
+    }
+
+    @MainActor
+    func testClearQueueDemandWakeSemaphoreFirst() async {
+        await compareClearQueueDemandWake(groupFirst: false)
+    }
+
+    @MainActor
+    private func compareClearQueueDemandWake(groupFirst: Bool) async {
+        for (index, useDemandGroup) in [groupFirst, !groupFirst].enumerated() {
+            do {
+                try await runFiniteSuccessorClearQueue(useDemandGroup: useDemandGroup, pairPosition: index + 1)
+            } catch {
+                XCTFail("Clear Queue trial \(index + 1) failed: \(error)")
+            }
+        }
+    }
+
+    @MainActor
+    private func runFiniteSuccessorClearQueue(useDemandGroup: Bool, pairPosition: Int? = nil) async throws {
+        let mechanism = useDemandGroup ? "group" : "semaphore"
+        print("G22_CLEAR_WAKE_TRIAL mode=\(mechanism) position=\(pairPosition ?? 0)")
         let gate = CancellationReadGate(recordsRangePhase: true)
         let events = DiagnosticEvents()
         let blocked = URL(string: "https://cancel.local/blocked?clear=\(UUID().uuidString)")!
@@ -960,6 +988,7 @@ final class HTTPStreamTests: XCTestCase {
         let engine = ApoloEngine(managesSystemMediaControls: false, managesAudioSession: false)
         engine.finiteHTTPConfiguration = config
         engine.volume = 0
+        engine.finiteSuccessorUseDemandGroup = useDemandGroup
         engine.finiteSuccessorCancellationTrace = { url in
             guard url == blocked else { return nil }
             return { phase, ns in gate.trace(phase, ns: ns) }
@@ -1006,7 +1035,7 @@ final class HTTPStreamTests: XCTestCase {
             let report = intervals.map { label, from, to in
                 "\(label)=\(gate.intervalMS(from: from, to: to))"
             }.joined(separator: " ")
-            print("G22_CLEAR_CANCEL \(report)")
+            print("G22_CLEAR_CANCEL mode=\(mechanism) position=\(pairPosition ?? 0) \(report)")
         }
         gate.trace("test.loadReturned")
         let controlQueue = DispatchQueue(label: "g22.clear-queue-control", qos: .userInitiated)
@@ -1035,7 +1064,7 @@ final class HTTPStreamTests: XCTestCase {
             XCTFail("Clear Queue did not return to active EOF: \(events.snapshot())")
             return
         }
-        for phase in ["clear.pendingDetached", "cancel.beforeSignal", "request.afterWait",
+        for phase in ["request.wait.\(mechanism)", "clear.pendingDetached", "cancel.beforeSignal", "request.afterWait",
                       "request.cancelObserved", "open.returnedError", "test.clearQueueReturned"] {
             XCTAssertTrue(gate.hasPhase(phase), "Missing Clear Queue trace phase \(phase)")
         }
@@ -1043,6 +1072,14 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertEqual(engine.loadEpoch, epoch)
         XCTAssertFalse(events.snapshot().contains("renderer.finiteSuccessorCommitted epoch=\(epoch)"))
         XCTAssertEqual(gate.requests(), 1)
+        if pairPosition != nil {
+            let wakeMs = Double(gate.intervalMS(from: "test.clearQueue", to: "request.afterWait"))
+            if let wakeMs {
+                XCTAssertLessThanOrEqual(wakeMs, 1_000, "Clear Queue HTTP wake exceeded budget (\(mechanism))")
+            } else {
+                XCTFail("Missing Clear Queue HTTP wake duration (\(mechanism))")
+            }
+        }
         gate.trace("test.freshEnqueue")
         await engine.enqueueNext(ApoloTrack(url: next, sourceMIMEType: "audio/flac"))
         guard await Self.awaitCancellationGate(seconds: 10, ready: {

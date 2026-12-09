@@ -542,7 +542,13 @@ final class HTTPStream: @unchecked Sendable {
     ) -> Result<(HTTPURLResponse, Data, B06DiskSpool?), Error> {
         let (task, result, semaphore) = makeRangeFetch(start: start, end: end, speculative: false)
         if let cancellation {
-            guard cancellation.start(task, waiter: semaphore) else {
+            let registered: Bool
+            if let demandWake = result.demandWake {
+                registered = cancellation.start(task, wake: { demandWake.signal(source: "cancel") })
+            } else {
+                registered = cancellation.start(task, waiter: semaphore)
+            }
+            guard registered else {
                 removeRangeFetch(task, result: result, abort: URLError(.cancelled))
                 return .failure(URLError(.cancelled))
             }
@@ -556,8 +562,10 @@ final class HTTPStream: @unchecked Sendable {
             removeRangeFetch(task, result: result)
         }
 
+        cancellation?.tracePhase(result.demandWake == nil ? "request.wait.semaphore" : "request.wait.group")
         cancellation?.tracePhase("request.beforeWait")
-        let wait = semaphore.wait(timeout: .now() + 60)
+        let deadline = DispatchTime.now() + 60
+        let wait = result.demandWake?.wait(timeout: deadline) ?? semaphore.wait(timeout: deadline)
         cancellation?.tracePhase("request.afterWait")
         // Cancellation wakes the waiter directly, even if Foundation has not
         // delivered completion. A late result is private to this request.
@@ -640,11 +648,13 @@ final class FiniteReadCancellation: @unchecked Sendable {
     // No observer is invoked while the token or stream lock is held.
     let prefetchEnabled: Bool
     let boundedReceiveEnabled: Bool
+    let useDemandGroup: Bool
 
-    init(prefetchEnabled: Bool = false, boundedReceiveEnabled: Bool = false,
+    init(prefetchEnabled: Bool = false, boundedReceiveEnabled: Bool = false, useDemandGroup: Bool = false,
          trace: (@Sendable (String, UInt64) -> Void)? = nil) {
         self.prefetchEnabled = prefetchEnabled
         self.boundedReceiveEnabled = boundedReceiveEnabled
+        self.useDemandGroup = useDemandGroup
         self.trace = trace
     }
 
@@ -800,6 +810,7 @@ private final class B06SpeculativeWake: @unchecked Sendable {
 private final class FetchResult: @unchecked Sendable {
     let done = DispatchSemaphore(value: 0)
     let speculativeWake: B06SpeculativeWake?
+    let demandWake: B06SpeculativeWake?
     private let lock = NSLock()
     private let start: Int64
     private let end: Int64
@@ -819,6 +830,8 @@ private final class FetchResult: @unchecked Sendable {
          boundedSpeculative: Bool, cancellation: FiniteReadCancellation?) {
         self.start = start; self.end = end; self.speculative = speculative; self.budget = budget
         speculativeWake = boundedSpeculative ? B06SpeculativeWake(cancellation: cancellation) : nil
+        demandWake = !speculative && cancellation?.useDemandGroup == true
+            ? B06SpeculativeWake(cancellation: nil) : nil
     }
 
     // Completion handler for the unchanged, non-opt-in path.
@@ -831,6 +844,7 @@ private final class FetchResult: @unchecked Sendable {
         completed = true
         lock.unlock()
         speculativeWake?.signal(source: "result")
+        demandWake?.signal(source: "result")
         done.signal()
     }
 
@@ -908,6 +922,7 @@ private final class FetchResult: @unchecked Sendable {
         if self.error != nil { body = Data(); spool = nil }
         lock.unlock()
         speculativeWake?.signal(source: "result")
+        demandWake?.signal(source: "result")
         done.signal()
     }
 
