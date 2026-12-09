@@ -73,7 +73,12 @@ jobs:
           subprocess.check_call(["git","merge-base","--is-ancestor",admission_head,"HEAD"])
           timing_head = "057989c33f39be5fecf7470d6e03004198d16658"
           subprocess.check_call(["git","merge-base","--is-ancestor",timing_head,"HEAD"])
-          refill_delta = set(subprocess.check_output(["git","diff","--name-only",timing_head,"HEAD"],text=True).splitlines())
+          initial_refill_head = "c6ad6fa94f768b80face553de1a88a92fc1a7355"
+          subprocess.check_call(["git","merge-base","--is-ancestor",initial_refill_head,"HEAD"])
+          wake_delta = set(subprocess.check_output(["git","diff","--name-only",initial_refill_head,"HEAD"],text=True).splitlines())
+          assert wake_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/ApoloEngine.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, wake_delta
+          print("G22_CLEAR_SUCCESSOR_WAKE_SCOPE_PASS")
+          refill_delta = set(subprocess.check_output(["git","diff","--name-only",timing_head,initial_refill_head],text=True).splitlines())
           assert refill_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, refill_delta
           print("G22_CLEAR_SUCCESSOR_INITIAL_REFILL_SCOPE_PASS")
           timing_delta = set(subprocess.check_output(["git","diff","--name-only",admission_head,timing_head],text=True).splitlines())
@@ -220,7 +225,7 @@ jobs:
           lease_delta = set(subprocess.check_output(["git","diff","--name-only",lease_base,lease_candidate],text=True).splitlines())
           assert lease_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, lease_delta
           old_host = subprocess.check_output(["git","show",lease_base+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
-          new_host = Path("Sources/ApoloEngine/LibavcodecAudioHost.swift").read_text()
+          new_host = subprocess.check_output(["git","show",initial_refill_head+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
           abandonment_candidate = "5b4c69f42ae8da8fb52ef9547b159fa7aa15967f"
           prior_publication_host = subprocess.check_output(["git","show",abandonment_candidate+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
           assert old_host.split("/// libavcodec ->",1)[0] == prior_publication_host.split("// Experimental ownership increment",1)[0]

@@ -52,6 +52,9 @@ public final class ApoloEngine {
     // Internal configuration seam for controlled finite-HTTP integration tests.
     // Public callers retain the Foundation default.
     @ObservationIgnored var finiteHTTPConfiguration: URLSessionConfiguration = .default
+    // Optional request trace for a specific successor, installed before its token is published.
+    @ObservationIgnored var finiteSuccessorCancellationTrace:
+        ((URL) -> (@Sendable (String, UInt64) -> Void)?)?
     // Internal opt-in for the consolidated acceptance branch. Public
     // playback uses the unchanged synchronous retirement by default.
     @ObservationIgnored var finiteAsyncReplacementEnabled = false
@@ -679,7 +682,7 @@ public final class ApoloEngine {
         case .avPlayer:
             await host.enqueueNext(prepared)
         case .libavcodec:
-            libavHost?.enqueueNext(prepared)
+            libavHost?.enqueueNext(prepared, cancellationTrace: finiteSuccessorCancellationTrace?(prepared.url))
         }
     }
 

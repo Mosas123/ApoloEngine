@@ -14,12 +14,13 @@ final class FiniteSuccessorLifetime: @unchecked Sendable {
 
     init(initial: FiniteReadCancellation) { active = initial }
 
-    func reserve() -> FiniteReadCancellation? {
+    func reserve(trace: (@Sendable (String, UInt64) -> Void)? = nil) -> FiniteReadCancellation? {
         lock.lock()
         guard !invalidated else { lock.unlock(); return nil }
         let old = pending
         let fresh = FiniteReadCancellation(prefetchEnabled: active?.prefetchEnabled == true,
-                                           boundedReceiveEnabled: active?.boundedReceiveEnabled == true)
+                                           boundedReceiveEnabled: active?.boundedReceiveEnabled == true,
+                                           trace: trace)
         pending = fresh
         lock.unlock()
         old?.cancel()
@@ -75,6 +76,7 @@ final class FiniteSuccessorLifetime: @unchecked Sendable {
         let old = pending
         pending = nil
         lock.unlock()
+        old?.tracePhase("clear.pendingDetached")
         old?.cancel()
     }
 
@@ -1992,14 +1994,14 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         queue.async { [weak self] in self?.finiteCommitObserver = observer }
     }
 
-    func enqueueNext(_ track: ApoloTrack) {
+    func enqueueNext(_ track: ApoloTrack, cancellationTrace: (@Sendable (String, UInt64) -> Void)? = nil) {
         guard let lifetime = submittedSnapshot() else {
             #if DEBUG
             diagnostics.emit("renderer.finiteSuccessorAdmission epoch=\(currentPlaybackEpoch) phase=noLifetime")
             #endif
             return
         }
-        guard let reservation = lifetime.reserve() else {
+        guard let reservation = lifetime.reserve(trace: cancellationTrace) else {
             #if DEBUG
             diagnostics.emit("renderer.finiteSuccessorAdmission epoch=\(currentPlaybackEpoch) phase=reservationRejected")
             #endif
@@ -2094,6 +2096,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             if stamp.isCurrent { onTrackChange(track, currentPlaybackEpoch, stamp) }
             return true
         } catch {
+            reservation.tracePhase("open.returnedError")
             return false
         }
     }

@@ -950,6 +950,7 @@ final class HTTPStreamTests: XCTestCase {
         let gate = CancellationReadGate(recordsRangePhase: true)
         let events = DiagnosticEvents()
         let blocked = URL(string: "https://cancel.local/blocked?clear=\(UUID().uuidString)")!
+        let control = CancellationWakeControl()
         CancellationURLProtocol.install(gate, expectedURL: blocked)
         defer { CancellationURLProtocol.remove(gate) }
         MockURLProtocol.supportsRange = true
@@ -959,6 +960,10 @@ final class HTTPStreamTests: XCTestCase {
         let engine = ApoloEngine(managesSystemMediaControls: false, managesAudioSession: false)
         engine.finiteHTTPConfiguration = config
         engine.volume = 0
+        engine.finiteSuccessorCancellationTrace = { url in
+            guard url == blocked else { return nil }
+            return { phase, ns in gate.trace(phase, ns: ns) }
+        }
         let timedPhases: Set<Substring> = [
             "probe.streamInfo", "probe.finiteCancelled", "renderer.finitePCMPrepared",
             "renderer.firstPCM", "renderer.decoderEOF", "renderer.finiteSuccessorOpening",
@@ -985,23 +990,54 @@ final class HTTPStreamTests: XCTestCase {
         gate.trace("test.loadStarted")
         try await engine.load(url: first, sourceMIMEType: "audio/flac")
         let epoch = engine.loadEpoch
-        defer { print("G22_CLEAR_SUCCESSOR epoch=\(epoch) \(gate.traceReport())") }
+        defer {
+            if let result = control.result() {
+                gate.trace("control.beforeWait", ns: result.beforeWait)
+                gate.trace(result.signalled ? "control.returned" : "control.timedOut", ns: result.returned)
+            }
+            print("G22_CLEAR_SUCCESSOR epoch=\(epoch) \(gate.traceReport())")
+            let intervals = [
+                ("clearCallMs", "test.clearQueue", "test.clearQueueReturned"),
+                ("clearToSignalMs", "test.clearQueue", "cancel.beforeSignal"),
+                ("signalToHTTPReturnMs", "cancel.beforeSignal", "request.afterWait"),
+                ("httpReturnToOpenErrorMs", "request.afterWait", "open.returnedError"),
+                ("controlWakeMs", "control.beforeSignal", "control.returned")
+            ]
+            let report = intervals.map { label, from, to in
+                "\(label)=\(gate.intervalMS(from: from, to: to))"
+            }.joined(separator: " ")
+            print("G22_CLEAR_CANCEL \(report)")
+        }
         gate.trace("test.loadReturned")
+        let controlQueue = DispatchQueue(label: "g22.clear-queue-control", qos: .userInitiated)
+        controlQueue.async { control.run() }
+        defer { control.signal() }
         gate.trace("test.enqueueStarted")
         await engine.enqueueNext(ApoloTrack(url: blocked, sourceMIMEType: "audio/flac"))
         gate.trace("test.enqueueReturned")
-        guard await Self.awaitCancellationGate(seconds: 10, ready: { gate.requests() > 0 }) else {
-            XCTFail("Successor did not reach blocked Range for epoch \(epoch): \(gate.traceReport()); events=\(events.snapshot())")
+        guard await Self.awaitCancellationGate(seconds: 10, ready: {
+            gate.requests() > 0 && gate.hasPhase("request.beforeWait")
+        }) else {
+            XCTFail("Successor did not reach the Range wait for epoch \(epoch): \(gate.traceReport()); events=\(events.snapshot())")
             return
+        }
+        if control.isReady() {
+            gate.trace("control.beforeSignal")
+            control.signal()
         }
         gate.trace("test.clearQueue")
         engine.clearQueue()
+        gate.trace("test.clearQueueReturned")
         guard await Self.awaitCancellationGate(seconds: 10, ready: {
             events.snapshot().contains("probe.finiteCancelled")
                 && events.snapshot().contains { $0.hasPrefix("renderer.decoderEOF epoch=\(epoch) ") }
         }) else {
             XCTFail("Clear Queue did not return to active EOF: \(events.snapshot())")
             return
+        }
+        for phase in ["clear.pendingDetached", "cancel.beforeSignal", "request.afterWait",
+                      "request.cancelObserved", "open.returnedError", "test.clearQueueReturned"] {
+            XCTAssertTrue(gate.hasPhase(phase), "Missing Clear Queue trace phase \(phase)")
         }
         XCTAssertEqual(engine.currentTrack?.url, first)
         XCTAssertEqual(engine.loadEpoch, epoch)
