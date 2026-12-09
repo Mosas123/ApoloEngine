@@ -73,7 +73,15 @@ def relay_test_log(test, path):
             log.write(line)
 
 
-def capture(recorder_args, test_args, output):
+def finalize_recording(recorder, deadline):
+    """Prefer the recorder's own time limit; interrupt only a stuck recorder."""
+    try:
+        return recorder.wait(timeout=max(0, deadline - time.monotonic())), "natural"
+    except subprocess.TimeoutExpired:
+        return stop_recorder(recorder), "watchdog"
+
+
+def capture(recorder_args, test_args, output, record_seconds):
     gate_id = str(uuid4()).upper()
     gate_name = f"apolo-scheduler-{gate_id}"
     notification_name = f"org.apoloengine.scheduler.{gate_id}"
@@ -85,6 +93,7 @@ def capture(recorder_args, test_args, output):
     recorder = None
     confirmation = False
     recorder_status = None
+    finalization = "not-started"
 
     with recording_log.open("wb") as log:
         test = subprocess.Popen(test_args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -106,7 +115,9 @@ def capture(recorder_args, test_args, output):
                         [*recorder_args, "--notify-tracing-started", notification_name],
                         stdout=log, stderr=subprocess.STDOUT,
                     )
-                    deadline = time.monotonic() + 25
+                    launched = time.monotonic()
+                    finalize_deadline = launched + 25 + record_seconds + 90
+                    deadline = launched + 25
                     while recorder.poll() is None and time.monotonic() < deadline:
                         if notify.posted():
                             confirmation = True
@@ -126,7 +137,7 @@ def capture(recorder_args, test_args, output):
                     while test.poll() is None and recorder.poll() is None and not finished.is_file():
                         time.sleep(0.1)
                     print(f"G22_SCHEDULER_GATE_FINISHED marker={finished.is_file()}", flush=True)
-                    recorder_status = stop_recorder(recorder)
+                    recorder_status, finalization = finalize_recording(recorder, finalize_deadline)
             else:
                 print("G22_SCHEDULER_GATE_MISSING", flush=True)
             test_status = test.wait()
@@ -140,7 +151,7 @@ def capture(recorder_args, test_args, output):
                 test.wait()
             relay.join()
     print(recording_log.read_text(errors="replace"), flush=True)
-    print(f"G22_SCHEDULER_RECORDER_EXIT={recorder_status}", flush=True)
+    print(f"G22_SCHEDULER_RECORDER_EXIT={recorder_status} finalization={finalization}", flush=True)
     return test_status, confirmation
 
 
@@ -361,19 +372,13 @@ def main():
         log.seek(0)
         points_of_interest = "Points of Interest" in log.read()
 
+    record_seconds = 60
     recorder = [
         "xcrun", "xctrace", "record", "--template", "System Trace",
-        "--all-processes", "--time-limit", "60s", "--no-prompt", "--output", str(trace),
+        "--all-processes", "--time-limit", f"{record_seconds}s", "--no-prompt", "--output", str(trace),
     ]
     if points_of_interest:
         recorder.extend(["--instrument", "Points of Interest"])
-    with (output / "recording-options.log").open("wb") as log:
-        try:
-            subprocess.run(["xcrun", "xctrace", "record", "--template", "System Trace",
-                            "--show-recording-options"], stdout=log, stderr=subprocess.STDOUT,
-                           check=False, timeout=20)
-        except subprocess.TimeoutExpired:
-            print("G22_SCHEDULER_RECORDING_OPTIONS_TIMEOUT", flush=True)
     test = [
         "xcodebuild", "test-without-building", *xcode,
         "-skip-testing:ApoloEngineTests/HTTPStreamTests/testBoundedPrefetchWakeTraceComparison",
@@ -382,7 +387,10 @@ def main():
         "-test-timeouts-enabled", "YES", "-default-test-execution-time-allowance", "120",
         "-maximum-test-execution-time-allowance", "300",
     ]
-    test_status, confirmed = capture(recorder, test, output)
+    test_status, confirmed = capture(recorder, test, output, record_seconds)
+    raw = [item.stat().st_size for item in trace.glob("*/Attachments/*.atrc") if item.is_file()]
+    print(f"G22_SCHEDULER_RAW_CAPTURE count={len(raw)} bytes={sum(raw)} "
+          f"template_saved={(trace / 'form.template').is_file()}", flush=True)
     marker_count = sum("G22_SCHEDULER_EVENT " in line for line in (output / "xcodebuild.log").read_text().splitlines())
     sched_tables = export_index(trace, output)
     print(f"G22_SCHEDULER_RESULT test_exit={test_status} marker_count={marker_count} "

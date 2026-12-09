@@ -61,7 +61,12 @@ jobs:
           subprocess.check_call(["git","merge-base","--is-ancestor",recovery_head,"HEAD"])
           traced_suite_head = "eeac6af15095ba6544196eb3d2ea66c379d275d6"
           subprocess.check_call(["git","merge-base","--is-ancestor",traced_suite_head,"HEAD"])
-          handshake_delta = set(subprocess.check_output(["git","diff","--name-only",traced_suite_head,"HEAD"],text=True).splitlines())
+          handshake_head = "52f3a0a4c391bc14f6ef1f59d3a60158d4555224"
+          subprocess.check_call(["git","merge-base","--is-ancestor",handshake_head,"HEAD"])
+          finalization_delta = set(subprocess.check_output(["git","diff","--name-only",handshake_head,"HEAD"],text=True).splitlines())
+          assert finalization_delta == {".github/scripts/prefetch_scheduler_trace.py",".github/workflows/ci.yml"}, finalization_delta
+          print("G22_SCHEDULER_NATURAL_FINALIZATION_SCOPE_PASS")
+          handshake_delta = set(subprocess.check_output(["git","diff","--name-only",traced_suite_head,handshake_head],text=True).splitlines())
           assert handshake_delta == {".github/scripts/prefetch_scheduler_trace.py",".github/workflows/ci.yml","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, handshake_delta
           print("G22_SCHEDULER_HANDSHAKE_SCOPE_PASS")
           traced_suite_delta = set(subprocess.check_output(["git","diff","--name-only",recovery_head,traced_suite_head],text=True).splitlines())
