@@ -1,4 +1,4 @@
-name: Scheduler capture control
+name: Scheduling heartbeat control
 
 on:
   push:
@@ -8,150 +8,102 @@ permissions:
   contents: read
 
 jobs:
-  capture:
+  measure:
     runs-on: macos-26
-    timeout-minutes: 5
+    timeout-minutes: 3
     steps:
-      - uses: maxim-lobanov/setup-xcode@v1.7.0
-        with:
-          xcode-version: '26.6'
-
-      - name: Record a known thread and validate scheduler rows
+      - name: Verify detection of a process-local pause
         shell: bash
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP"
-          mkdir scheduler-control
-          output="$RUNNER_TEMP/scheduler-control"
-          python3 -u - >"$output/worker.json" <<'PY' &
-          import json, os, threading, time
-
-          print(json.dumps({"pid": os.getpid(), "tid": threading.get_native_id()}))
-          limit = time.monotonic() + 60
-          while time.monotonic() < limit:
-              busy_until = time.monotonic() + 0.004
-              while time.monotonic() < busy_until:
-                  pass
-              time.sleep(0.006)
-          PY
-          worker=$!
-          trap 'kill "$worker" 2>/dev/null || true' EXIT
-          for i in {1..50}; do
-            if test -s "$output/worker.json"; then break; fi
-            sleep 0.1
-          done
-          test -s "$output/worker.json"
-          cat "$output/worker.json"
-          xcodebuild -version
-          python3 - "$output" <<'PY'
-          import json, os, signal, subprocess, sys, time
-          from pathlib import Path
-
-          root = Path(sys.argv[1])
-          target = json.loads((root / "worker.json").read_text())
-          trace = str(root / "control.trace")
-          commands = {}
-
-          def run(label, args, timeout):
-              started = time.monotonic()
-              with (root / (label + ".log")).open("w") as log:
-                  process = subprocess.Popen(
-                      ["xcrun", "xctrace", *args], stdout=log,
-                      stderr=subprocess.STDOUT, start_new_session=True
-                  )
-                  timed_out = False
-                  try:
-                      process.wait(timeout)
-                  except subprocess.TimeoutExpired:
-                      timed_out = True
-                      try:
-                          os.killpg(process.pid, signal.SIGINT)
-                      except ProcessLookupError:
-                          pass
-                      try:
-                          process.wait(5)
-                      except subprocess.TimeoutExpired:
-                          try:
-                              os.killpg(process.pid, signal.SIGKILL)
-                          except ProcessLookupError:
-                              pass
-                          process.wait()
-              commands[label] = {
-                  "exit": process.returncode, "timed_out": timed_out,
-                  "elapsed_seconds": round(time.monotonic() - started, 3),
-              }
-              (root / "commands.json").write_text(json.dumps(commands, indent=2) + "\n")
-              print(label, commands[label], flush=True)
-
-          run("record", ["record", "--template", "System Trace", "--attach", str(target["pid"]),
-                         "--time-limit", "5s", "--no-prompt", "--output", trace], 30)
-          if Path(trace).is_dir():
-              run("TOC", ["export", "--input", trace, "--toc", "--output", str(root / "trace-toc.xml")], 30)
-              for schema in ("context-switch", "thread-state"):
-                  xpath = f'/trace-toc/run[@number="1"]/data/table[@schema="{schema}"]'
-                  run(schema, ["export", "--input", trace, "--xpath", xpath,
-                               "--output", str(root / (schema + ".xml"))], 30)
-          PY
-          python3 - "$output" <<'PY'
+          mkdir -p "$RUNNER_TEMP/heartbeat-control"
+          python3 - "$RUNNER_TEMP/heartbeat-control" <<'PY'
           import json
           from pathlib import Path
+          import signal
+          import subprocess
           import sys
-          import xml.etree.ElementTree as ET
+          import time
 
-          root = Path(sys.argv[1])
-          target = json.loads((root / "worker.json").read_text())
+          output = Path(sys.argv[1])
+          worker_code = (
+              "import time\n"
+              "while True:\n"
+              "    print(time.monotonic_ns(), flush=True)\n"
+              "    time.sleep(0.01)\n"
+          )
+          worker_path = output / "worker-ns.txt"
+          observer = []
+          stop_begin = resume_end = None
 
-          def identifier(element, name):
-              if element is None:
-                  return None
-              field = element.find(name)
-              for value in (element.get(name), field.text if field is not None else None):
-                  if value:
-                      try:
-                          return int(value, 16 if value.lower().startswith("0x") else 10)
-                      except ValueError:
-                          continue
-              return None
+          with worker_path.open("w") as stream, subprocess.Popen(
+              [sys.executable, "-u", "-c", worker_code], stdout=stream
+          ) as worker:
+              try:
+                  deadline = time.monotonic() + 5
+                  while worker_path.stat().st_size == 0:
+                      if worker.poll() is not None or time.monotonic() >= deadline:
+                          raise RuntimeError("Worker did not begin sampling")
+                      time.sleep(0.01)
 
-          reports = {}
-          for schema in ("context-switch", "thread-state"):
-              path = root / (schema + ".xml")
-              rows = matching = 0
-              definitions = {}
-              if path.is_file():
-                  for _, element in ET.iterparse(path):
-                      if element.tag != "row":
-                          continue
-                      rows += 1
-                      for node in element.iter():
-                          if node.tag in ("thread", "process") and node.get("id"):
-                              definitions[node.get("id")] = node
-                      thread = element.find("thread")
-                      if thread is not None:
-                          thread = definitions.get(thread.get("ref"), thread)
-                      process = element.find("process")
-                      if process is None and thread is not None:
-                          process = thread.find("process")
-                      if process is not None:
-                          process = definitions.get(process.get("ref"), process)
-                      if identifier(thread, "tid") == target["tid"] and identifier(process, "pid") == target["pid"]:
-                          matching += 1
-                      element.clear()
-              reports[schema] = {"rows": rows, "target_rows": matching}
-          report = json.dumps(reports, indent=2)
-          (root / "summary.json").write_text(report + "\n")
+                  start = time.monotonic_ns()
+                  while True:
+                      now = time.monotonic_ns()
+                      observer.append(now)
+                      if stop_begin is None and now - start >= 350_000_000:
+                          stop_begin = time.monotonic_ns()
+                          worker.send_signal(signal.SIGSTOP)
+                      elif stop_begin is not None and resume_end is None and now - stop_begin >= 350_000_000:
+                          worker.send_signal(signal.SIGCONT)
+                          resume_end = time.monotonic_ns()
+                      elif resume_end is not None and now - resume_end >= 350_000_000:
+                          break
+                      time.sleep(0.01)
+              finally:
+                  if worker.poll() is None:
+                      worker.kill()
+                  worker.wait()
+
+          worker_times = [int(line) for line in worker_path.read_text().splitlines() if line]
+          (output / "observer-ns.txt").write_text("".join(f"{stamp}\n" for stamp in observer))
+
+          def gaps(samples):
+              return [(first, last, (last - first) / 1e6) for first, last in zip(samples, samples[1:])]
+
+          def during_pause(samples):
+              return [gap for gap in gaps(samples) if gap[0] < resume_end and gap[1] > stop_begin]
+
+          worker_pause = during_pause(worker_times)
+          observer_pause = during_pause(observer)
+          worker_gap = max(worker_pause, key=lambda gap: gap[2], default=(0, 0, 0))
+          observer_max = max((gap[2] for gap in observer_pause), default=0)
+          pre_count = sum(stamp < stop_begin for stamp in worker_times)
+          post_count = sum(stamp > resume_end for stamp in worker_times)
+          study = {
+              "stop_monotonic_ns": stop_begin,
+              "resume_monotonic_ns": resume_end,
+              "injected_pause_ms": (resume_end - stop_begin) / 1e6,
+              "worker_gap_start_ns": worker_gap[0],
+              "worker_gap_end_ns": worker_gap[1],
+              "worker_gap_ms": worker_gap[2],
+              "observer_max_gap_ms": observer_max,
+              "worker_samples_before": pre_count,
+              "worker_samples_after": post_count,
+              "observer_samples_during": sum(stop_begin < stamp < resume_end for stamp in observer)
+          }
+          report = json.dumps(study, indent=2)
+          (output / "summary.json").write_text(report + "\n")
           print(report)
-          commands = json.loads((root / "commands.json").read_text())
-          if commands["record"]["timed_out"] or commands["record"]["exit"] != 0:
-              sys.exit("The targeted recording did not close normally")
-          if not all(item["target_rows"] for item in reports.values()):
-              sys.exit("Control thread not verified in both scheduler tables")
+          if (pre_count < 5 or post_count < 5 or study["observer_samples_during"] < 5
+                  or worker_gap[2] < study["injected_pause_ms"] * 0.9
+                  or observer_max >= study["injected_pause_ms"] * 0.5):
+              sys.exit("The injected pause could not be distinguished from observer delay")
           PY
 
-      - name: Preserve control capture and export
+      - name: Preserve raw samples and summary
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: scheduler-capture-control
-          path: ${{ runner.temp }}/scheduler-control
+          name: heartbeat-control
+          path: ${{ runner.temp }}/heartbeat-control
           retention-days: 7
