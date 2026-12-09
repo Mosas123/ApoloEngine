@@ -1853,7 +1853,7 @@ final class HTTPStreamTests: XCTestCase {
         for index in orders.indices {
             let order = orders[(start + index) % orders.count]
             let round = index + 1
-            await checkPrefetchDispatchGroupControl(round: round)
+            await checkPairedPrefetchWakeControls(round: round)
             for mode in order {
                 let drained = await exerciseIntegratedPrefetchCancellation(
                     bounded: true, mode: mode, round: round
@@ -1863,31 +1863,72 @@ final class HTTPStreamTests: XCTestCase {
         }
     }
 
-    private func checkPrefetchDispatchGroupControl(round: Int) async {
-        let gate = CancellationReadGate()
+    private struct PrefetchWakeControl: Sendable {
+        let name: String
+        let wait: @Sendable (DispatchTime) -> DispatchTimeoutResult
+        let signal: @Sendable () -> Void
+        let events = CancellationReadGate()
+    }
+
+    private func checkPairedPrefetchWakeControls(round: Int) async {
         let group = DispatchGroup()
         group.enter()
-        let reader = DispatchQueue(label: "g22.prefetch-group-control", qos: .userInitiated)
-        reader.async {
-            let deadline = DispatchTime.now() + 5
-            gate.trace("control.enter")
-            let result = group.wait(timeout: deadline)
-            gate.trace(result == .success ? "control.success" : "control.timeout")
+        let semaphore = DispatchSemaphore(value: 0)
+        let groupControl = PrefetchWakeControl(
+            name: "group",
+            wait: { group.wait(timeout: $0) },
+            signal: { group.leave() }
+        )
+        let semaphoreControl = PrefetchWakeControl(
+            name: "semaphore",
+            wait: { semaphore.wait(timeout: $0) },
+            signal: { _ = semaphore.signal() }
+        )
+        let ordered = round.isMultiple(of: 2)
+            ? [semaphoreControl, groupControl] : [groupControl, semaphoreControl]
+
+        // Give both readers the same deadline and QoS. Each records into a
+        // separate gate so the waiters do not contend for the same trace lock.
+        let deadline = DispatchTime.now() + 5
+        for control in ordered {
+            let reader = DispatchQueue(label: "g22.prefetch-control.\(control.name)", qos: .userInitiated)
+            reader.async {
+                control.events.trace("enter")
+                let result = control.wait(deadline)
+                control.events.trace(result == .success ? "success" : "timeout")
+            }
         }
-        let ready = await Self.awaitCancellationGate(seconds: 5, ready: { gate.hasPhase("control.enter") })
-        gate.trace("control.signal")
-        group.leave()
-        let finished = await Self.awaitCancellationGate(seconds: 8, ready: {
-            gate.hasPhase("control.success") || gate.hasPhase("control.timeout")
+
+        let ready = await Self.awaitCancellationGate(seconds: 5, ready: {
+            ordered.allSatisfy { $0.events.hasPhase("enter") }
         })
-        let success = gate.hasPhase("control.success")
-        let outcome = success ? "success" : (finished ? "timeout" : "missing")
-        let ms = gate.intervalMS(from: "control.signal", to: "control.\(outcome)")
-        print("G22_PREFETCH_GROUP_CONTROL round=\(round) ready=\(ready) outcome=\(outcome) signalToReturnMs=\(ms)")
-        XCTAssertTrue(ready && finished && success, "DispatchGroup control round \(round)")
-        if let ms = Double(ms) {
-            XCTAssertGreaterThanOrEqual(ms, 0, "DispatchGroup control round \(round)")
-            XCTAssertLessThanOrEqual(ms, 1000, "DispatchGroup control round \(round)")
+        // Always signal both primitives, including if readiness timed out.
+        var signalTimes: [UInt64] = []
+        for control in ordered {
+            let signalTime = DispatchTime.now().uptimeNanoseconds
+            signalTimes.append(signalTime)
+            control.events.trace("beforeSignal", ns: signalTime)
+            control.signal()
+            control.events.trace("afterSignal")
+        }
+        let signalSkewMs = Double(signalTimes[1] - signalTimes[0]) / 1e6
+        let finished = await Self.awaitCancellationGate(seconds: 8, ready: {
+            ordered.allSatisfy { $0.events.hasPhase("success") || $0.events.hasPhase("timeout") }
+        })
+        for control in ordered {
+            let events = control.events
+            let success = events.hasPhase("success")
+            let outcome = success ? "success" : (events.hasPhase("timeout") ? "timeout" : "missing")
+            let elapsed = events.intervalMS(from: "beforeSignal", to: outcome)
+            let label = "round=\(round) primitive=\(control.name) first=\(ordered[0].name)"
+            print("G22_PREFETCH_PAIRED_CONTROL \(label) ready=\(ready) outcome=\(outcome) "
+                  + "signalSkewMs=\(signalSkewMs) signalToReturnMs=\(elapsed) "
+                  + "signalCallMs=\(events.intervalMS(from: "beforeSignal", to: "afterSignal"))")
+            XCTAssertTrue(ready && finished && success, label)
+            if let ms = Double(elapsed) {
+                XCTAssertGreaterThanOrEqual(ms, 0, label)
+                XCTAssertLessThanOrEqual(ms, 1000, label)
+            }
         }
     }
 

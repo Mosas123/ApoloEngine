@@ -45,7 +45,12 @@ jobs:
           subprocess.check_call(["git","merge-base","--is-ancestor",comparison_head,"HEAD"])
           probe_head = "279b6857db47fd969eba31c71eba64173675449e"
           subprocess.check_call(["git","merge-base","--is-ancestor",probe_head,"HEAD"])
-          matrix_delta = set(subprocess.check_output(["git","diff","--name-only",probe_head,"HEAD"],text=True).splitlines())
+          matrix_head = "4c124193406b0832a4cf2491949140d9b3b7160b"
+          subprocess.check_call(["git","merge-base","--is-ancestor",matrix_head,"HEAD"])
+          paired_delta = set(subprocess.check_output(["git","diff","--name-only",matrix_head,"HEAD"],text=True).splitlines())
+          assert paired_delta == {".github/workflows/ci.yml","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, paired_delta
+          print("G22_PREFETCH_PAIRED_CONTROL_SCOPE_PASS")
+          matrix_delta = set(subprocess.check_output(["git","diff","--name-only",probe_head,matrix_head],text=True).splitlines())
           assert matrix_delta == {".github/workflows/ci.yml","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, matrix_delta
           print("G22_PREFETCH_RUNNER_ROTATION_SCOPE_PASS")
           probe_delta = set(subprocess.check_output(["git","diff","--name-only",comparison_head,probe_head],text=True).splitlines())
