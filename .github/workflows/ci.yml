@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cohort: [suite, full-first, markers-first, off-first, scheduler-trace]
+        cohort: [suite, full-first, markers-first, off-first, scheduler-trace, clear-queue]
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -63,7 +63,12 @@ jobs:
           subprocess.check_call(["git","merge-base","--is-ancestor",traced_suite_head,"HEAD"])
           handshake_head = "52f3a0a4c391bc14f6ef1f59d3a60158d4555224"
           subprocess.check_call(["git","merge-base","--is-ancestor",handshake_head,"HEAD"])
-          finalization_delta = set(subprocess.check_output(["git","diff","--name-only",handshake_head,"HEAD"],text=True).splitlines())
+          finalization_head = "4425e7ed873cf2d63319ba525ab4012635476b8d"
+          subprocess.check_call(["git","merge-base","--is-ancestor",finalization_head,"HEAD"])
+          recording_control_delta = set(subprocess.check_output(["git","diff","--name-only",finalization_head,"HEAD"],text=True).splitlines())
+          assert recording_control_delta == {".github/scripts/prefetch_scheduler_trace.py",".github/workflows/ci.yml"}, recording_control_delta
+          print("G22_SCHEDULER_RECORDING_CONTROL_SCOPE_PASS")
+          finalization_delta = set(subprocess.check_output(["git","diff","--name-only",handshake_head,finalization_head],text=True).splitlines())
           assert finalization_delta == {".github/scripts/prefetch_scheduler_trace.py",".github/workflows/ci.yml"}, finalization_delta
           print("G22_SCHEDULER_NATURAL_FINALIZATION_SCOPE_PASS")
           handshake_delta = set(subprocess.check_output(["git","diff","--name-only",traced_suite_head,handshake_head],text=True).splitlines())
@@ -383,6 +388,8 @@ jobs:
             full-first) selection=("-only-testing:$probe" -parallel-testing-enabled NO) ;;
             markers-first) selection=("-only-testing:${probe}MarkersFirst" -parallel-testing-enabled NO) ;;
             off-first) selection=("-only-testing:${probe}OffFirst" -parallel-testing-enabled NO) ;;
+            clear-queue) selection=("-only-testing:ApoloEngineTests/HTTPStreamTests/testFiniteSuccessorClearQueueDuringBlockedOpen"
+                                    -parallel-testing-enabled NO -test-iterations 12 -test-repetition-relaunch-enabled YES) ;;
             *) exit 1 ;;
           esac
           xcodebuild test \

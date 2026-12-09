@@ -155,12 +155,12 @@ def capture(recorder_args, test_args, output, record_seconds):
     return test_status, confirmation
 
 
-def read_trace_index(source, toc, log):
+def read_trace_index(source, toc, log, timeout=90):
     try:
         with log.open("wb") as output:
             result = subprocess.run(
                 ["xcrun", "xctrace", "export", "--input", str(source), "--toc", "--output", str(toc)],
-                stdout=output, stderr=subprocess.STDOUT, timeout=90, check=False,
+                stdout=output, stderr=subprocess.STDOUT, timeout=timeout, check=False,
             )
         if result.returncode == 0 and toc.is_file():
             root = ET.parse(toc).getroot()
@@ -322,6 +322,38 @@ def export_index(trace, output):
     return windows > 0
 
 
+def raw_capture_sizes(trace):
+    return [item.stat().st_size for item in trace.glob("*/Attachments/*.atrc") if item.is_file()]
+
+
+def run_recording_controls(output, points_of_interest):
+    # Run after the primary capture so these recordings cannot warm up its workload.
+    variants = [("system", [])]
+    if points_of_interest:
+        variants.append(("system-poi", ["--instrument", "Points of Interest"]))
+    for name, instruments in variants:
+        directory = output / f"trace-control-{name}"
+        directory.mkdir()
+        trace = directory / "control.trace"
+        recording_log = directory / "recording.log"
+        started = time.monotonic()
+        with recording_log.open("wb") as log:
+            proc = subprocess.Popen(
+                ["xcrun", "xctrace", "record", "--template", "System Trace",
+                 "--all-processes", "--time-limit", "5s", "--no-prompt",
+                 "--output", str(trace), *instruments],
+                stdout=log, stderr=subprocess.STDOUT,
+            )
+            status, finalization = finalize_recording(proc, started + 60)
+        raw = raw_capture_sizes(trace)
+        schemas = read_trace_index(
+            trace, directory / "trace-toc.xml", directory / "export.log", timeout=30,
+        ) if trace.is_dir() else []
+        print(f"G22_SCHEDULER_RECORD_CONTROL variant={name} exit={status} finalization={finalization} "
+              f"raw_count={len(raw)} raw_bytes={sum(raw)} template_saved={(trace / 'form.template').is_file()} "
+              f"scheduler_tables={has_scheduler_tables(schemas)}", flush=True)
+
+
 def main():
     temp = pathlib.Path(os.environ["RUNNER_TEMP"])
     output = temp / "prefetch-scheduler"
@@ -388,10 +420,11 @@ def main():
         "-maximum-test-execution-time-allowance", "300",
     ]
     test_status, confirmed = capture(recorder, test, output, record_seconds)
-    raw = [item.stat().st_size for item in trace.glob("*/Attachments/*.atrc") if item.is_file()]
+    raw = raw_capture_sizes(trace)
     print(f"G22_SCHEDULER_RAW_CAPTURE count={len(raw)} bytes={sum(raw)} "
           f"template_saved={(trace / 'form.template').is_file()}", flush=True)
     marker_count = sum("G22_SCHEDULER_EVENT " in line for line in (output / "xcodebuild.log").read_text().splitlines())
+    run_recording_controls(output, points_of_interest)
     sched_tables = export_index(trace, output)
     print(f"G22_SCHEDULER_RESULT test_exit={test_status} marker_count={marker_count} "
           f"scheduler_tables={sched_tables} start_confirmed={confirmed}")
