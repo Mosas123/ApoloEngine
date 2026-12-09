@@ -10,7 +10,7 @@ permissions:
 jobs:
   capture:
     runs-on: macos-26
-    timeout-minutes: 12
+    timeout-minutes: 5
     steps:
       - uses: maxim-lobanov/setup-xcode@v1.7.0
         with:
@@ -43,16 +43,55 @@ jobs:
           test -s "$output/worker.json"
           cat "$output/worker.json"
           xcodebuild -version
-          xcrun xctrace record --template 'System Trace' --all-processes \
-            --time-limit 5s --no-prompt --output "$output/control.trace" \
-            2>&1 | tee "$output/record.log"
-          xcrun xctrace export --input "$output/control.trace" --toc \
-            --output "$output/trace-toc.xml" 2>&1 | tee "$output/TOC.log"
-          for schema in context-switch thread-state; do
-            xpath="/trace-toc/run[@number=\"1\"]/data/table[@schema=\"$schema\"]"
-            xcrun xctrace export --input "$output/control.trace" --xpath "$xpath" \
-              --output "$output/$schema.xml" >"$output/$schema.log" 2>&1 || cat "$output/$schema.log"
-          done
+          python3 - "$output" <<'PY'
+          import json, os, signal, subprocess, sys, time
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          target = json.loads((root / "worker.json").read_text())
+          trace = str(root / "control.trace")
+          commands = {}
+
+          def run(label, args, timeout):
+              started = time.monotonic()
+              with (root / (label + ".log")).open("w") as log:
+                  process = subprocess.Popen(
+                      ["xcrun", "xctrace", *args], stdout=log,
+                      stderr=subprocess.STDOUT, start_new_session=True
+                  )
+                  timed_out = False
+                  try:
+                      process.wait(timeout)
+                  except subprocess.TimeoutExpired:
+                      timed_out = True
+                      try:
+                          os.killpg(process.pid, signal.SIGINT)
+                      except ProcessLookupError:
+                          pass
+                      try:
+                          process.wait(5)
+                      except subprocess.TimeoutExpired:
+                          try:
+                              os.killpg(process.pid, signal.SIGKILL)
+                          except ProcessLookupError:
+                              pass
+                          process.wait()
+              commands[label] = {
+                  "exit": process.returncode, "timed_out": timed_out,
+                  "elapsed_seconds": round(time.monotonic() - started, 3),
+              }
+              (root / "commands.json").write_text(json.dumps(commands, indent=2) + "\n")
+              print(label, commands[label], flush=True)
+
+          run("record", ["record", "--template", "System Trace", "--attach", str(target["pid"]),
+                         "--time-limit", "5s", "--no-prompt", "--output", trace], 30)
+          if Path(trace).is_dir():
+              run("TOC", ["export", "--input", trace, "--toc", "--output", str(root / "trace-toc.xml")], 30)
+              for schema in ("context-switch", "thread-state"):
+                  xpath = f'/trace-toc/run[@number="1"]/data/table[@schema="{schema}"]'
+                  run(schema, ["export", "--input", trace, "--xpath", xpath,
+                               "--output", str(root / (schema + ".xml"))], 30)
+          PY
           python3 - "$output" <<'PY'
           import json
           from pathlib import Path
@@ -102,6 +141,9 @@ jobs:
           report = json.dumps(reports, indent=2)
           (root / "summary.json").write_text(report + "\n")
           print(report)
+          commands = json.loads((root / "commands.json").read_text())
+          if commands["record"]["timed_out"] or commands["record"]["exit"] != 0:
+              sys.exit("The targeted recording did not close normally")
           if not all(item["target_rows"] for item in reports.values()):
               sys.exit("Control thread not verified in both scheduler tables")
           PY
