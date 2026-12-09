@@ -53,7 +53,12 @@ jobs:
           subprocess.check_call(["git","merge-base","--is-ancestor",primitive_head,"HEAD"])
           scheduler_head = "e365581ce94ee8cec9285d9ecbf43a90dda9cac8"
           subprocess.check_call(["git","merge-base","--is-ancestor",scheduler_head,"HEAD"])
-          boot_delta = set(subprocess.check_output(["git","diff","--name-only",scheduler_head,"HEAD"],text=True).splitlines())
+          retry_head = "f800b8a2dbc6f00abd0eea1dd1b315f5164a3baf"
+          subprocess.check_call(["git","merge-base","--is-ancestor",retry_head,"HEAD"])
+          build_delta = set(subprocess.check_output(["git","diff","--name-only",retry_head,"HEAD"],text=True).splitlines())
+          assert build_delta == {".github/scripts/prefetch_scheduler_trace.py",".github/workflows/ci.yml"}, build_delta
+          print("G22_SCHEDULER_BUILD_RECOVERY_SCOPE_PASS")
+          boot_delta = set(subprocess.check_output(["git","diff","--name-only",scheduler_head,retry_head],text=True).splitlines())
           assert boot_delta == {".github/scripts/prefetch_scheduler_trace.py",".github/workflows/ci.yml"}, boot_delta
           print("G22_SCHEDULER_BOOT_RECOVERY_SCOPE_PASS")
           scheduler_delta = set(subprocess.check_output(["git","diff","--name-only",primitive_head,scheduler_head],text=True).splitlines())
@@ -318,6 +323,7 @@ jobs:
           PY
 
       - name: Build
+        if: matrix.cohort != 'scheduler-trace'
         run: |
           set -o pipefail
           xcodebuild build \

@@ -99,7 +99,18 @@ def main():
             ["xcrun", "simctl", "bootstatus", udid, "-b"], stdout=log, stderr=subprocess.STDOUT
         )
         try:
-            subprocess.run(["xcodebuild", "build-for-testing", *xcode], check=True, timeout=240)
+            # This is the only build in the trace job. The workflow's job
+            # deadline bounds compilation separately from the XCTest limits.
+            with (output / "build-for-testing.log").open("w") as build_log:
+                build = subprocess.Popen(
+                    ["xcodebuild", "build-for-testing", *xcode],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                )
+                for line in build.stdout:
+                    print(line, end="")
+                    build_log.write(line)
+                if build.wait():
+                    raise SystemExit(f"build-for-testing failed: {build.returncode}")
             boot_status = boot.wait(timeout=360)
         finally:
             if boot.poll() is None:
