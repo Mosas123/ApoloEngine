@@ -1,0 +1,115 @@
+name: Scheduler capture control
+
+on:
+  push:
+    branches: [lab/scheduler-control-20261209]
+
+permissions:
+  contents: read
+
+jobs:
+  capture:
+    runs-on: macos-26
+    timeout-minutes: 12
+    steps:
+      - uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: '26.6'
+
+      - name: Record a known thread and validate scheduler rows
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir scheduler-control
+          output="$RUNNER_TEMP/scheduler-control"
+          python3 -u - >"$output/worker.json" <<'PY' &
+          import json, os, threading, time
+
+          print(json.dumps({"pid": os.getpid(), "tid": threading.get_native_id()}))
+          limit = time.monotonic() + 60
+          while time.monotonic() < limit:
+              busy_until = time.monotonic() + 0.004
+              while time.monotonic() < busy_until:
+                  pass
+              time.sleep(0.006)
+          PY
+          worker=$!
+          trap 'kill "$worker" 2>/dev/null || true' EXIT
+          for i in {1..50}; do
+            if test -s "$output/worker.json"; then break; fi
+            sleep 0.1
+          done
+          test -s "$output/worker.json"
+          cat "$output/worker.json"
+          xcodebuild -version
+          xcrun xctrace record --template 'System Trace' --all-processes \
+            --time-limit 5s --no-prompt --output "$output/control.trace" \
+            2>&1 | tee "$output/record.log"
+          xcrun xctrace export --input "$output/control.trace" --toc \
+            --output "$output/trace-toc.xml" 2>&1 | tee "$output/TOC.log"
+          for schema in context-switch thread-state; do
+            xpath="/trace-toc/run[@number=\"1\"]/data/table[@schema=\"$schema\"]"
+            xcrun xctrace export --input "$output/control.trace" --xpath "$xpath" \
+              --output "$output/$schema.xml" >"$output/$schema.log" 2>&1 || cat "$output/$schema.log"
+          done
+          python3 - "$output" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+          import xml.etree.ElementTree as ET
+
+          root = Path(sys.argv[1])
+          target = json.loads((root / "worker.json").read_text())
+
+          def identifier(element, name):
+              if element is None:
+                  return None
+              field = element.find(name)
+              for value in (element.get(name), field.text if field is not None else None):
+                  if value:
+                      try:
+                          return int(value, 16 if value.lower().startswith("0x") else 10)
+                      except ValueError:
+                          continue
+              return None
+
+          reports = {}
+          for schema in ("context-switch", "thread-state"):
+              path = root / (schema + ".xml")
+              rows = matching = 0
+              definitions = {}
+              if path.is_file():
+                  for _, element in ET.iterparse(path):
+                      if element.tag != "row":
+                          continue
+                      rows += 1
+                      for node in element.iter():
+                          if node.tag in ("thread", "process") and node.get("id"):
+                              definitions[node.get("id")] = node
+                      thread = element.find("thread")
+                      if thread is not None:
+                          thread = definitions.get(thread.get("ref"), thread)
+                      process = element.find("process")
+                      if process is None and thread is not None:
+                          process = thread.find("process")
+                      if process is not None:
+                          process = definitions.get(process.get("ref"), process)
+                      if identifier(thread, "tid") == target["tid"] and identifier(process, "pid") == target["pid"]:
+                          matching += 1
+                      element.clear()
+              reports[schema] = {"rows": rows, "target_rows": matching}
+          report = json.dumps(reports, indent=2)
+          (root / "summary.json").write_text(report + "\n")
+          print(report)
+          if not all(item["target_rows"] for item in reports.values()):
+              sys.exit("Control thread not verified in both scheduler tables")
+          PY
+
+      - name: Preserve control capture and export
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scheduler-capture-control
+          path: ${{ runner.temp }}/scheduler-control
+          retention-days: 7
