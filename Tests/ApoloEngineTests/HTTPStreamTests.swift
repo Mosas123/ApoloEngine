@@ -1867,7 +1867,7 @@ final class HTTPStreamTests: XCTestCase {
         for index in orders.indices {
             let order = orders[(start + index) % orders.count]
             let round = index + 1
-            await checkPairedPrefetchWakeControls(round: round)
+            await checkPairedPrefetchWakeControls(round: round, captureScheduler: captureScheduler)
             for mode in order {
                 let groupFirst = (index + (firstPrimitive == .group ? 0 : 1)).isMultiple(of: 2)
                 let primitives: [PrefetchWakePrimitive] = groupFirst
@@ -1887,22 +1887,30 @@ final class HTTPStreamTests: XCTestCase {
         let name: String
         let wait: @Sendable (DispatchTime) -> DispatchTimeoutResult
         let signal: @Sendable () -> Void
-        let events = CancellationReadGate()
+        let events: CancellationReadGate
     }
 
-    private func checkPairedPrefetchWakeControls(round: Int) async {
+    private func checkPairedPrefetchWakeControls(round: Int, captureScheduler: Bool) async {
+        let groupMarker = captureScheduler ? PrefetchSchedulerMarker(trial: "round=\(round) control=group") : nil
+        let semaphoreMarker = captureScheduler ? PrefetchSchedulerMarker(trial: "round=\(round) control=semaphore") : nil
+        defer {
+            groupMarker?.report()
+            semaphoreMarker?.report()
+        }
         let group = DispatchGroup()
         group.enter()
         let semaphore = DispatchSemaphore(value: 0)
         let groupControl = PrefetchWakeControl(
             name: "group",
             wait: { group.wait(timeout: $0) },
-            signal: { group.leave() }
+            signal: { group.leave() },
+            events: CancellationReadGate(scheduler: groupMarker)
         )
         let semaphoreControl = PrefetchWakeControl(
             name: "semaphore",
             wait: { semaphore.wait(timeout: $0) },
-            signal: { _ = semaphore.signal() }
+            signal: { _ = semaphore.signal() },
+            events: CancellationReadGate(scheduler: semaphoreMarker)
         )
         let ordered = round.isMultiple(of: 2)
             ? [semaphoreControl, groupControl] : [groupControl, semaphoreControl]
@@ -3388,22 +3396,22 @@ private final class PrefetchSchedulerMarker: @unchecked Sendable {
     private let trial: String
     private let log = OSLog(subsystem: "org.apoloengine.tests", category: .pointsOfInterest)
     private let lock = NSLock()
-    private var events: [(phase: String, tid: UInt64, ns: UInt64)] = []
+    private var events: [(phase: String, tid: UInt64, ns: UInt64, unixNS: Int64)] = []
 
     init(trial: String) {
         self.trial = trial
     }
 
     func record(_ phase: String, ns: UInt64) {
-        guard phase.hasPrefix("probe.") || phase == "worker.readReturned" || phase == "test.cancelReturned" else {
-            return
-        }
+        guard phase.hasPrefix("probe.") || phase == "worker.readReturned" || phase == "test.cancelReturned"
+                || ["enter", "beforeSignal", "afterSignal", "success", "timeout"].contains(phase) else { return }
+        let unixNS = Int64(Date().timeIntervalSince1970 * 1_000_000_000)
         var tid: UInt64 = 0
         pthread_threadid_np(nil, &tid)
         os_signpost(.event, log: log, name: "PrefetchWake",
                     "%{public}@ phase=%{public}@ tid=%{public}llu uptimeNs=%{public}llu", trial, phase, tid, ns)
         lock.lock()
-        events.append((phase, tid, ns))
+        events.append((phase, tid, ns, unixNS))
         lock.unlock()
     }
 
@@ -3412,7 +3420,7 @@ private final class PrefetchSchedulerMarker: @unchecked Sendable {
         let snapshot = events
         lock.unlock()
         for event in snapshot.sorted(by: { $0.ns < $1.ns }) {
-            print("G22_SCHEDULER_EVENT \(trial) pid=\(ProcessInfo.processInfo.processIdentifier) tid=\(event.tid) phase=\(event.phase) uptimeNs=\(event.ns)")
+            print("G22_SCHEDULER_EVENT \(trial) pid=\(ProcessInfo.processInfo.processIdentifier) tid=\(event.tid) phase=\(event.phase) uptimeNs=\(event.ns) unixNs=\(event.unixNS)")
         }
     }
 }
