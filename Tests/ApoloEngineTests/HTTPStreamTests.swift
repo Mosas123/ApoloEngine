@@ -2850,6 +2850,110 @@ final class HTTPStreamTests: XCTestCase {
         print("G22_REMOTE_ORIGIN frames=\(pcm.frames) exact=\(pcm.pcm == reference.bytes) retired=\(afterStop == nil)")
     }
 
+    func testExperimentalRemoteReadFailureReconstructsCommittedPCM() async throws {
+        let originalURL = URL(string: "https://mock.local/g22-read-failure.flac")!
+        let renewedURL = URL(string: "https://mock.local/g22-read-renewed.flac")!
+        let payload = makeRecoveryFLAC(rate: 48_000, blocks: 128)
+        let failedOffset = 1 << 20
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.setScopedPayload(payload, for: originalURL)
+        MockURLProtocol.setScopedPayload(payload, for: renewedURL)
+        defer {
+            MockURLProtocol.resetFailures()
+            MockURLProtocol.removeScopedPayload(for: originalURL)
+            MockURLProtocol.removeScopedPayload(for: renewedURL)
+        }
+        let reference = try decodeIntegratedHandoffPCM(renewedURL)
+        MockURLProtocol.resetFailures()
+
+        let events = DiagnosticEvents()
+        let epoch: UInt64 = 984
+        let capture = FiniteAcceptanceCapture(oldEpoch: 983, newEpoch: epoch)
+        let (prefixes, prefixSink) = AsyncStream<FiniteDecoderLease.CommittedPrefix>.makeStream(
+            bufferingPolicy: .bufferingNewest(1))
+        let host = LibavcodecAudioHost(onState: { state, observedEpoch in
+            guard observedEpoch == epoch else { return }
+            switch state {
+            case .failed(let reason): events.append("failed:\(reason)")
+            case .finished: events.append("finished")
+            default: break
+            }
+        }, onTime: { _, _ in }, onTrackChange: { _, _ in }, diagnostics: AudioDiagnostics())
+        defer {
+            prefixSink.finish()
+            host.stop()
+        }
+        host.volume = 0
+        host.configure(equalizer: .flat, limiterEnabled: false, trackGainDB: 0)
+        host.setFiniteCommitObserver { buffer, observedEpoch in
+            capture.record(buffer, epoch: observedEpoch)
+            if observedEpoch == epoch, events.claimOnce() {
+                MockURLProtocol.configureFailure(offset: failedOffset, remaining: 1, status: 400)
+            }
+        }
+        host.load(url: originalURL, httpHeaders: [:], epoch: epoch,
+                  finiteCancellation: FiniteReadCancellation(), sessionConfiguration: makeConfiguration(),
+                  firstCommittedPrefix: { prefix in _ = prefixSink.yield(prefix) })
+        guard await Self.awaitCancellationGate(seconds: 20, ready: {
+            events.snapshot().contains { $0.hasPrefix("failed:") || $0 == "finished" }
+        }) else {
+            XCTFail("No terminal state after the FLAC range fault")
+            return
+        }
+        let terminalStates = events.snapshot()
+        let received = capture.snapshot()
+        let committedFrames = await host.finiteOriginFramesForAcceptance()
+        let requestsAtFault = MockURLProtocol.requests(at: failedOffset)
+        print("G22_REMOTE_READ_FAULT terminal=\(terminalStates) frames=\(received.frames) requestsAtFault=\(requestsAtFault)")
+        XCTAssertEqual(requestsAtFault, 1)
+        guard terminalStates.contains(where: { $0.hasPrefix("failed:") }) else {
+            XCTFail("A failed HTTP range was surfaced as normal completion")
+            return
+        }
+        XCTAssertFalse(received.invalid)
+        XCTAssertGreaterThan(received.frames, 4096)
+        XCTAssertLessThan(received.frames, reference.frames)
+        XCTAssertEqual(committedFrames, Int64(received.frames))
+        XCTAssertEqual(received.pcm, Data(reference.bytes.prefix(received.pcm.count)))
+
+        prefixSink.finish()
+        var iterator = prefixes.makeAsyncIterator()
+        let initialPrefix = await iterator.next()
+        let initial = try XCTUnwrap(initialPrefix)
+        XCTAssertEqual(initial.epoch, epoch)
+        let failedBoundary = FiniteDecoderLease.CommittedPrefix(
+            stamp: initial.stamp, epoch: initial.epoch, frames: Int64(received.frames),
+            rate: initial.rate, digest: Data(SHA256.hash(data: received.pcm)))
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: renewedURL, configuration: makeConfiguration(),
+            cancellation: FiniteReadCancellation(boundedReceiveEnabled: true),
+            expectedLength: payload.count, expectedDigest: Data(SHA256.hash(data: payload)))
+        guard verified.verdict == .match else {
+            XCTFail("Renewed fixture failed identity verification: \(verified.verdict)")
+            return
+        }
+
+        let producer = FiniteDecoderLease.Producer()
+        let lease: FiniteDecoderLease = try await withCheckedThrowingContinuation { continuation in
+            if !producer.submit(verified: verified, prefix: failedBoundary, deadline: .now() + 2,
+                                completion: { continuation.resume(with: $0) }) {
+                continuation.resume(throwing: CancellationError())
+            }
+        }
+        let owner = try XCTUnwrap(lease.take(stamp: failedBoundary.stamp, epoch: epoch,
+                                            boundary: failedBoundary.frames, rate: failedBoundary.rate,
+                                            deadline: .now() + 2))
+        defer { try? owner.close() }
+        var suffix = Data()
+        while let buffer = try owner.read(stamp: failedBoundary.stamp, epoch: epoch) {
+            suffix.append(try XCTUnwrap(FiniteAcceptanceCapture.bytes(buffer)))
+        }
+        XCTAssertEqual(received.pcm + suffix, reference.bytes)
+        try owner.close()
+        print("G22_REMOTE_READ_RECONSTRUCT committedFrames=\(received.frames) suffixBytes=\(suffix.count) "
+              + "exact=\(received.pcm + suffix == reference.bytes)")
+    }
+
     func testExperimentalVerifiedLeaseRequiresMatchingPCMPrefix() throws {
         for rate: Int32 in [44_100, 48_000] {
             let url = URL(string: "https://mock.local/g22-prefix-\(rate).flac")!
