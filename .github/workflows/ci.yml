@@ -14,7 +14,11 @@ concurrency:
 
 jobs:
   build-and-test:
-    name: Build + test (iOS Simulator)
+    name: iOS Simulator / ${{ matrix.cohort }}
+    strategy:
+      fail-fast: false
+      matrix:
+        cohort: [suite, full-first, markers-first, off-first]
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -39,7 +43,12 @@ jobs:
           subprocess.check_call(["git","merge-base","--is-ancestor",trace_head,"HEAD"])
           comparison_head = "28b33bfce03eb29fbedf7462b7441fa9eaf07aa7"
           subprocess.check_call(["git","merge-base","--is-ancestor",comparison_head,"HEAD"])
-          probe_delta = set(subprocess.check_output(["git","diff","--name-only",comparison_head,"HEAD"],text=True).splitlines())
+          probe_head = "279b6857db47fd969eba31c71eba64173675449e"
+          subprocess.check_call(["git","merge-base","--is-ancestor",probe_head,"HEAD"])
+          matrix_delta = set(subprocess.check_output(["git","diff","--name-only",probe_head,"HEAD"],text=True).splitlines())
+          assert matrix_delta == {".github/workflows/ci.yml","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, matrix_delta
+          print("G22_PREFETCH_RUNNER_ROTATION_SCOPE_PASS")
+          probe_delta = set(subprocess.check_output(["git","diff","--name-only",comparison_head,probe_head],text=True).splitlines())
           assert probe_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, probe_delta
           print("G22_PREFETCH_COMMON_PROBE_SCOPE_PASS")
           experiment = set(subprocess.check_output(["git","diff","--name-only",trace_head,comparison_head],text=True).splitlines())
@@ -316,9 +325,20 @@ jobs:
           echo "Testing on: $NAME"
 
       - name: Test
+        env:
+          APOLO_COHORT: ${{ matrix.cohort }}
         run: |
-          set -o pipefail
+          set -euo pipefail
+          probe="ApoloEngineTests/HTTPStreamTests/testBoundedPrefetchWakeTraceComparison"
+          case "$APOLO_COHORT" in
+            suite) selection=("-skip-testing:${probe}MarkersFirst" "-skip-testing:${probe}OffFirst") ;;
+            full-first) selection=("-only-testing:$probe" -parallel-testing-enabled NO) ;;
+            markers-first) selection=("-only-testing:${probe}MarkersFirst" -parallel-testing-enabled NO) ;;
+            off-first) selection=("-only-testing:${probe}OffFirst" -parallel-testing-enabled NO) ;;
+            *) exit 1 ;;
+          esac
           xcodebuild test \
+            "${selection[@]}" \
             -configuration Debug \
             -scheme ApoloEngine \
             -destination "platform=iOS Simulator,name=${{ steps.sim.outputs.name }}" \

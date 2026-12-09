@@ -1828,6 +1828,18 @@ final class HTTPStreamTests: XCTestCase {
     }
 
     func testBoundedPrefetchWakeTraceComparison() async {
+        await exerciseBoundedPrefetchWakeTraceComparison(startingAt: 0)
+    }
+
+    func testBoundedPrefetchWakeTraceComparisonMarkersFirst() async {
+        await exerciseBoundedPrefetchWakeTraceComparison(startingAt: 1)
+    }
+
+    func testBoundedPrefetchWakeTraceComparisonOffFirst() async {
+        await exerciseBoundedPrefetchWakeTraceComparison(startingAt: 2)
+    }
+
+    private func exerciseBoundedPrefetchWakeTraceComparison(startingAt start: Int) async {
         // Use every order so each mode runs twice in every position.
         let orders: [[PrefetchTraceMode]] = [
             [.full, .markers, .off],
@@ -1837,7 +1849,9 @@ final class HTTPStreamTests: XCTestCase {
             [.markers, .full, .off],
             [.full, .off, .markers],
         ]
-        for (index, order) in orders.enumerated() {
+        print("G22_PREFETCH_TRIAL_ORDER first=\(orders[start][0].rawValue)")
+        for index in orders.indices {
+            let order = orders[(start + index) % orders.count]
             let round = index + 1
             await checkPrefetchDispatchGroupControl(round: round)
             for mode in order {
