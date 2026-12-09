@@ -1962,15 +1962,43 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     }
 
     func enqueueNext(_ track: ApoloTrack) {
-        guard let lifetime = submittedSnapshot(), let reservation = lifetime.reserve() else { return }
+        guard let lifetime = submittedSnapshot() else {
+            #if DEBUG
+            diagnostics.emit("renderer.finiteSuccessorAdmission epoch=\(currentPlaybackEpoch) phase=noLifetime")
+            #endif
+            return
+        }
+        guard let reservation = lifetime.reserve() else {
+            #if DEBUG
+            diagnostics.emit("renderer.finiteSuccessorAdmission epoch=\(currentPlaybackEpoch) phase=reservationRejected")
+            #endif
+            return
+        }
+        #if DEBUG
+        diagnostics.emit("renderer.finiteSuccessorAdmission epoch=\(currentPlaybackEpoch) phase=reserved")
+        #endif
         queue.async { [weak self] in
-            guard let self, !self.isLive, self.finiteLifetime === lifetime,
-                  lifetime.isPending(reservation) else { return }
+            guard let self else { return }
+            guard !self.isLive, self.finiteLifetime === lifetime, lifetime.isPending(reservation) else {
+                #if DEBUG
+                self.diagnostics.emit("renderer.finiteSuccessorAdmission epoch=\(self.currentPlaybackEpoch) phase=ownerRejected")
+                #endif
+                return
+            }
             if self.recoveredSession {
+                #if DEBUG
+                self.diagnostics.emit("renderer.finiteSuccessorAdmission epoch=\(self.currentPlaybackEpoch) phase=recoveredSession")
+                #endif
                 lifetime.discard(reservation)
                 return
             }
             self.nextTrack = (track, reservation)
+            #if DEBUG
+            self.diagnostics.emit(
+                "renderer.finiteSuccessorAdmission epoch=\(self.currentPlaybackEpoch) "
+                + "phase=queued requesting=\(self.requesting) started=\(self.started)"
+            )
+            #endif
             self.finishToken &+= 1
             // The host may have already reached `.finished`; restart the
             // renderer so the queued track actually plays. Clearing `started`
@@ -1994,6 +2022,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     /// source cannot be opened.
     private func start(next track: ApoloTrack, reservation: FiniteReadCancellation) -> Bool {
         guard let lifetime = finiteLifetime, lifetime.isPending(reservation) else { return false }
+        #if DEBUG
+        diagnostics.emit("renderer.finiteSuccessorOpening epoch=\(currentPlaybackEpoch)")
+        #endif
         var promoted = false
         defer { if !promoted { lifetime.discard(reservation) } }
         do {

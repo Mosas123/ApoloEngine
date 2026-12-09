@@ -67,7 +67,12 @@ jobs:
           subprocess.check_call(["git","merge-base","--is-ancestor",finalization_head,"HEAD"])
           recording_control_head = "fe0c9f628d51f611678b33d79778d17f5c9cba57"
           subprocess.check_call(["git","merge-base","--is-ancestor",recording_control_head,"HEAD"])
-          windowed_delta = set(subprocess.check_output(["git","diff","--name-only",recording_control_head,"HEAD"],text=True).splitlines())
+          windowed_head = "e3f41e400f59b764bb3d9d945a9b04ec4ab5555e"
+          subprocess.check_call(["git","merge-base","--is-ancestor",windowed_head,"HEAD"])
+          admission_delta = set(subprocess.check_output(["git","diff","--name-only",windowed_head,"HEAD"],text=True).splitlines())
+          assert admission_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, admission_delta
+          print("G22_CLEAR_SUCCESSOR_ADMISSION_SCOPE_PASS")
+          windowed_delta = set(subprocess.check_output(["git","diff","--name-only",recording_control_head,windowed_head],text=True).splitlines())
           assert windowed_delta == {".github/scripts/prefetch_scheduler_trace.py",".github/workflows/ci.yml"}, windowed_delta
           print("G22_SCHEDULER_WINDOWED_CAPTURE_SCOPE_PASS")
           recording_control_delta = set(subprocess.check_output(["git","diff","--name-only",finalization_head,recording_control_head],text=True).splitlines())

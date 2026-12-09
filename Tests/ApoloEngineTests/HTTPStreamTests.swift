@@ -947,7 +947,7 @@ final class HTTPStreamTests: XCTestCase {
 
     @MainActor
     func testFiniteSuccessorClearQueueDuringBlockedOpen() async throws {
-        let gate = CancellationReadGate()
+        let gate = CancellationReadGate(recordsRangePhase: true)
         let events = DiagnosticEvents()
         let blocked = URL(string: "https://cancel.local/blocked?clear=\(UUID().uuidString)")!
         CancellationURLProtocol.install(gate, expectedURL: blocked)
@@ -965,11 +965,15 @@ final class HTTPStreamTests: XCTestCase {
         let next = URL(string: "https://mock.local/clear-next-\(UUID().uuidString).flac")!
         try await engine.load(url: first, sourceMIMEType: "audio/flac")
         let epoch = engine.loadEpoch
+        gate.trace("test.loadReturned")
         await engine.enqueueNext(ApoloTrack(url: blocked, sourceMIMEType: "audio/flac"))
+        gate.trace("test.enqueueReturned")
         guard await Self.awaitCancellationGate(seconds: 10, ready: { gate.requests() > 0 }) else {
-            XCTFail("Successor did not reach blocked Range: \(events.snapshot())")
+            XCTFail("Successor did not reach blocked Range for epoch \(epoch): \(gate.traceReport()); events=\(events.snapshot())")
             return
         }
+        gate.trace("test.clearQueue")
+        print("G22_CLEAR_SUCCESSOR epoch=\(epoch) \(gate.traceReport())")
         engine.clearQueue()
         guard await Self.awaitCancellationGate(seconds: 10, ready: {
             events.snapshot().contains("probe.finiteCancelled")
@@ -3381,7 +3385,9 @@ private final class CancellationURLProtocol: URLProtocol {
         Self.gateLock.lock()
         let current = Self.expectedURL == nil || Self.expectedURL == request.url ? Self.gate : nil
         Self.gateLock.unlock()
-        current?.requestStarted()
+        current?.requestStarted(
+            rangeStartsAtZero: request.value(forHTTPHeaderField: "Range")?.hasPrefix("bytes=0-") == true
+        )
         // Intentionally withhold the response. No delayed delivery touches
         // XCTest or another test's shared fixture.
     }
@@ -3460,12 +3466,14 @@ private final class PrefetchSchedulerMarker: @unchecked Sendable {
 private final class CancellationReadGate: @unchecked Sendable {
     private let lock = NSLock()
     private let scheduler: PrefetchSchedulerMarker?
+    private let recordsRangePhase: Bool
     private var count = 0
     private var observation: (count: Int, bytes: [UInt8], error: Bool, returned: UInt64)?
     private var phases: [(String, UInt64)] = []
 
-    init(scheduler: PrefetchSchedulerMarker? = nil) {
+    init(scheduler: PrefetchSchedulerMarker? = nil, recordsRangePhase: Bool = false) {
         self.scheduler = scheduler
+        self.recordsRangePhase = recordsRangePhase
     }
 
     func trace(_ phase: String, ns: UInt64 = DispatchTime.now().uptimeNanoseconds) {
@@ -3500,7 +3508,10 @@ private final class CancellationReadGate: @unchecked Sendable {
         return String((Double(through) - Double(from)) / 1e6)
     }
 
-    func requestStarted() {
+    func requestStarted(rangeStartsAtZero: Bool = false) {
+        if recordsRangePhase {
+            trace(rangeStartsAtZero ? "protocol.rangeFromStart" : "protocol.otherOrMissingRange")
+        }
         trace("protocol.started")
         lock.lock()
         count += 1
