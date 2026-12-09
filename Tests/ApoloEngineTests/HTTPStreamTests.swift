@@ -2798,10 +2798,14 @@ final class HTTPStreamTests: XCTestCase {
         let prefixLength = Int(prefix.frames) * 8
         XCTAssertEqual(prefix.digest, Data(SHA256.hash(data: reference.bytes.prefix(prefixLength))))
 
+        let verificationToken = FiniteReadCancellation(boundedReceiveEnabled: true)
         let verified = FiniteSourceIdentity.observeIdentity(
-            url: url, configuration: makeConfiguration(), cancellation: prefix.stamp.token,
+            url: url, configuration: makeConfiguration(), cancellation: verificationToken,
             expectedLength: payload.count, expectedDigest: Data(SHA256.hash(data: payload)))
-        XCTAssertEqual(verified.verdict, .match)
+        guard verified.verdict == .match else {
+            XCTFail("Fixture verification failed: \(verified.verdict), bytes=\(verified.bytes)")
+            return
+        }
         let producer = FiniteDecoderLease.Producer()
         func prepare(_ candidate: FiniteDecoderLease.CommittedPrefix) async throws -> FiniteDecoderLease {
             try await withCheckedThrowingContinuation { continuation in
