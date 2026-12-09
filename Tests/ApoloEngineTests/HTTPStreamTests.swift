@@ -2934,12 +2934,15 @@ final class HTTPStreamTests: XCTestCase {
         }
 
         let producer = FiniteDecoderLease.Producer()
-        let lease: FiniteDecoderLease = try await withCheckedThrowingContinuation { continuation in
-            if !producer.submit(verified: verified, prefix: failedBoundary, deadline: .now() + 2,
-                                completion: { continuation.resume(with: $0) }) {
-                continuation.resume(throwing: CancellationError())
+        func prepareLease() async throws -> FiniteDecoderLease {
+            try await withCheckedThrowingContinuation { continuation in
+                if !producer.submit(verified: verified, prefix: failedBoundary, deadline: .now() + 2,
+                                    completion: { continuation.resume(with: $0) }) {
+                    continuation.resume(throwing: CancellationError())
+                }
             }
         }
+        let lease = try await prepareLease()
         let owner = try XCTUnwrap(lease.take(stamp: failedBoundary.stamp, epoch: epoch,
                                             boundary: failedBoundary.frames, rate: failedBoundary.rate,
                                             deadline: .now() + 2))
@@ -2952,6 +2955,23 @@ final class HTTPStreamTests: XCTestCase {
         try owner.close()
         print("G22_REMOTE_READ_RECONSTRUCT committedFrames=\(received.frames) suffixBytes=\(suffix.count) "
               + "exact=\(received.pcm + suffix == reference.bytes)")
+
+        let pending = try await prepareLease()
+        defer { try? pending.abandon() }
+        let pendingFile = try XCTUnwrap(pending.localFileURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pendingFile.path))
+        XCTAssertTrue(failedBoundary.stamp.isCurrent)
+        host.stop()
+        XCTAssertFalse(failedBoundary.stamp.isCurrent)
+        let staleOwner = try pending.take(stamp: failedBoundary.stamp, epoch: epoch,
+                                          boundary: failedBoundary.frames, rate: failedBoundary.rate,
+                                          deadline: .now() + 2)
+        XCTAssertNil(staleOwner)
+        let cleaned = !FileManager.default.fileExists(atPath: pendingFile.path)
+        XCTAssertTrue(cleaned)
+        let hostReleased = await host.finiteOwnerReleasedForAcceptance()
+        XCTAssertTrue(hostReleased)
+        print("G22_REMOTE_READ_STOP rejected=\(staleOwner == nil) cleaned=\(cleaned) hostReleased=\(hostReleased)")
     }
 
     func testExperimentalVerifiedLeaseRequiresMatchingPCMPrefix() throws {
