@@ -624,12 +624,15 @@ final class FiniteReadCancellation: @unchecked Sendable {
     // Configured before publishing the token to either worker. The common
     // probe is independent of the optional diagnostic phase trace.
     private(set) var speculativeWaitProbe: (@Sendable (String, UInt64) -> Void)?
+    private(set) var useSpeculativeSemaphore = false
 
     convenience init(prefetchEnabled: Bool, boundedReceiveEnabled: Bool,
                      trace: (@Sendable (String, UInt64) -> Void)?,
+                     useSpeculativeSemaphore: Bool,
                      speculativeWaitProbe: @escaping @Sendable (String, UInt64) -> Void) {
         self.init(prefetchEnabled: prefetchEnabled, boundedReceiveEnabled: boundedReceiveEnabled, trace: trace)
         self.speculativeWaitProbe = speculativeWaitProbe
+        self.useSpeculativeSemaphore = useSpeculativeSemaphore
     }
     #endif
 
@@ -725,16 +728,24 @@ private struct PrefetchedRange {
 // notifications cannot accumulate credits. No network calls under its lock.
 private final class B06SpeculativeWake: @unchecked Sendable {
     private let group = DispatchGroup()
+    #if DEBUG
+    private let semaphore: DispatchSemaphore?
+    #endif
     private let lock = NSLock()
     private var signalled = false
     private weak var cancellation: FiniteReadCancellation?
 
     init(cancellation: FiniteReadCancellation?) {
         self.cancellation = cancellation
+        #if DEBUG
+        semaphore = cancellation?.useSpeculativeSemaphore == true ? DispatchSemaphore(value: 0) : nil
+        if semaphore != nil { return }
+        #endif
         group.enter()
     }
 
     // Balance the enter even when a never-started task is discarded.
+    // The Debug semaphore also shares the one-shot signal guard.
     deinit { signal(source: "deinit") }
 
     func signal(source: String) {
@@ -752,16 +763,28 @@ private final class B06SpeculativeWake: @unchecked Sendable {
             cancellation?.speculativeWaitProbe?("probe.signal", DispatchTime.now().uptimeNanoseconds)
         }
         #endif
+        #if DEBUG
+        if let semaphore {
+            semaphore.signal()
+        } else {
+            group.leave()
+        }
+        #else
         group.leave()
+        #endif
         cancellation?.tracePhase("wake.\(source).afterLeave")
     }
 
     func wait(timeout: DispatchTime) -> DispatchTimeoutResult {
         cancellation?.tracePhase("wake.waitEnter")
         #if DEBUG
-        cancellation?.speculativeWaitProbe?("probe.enter", DispatchTime.now().uptimeNanoseconds)
-        #endif
+        cancellation?.speculativeWaitProbe?(
+            semaphore == nil ? "probe.enter.group" : "probe.enter.semaphore", DispatchTime.now().uptimeNanoseconds
+        )
+        let result = semaphore?.wait(timeout: timeout) ?? group.wait(timeout: timeout)
+        #else
         let result = group.wait(timeout: timeout)
+        #endif
         #if DEBUG
         cancellation?.speculativeWaitProbe?(
             result == .success ? "probe.success" : "probe.timeout", DispatchTime.now().uptimeNanoseconds

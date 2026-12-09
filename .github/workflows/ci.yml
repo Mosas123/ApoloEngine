@@ -47,7 +47,12 @@ jobs:
           subprocess.check_call(["git","merge-base","--is-ancestor",probe_head,"HEAD"])
           matrix_head = "4c124193406b0832a4cf2491949140d9b3b7160b"
           subprocess.check_call(["git","merge-base","--is-ancestor",matrix_head,"HEAD"])
-          paired_delta = set(subprocess.check_output(["git","diff","--name-only",matrix_head,"HEAD"],text=True).splitlines())
+          paired_head = "2acc9c02992966087f303b28cb36b62850e3acf5"
+          subprocess.check_call(["git","merge-base","--is-ancestor",paired_head,"HEAD"])
+          http_pair_delta = set(subprocess.check_output(["git","diff","--name-only",paired_head,"HEAD"],text=True).splitlines())
+          assert http_pair_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, http_pair_delta
+          print("G22_PREFETCH_HTTP_PRIMITIVE_SCOPE_PASS")
+          paired_delta = set(subprocess.check_output(["git","diff","--name-only",matrix_head,paired_head],text=True).splitlines())
           assert paired_delta == {".github/workflows/ci.yml","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, paired_delta
           print("G22_PREFETCH_PAIRED_CONTROL_SCOPE_PASS")
           matrix_delta = set(subprocess.check_output(["git","diff","--name-only",probe_head,matrix_head],text=True).splitlines())

@@ -1827,6 +1827,11 @@ final class HTTPStreamTests: XCTestCase {
         case off
     }
 
+    private enum PrefetchWakePrimitive: String {
+        case group
+        case semaphore
+    }
+
     func testBoundedPrefetchWakeTraceComparison() async {
         await exerciseBoundedPrefetchWakeTraceComparison(startingAt: 0)
     }
@@ -1849,16 +1854,22 @@ final class HTTPStreamTests: XCTestCase {
             [.markers, .full, .off],
             [.full, .off, .markers],
         ]
-        print("G22_PREFETCH_TRIAL_ORDER first=\(orders[start][0].rawValue)")
+        let firstPrimitive = start == 1 ? PrefetchWakePrimitive.semaphore : .group
+        print("G22_PREFETCH_TRIAL_ORDER first=\(orders[start][0].rawValue) firstPrimitive=\(firstPrimitive.rawValue)")
         for index in orders.indices {
             let order = orders[(start + index) % orders.count]
             let round = index + 1
             await checkPairedPrefetchWakeControls(round: round)
             for mode in order {
-                let drained = await exerciseIntegratedPrefetchCancellation(
-                    bounded: true, mode: mode, round: round
-                )
-                guard drained else { return }
+                let groupFirst = (index + (firstPrimitive == .group ? 0 : 1)).isMultiple(of: 2)
+                let primitives: [PrefetchWakePrimitive] = groupFirst
+                    ? [.group, .semaphore] : [.semaphore, .group]
+                for primitive in primitives {
+                    let drained = await exerciseIntegratedPrefetchCancellation(
+                        bounded: true, mode: mode, round: round, primitive: primitive
+                    )
+                    guard drained else { return }
+                }
             }
         }
     }
@@ -1934,25 +1945,39 @@ final class HTTPStreamTests: XCTestCase {
 
     @discardableResult
     private func exerciseIntegratedPrefetchCancellation(
-        bounded: Bool, mode: PrefetchTraceMode = .full, round: Int? = nil
+        bounded: Bool, mode: PrefetchTraceMode = .full, round: Int? = nil,
+        primitive: PrefetchWakePrimitive = .group
     ) async -> Bool {
         let gate = CancellationReadGate()
-        let label = "bounded=\(bounded) round=\(round.map { String($0) } ?? "regression") trace=\(mode.rawValue)"
+        let label = "bounded=\(bounded) round=\(round.map { String($0) } ?? "regression") trace=\(mode.rawValue) primitive=\(primitive.rawValue)"
+        let readyPhase = round == nil ? "prefetch.beforeWait" : "probe.enter.\(primitive.rawValue)"
         defer {
+            // One immutable snapshot drives the outcome and every interval.
+            // A late reader cannot update any field halfway through the report.
+            let phases = gate.phaseSnapshot()
+            func interval(from start: String, to end: String) -> String {
+                guard let a = phases.first(where: { $0.0 == start })?.1,
+                      let b = phases.first(where: { $0.0 == end })?.1 else { return "missing" }
+                return String((Double(b) - Double(a)) / 1e6)
+            }
             let success = round == nil ? "wake.waitSuccess" : "probe.success"
             let timeout = round == nil ? "wake.waitTimedOut" : "probe.timeout"
-            let outcome = gate.hasPhase(success) ? "success" : (gate.hasPhase(timeout) ? "timeout" : "missing")
-            if mode == .full { print("G22_PREFETCH_PHASE_TRACE \(label) " + gate.traceReport()) }
+            let outcome = phases.contains { $0.0 == success } ? "success"
+                : (phases.contains { $0.0 == timeout } ? "timeout" : "missing")
+            if mode == .full {
+                let report = phases.sorted { $0.1 < $1.1 }.map { "\($0.0)=\($0.1)" }.joined(separator: " ")
+                print("G22_PREFETCH_PHASE_TRACE \(label) \(report)")
+            }
             print("G22_PREFETCH_TIMING \(label) waitOutcome=\(outcome) "
-                  + "signalMs=\(gate.intervalMS(from: "cancel.beforeSignal", to: "cancel.afterSignal")) "
-                  + "signalToWaitReturnMs=\(gate.intervalMS(from: "cancel.beforeSignal", to: "prefetch.afterWait")) "
-                  + "waitReturnToReadMs=\(gate.intervalMS(from: "prefetch.afterWait", to: "worker.readReturned"))")
+                  + "signalMs=\(interval(from: "cancel.beforeSignal", to: "cancel.afterSignal")) "
+                  + "signalToWaitReturnMs=\(interval(from: "cancel.beforeSignal", to: "prefetch.afterWait")) "
+                  + "waitReturnToReadMs=\(interval(from: "prefetch.afterWait", to: "worker.readReturned"))")
             if round != nil {
                 let returnedPhase = outcome == "success" ? success : timeout
                 print("G22_PREFETCH_COMMON_PROBE \(label) outcome=\(outcome) "
-                      + "enterToCommandMs=\(gate.intervalMS(from: "probe.enter", to: "test.command")) "
-                      + "leaveToWaitReturnMs=\(gate.intervalMS(from: "probe.signal", to: returnedPhase)) "
-                      + "waitReturnToReadMs=\(gate.intervalMS(from: returnedPhase, to: "worker.readReturned"))")
+                      + "enterToCommandMs=\(interval(from: readyPhase, to: "test.command")) "
+                      + "signalToWaitReturnMs=\(interval(from: "probe.signal", to: returnedPhase)) "
+                      + "waitReturnToReadMs=\(interval(from: returnedPhase, to: "worker.readReturned"))")
             }
         }
         let trace: (@Sendable (String, UInt64) -> Void)?
@@ -1974,6 +1999,7 @@ final class HTTPStreamTests: XCTestCase {
         if round != nil {
             token = FiniteReadCancellation(
                 prefetchEnabled: true, boundedReceiveEnabled: bounded, trace: trace,
+                useSpeculativeSemaphore: primitive == .semaphore,
                 speculativeWaitProbe: { phase, ns in gate.trace(phase, ns: ns) }
             )
         } else {
@@ -1995,8 +2021,6 @@ final class HTTPStreamTests: XCTestCase {
             gate.trace("worker.readReturned", ns: returned)
             gate.record(count: count, bytes: next, error: stream.hasError, returned: returned)
         }
-        // The probe marks the same call site even with phase tracing disabled.
-        let readyPhase = round == nil ? "prefetch.beforeWait" : "probe.enter"
         guard await Self.awaitCancellationGate(seconds: 5, ready: {
             gate.requests() == 1 && gate.hasPhase(readyPhase)
         }) else {
@@ -2010,7 +2034,8 @@ final class HTTPStreamTests: XCTestCase {
         token.cancel()
         let cancelReturned = DispatchTime.now().uptimeNanoseconds
         gate.trace("test.cancelReturned", ns: cancelReturned)
-        let observationWindow: Double = round == nil ? 5 : 8
+        // Keep the 1 s assertion; this window only drains and records a late return.
+        let observationWindow: Double = round == nil ? 5 : 15
         guard await Self.awaitCancellationGate(seconds: observationWindow, ready: { gate.result() != nil }),
               let result = gate.result() else {
             XCTFail("Speculative waiter not released \(label)")
@@ -2022,8 +2047,8 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertLessThanOrEqual(ms, 1000, label)
         XCTAssertLessThanOrEqual(cancelMs, 1000, label)
         if round != nil {
-            XCTAssertTrue(gate.hasPhase("probe.signal"), "Cancellation did not signal the group \(label)")
-            XCTAssertTrue(gate.hasPhase("probe.success"), "Expected group signal \(label)")
+            XCTAssertTrue(gate.hasPhase("probe.signal"), "Cancellation did not signal the waiter \(label)")
+            XCTAssertTrue(gate.hasPhase("probe.success"), "Expected waiter signal \(label)")
             let wakeMs = try? XCTUnwrap(Double(gate.intervalMS(from: "probe.signal", to: "probe.success")), label)
             if let wakeMs { XCTAssertGreaterThanOrEqual(wakeMs, 0, label) }
         }
@@ -3358,10 +3383,14 @@ private final class CancellationReadGate: @unchecked Sendable {
         lock.unlock()
     }
 
-    func traceReport() -> String {
+    func phaseSnapshot() -> [(String, UInt64)] {
         lock.lock()
-        let snapshot = phases.sorted { $0.1 < $1.1 }
-        lock.unlock()
+        defer { lock.unlock() }
+        return phases
+    }
+
+    func traceReport() -> String {
+        let snapshot = phaseSnapshot().sorted { $0.1 < $1.1 }
         return snapshot.map { "\($0.0)=\($0.1)" }.joined(separator: " ")
     }
 
