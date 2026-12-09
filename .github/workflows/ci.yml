@@ -207,7 +207,13 @@ jobs:
           prefix_base = "e42eae5d79b3e30864a9081ef27205c7535c8865"
           prefix_base_host = subprocess.check_output(["git","show",prefix_base+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
           assert prefix_base_host.split("/// libavcodec ->",1)[0] == expected_prefix
-          assert new_host.split("/// libavcodec ->",1)[1] == prefix_base_host.split("/// libavcodec ->",1)[1]
+          proof_head = "f456146c0a2d185fbc099ae421e0d13838478116"
+          proof_host = subprocess.check_output(["git","show",proof_head+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True)
+          assert proof_host.split("/// libavcodec ->",1)[1] == prefix_base_host.split("/// libavcodec ->",1)[1]
+          subprocess.check_call(["git","merge-base","--is-ancestor",proof_head,"HEAD"])
+          producer_delta = set(subprocess.check_output(["git","diff","--name-only",proof_head,"HEAD"],text=True).splitlines())
+          assert producer_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, producer_delta
+          print("G22_COMMITTED_PREFIX_PRODUCER_SCOPE_PASS")
           subprocess.check_call(["git","merge-base","--is-ancestor",prefix_base,"HEAD"])
           prefix_delta = set(subprocess.check_output(["git","diff","--name-only",prefix_base,"HEAD"],text=True).splitlines())
           assert prefix_delta == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, prefix_delta

@@ -2763,15 +2763,21 @@ final class HTTPStreamTests: XCTestCase {
         MockURLProtocol.resetFailures()
         let events = DiagnosticEvents()
         let capture = FiniteAcceptanceCapture(oldEpoch: 981, newEpoch: 982)
+        let (prefixes, prefixSink) = AsyncStream<FiniteDecoderLease.CommittedPrefix>.makeStream(
+            bufferingPolicy: .bufferingNewest(1))
         let host = LibavcodecAudioHost(onState: { state, epoch in
             events.append("test.origin epoch=\(epoch) state=\(state)")
         }, onTime: { _, _ in }, onTrackChange: { _, _ in }, diagnostics: AudioDiagnostics())
         host.volume = 0
         host.configure(equalizer: .flat, limiterEnabled: false, trackGainDB: 0)
         host.setFiniteCommitObserver { buffer, epoch in capture.record(buffer, epoch: epoch) }
-        defer { host.stop() }
+        defer {
+            prefixSink.finish()
+            host.stop()
+        }
         host.load(url: url, httpHeaders: [:], epoch: 982,
-                  finiteCancellation: FiniteReadCancellation(), sessionConfiguration: makeConfiguration())
+                  finiteCancellation: FiniteReadCancellation(), sessionConfiguration: makeConfiguration(),
+                  firstCommittedPrefix: { prefix in _ = prefixSink.yield(prefix) })
         guard await Self.awaitCancellationGate(seconds: 15, ready: {
             events.snapshot().contains("test.origin epoch=982 state=finished")
         }) else { XCTFail("Remote source did not finish"); return }
@@ -2782,7 +2788,59 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertEqual(pcm.pcm, reference.bytes)
         XCTAssertFalse(pcm.invalid)
         XCTAssertGreaterThan(MockURLProtocol.observedOffsets().count, 0)
+        prefixSink.finish()
+        var iterator = prefixes.makeAsyncIterator()
+        let observedPrefix = await iterator.next()
+        let prefix = try XCTUnwrap(observedPrefix)
+        XCTAssertEqual(prefix.epoch, 982)
+        XCTAssertGreaterThan(prefix.frames, 0)
+        XCTAssertLessThan(prefix.frames, Int64(reference.frames))
+        let prefixLength = Int(prefix.frames) * 8
+        XCTAssertEqual(prefix.digest, Data(SHA256.hash(data: reference.bytes.prefix(prefixLength))))
+
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: prefix.stamp.token,
+            expectedLength: payload.count, expectedDigest: Data(SHA256.hash(data: payload)))
+        XCTAssertEqual(verified.verdict, .match)
+        let producer = FiniteDecoderLease.Producer()
+        func prepare(_ candidate: FiniteDecoderLease.CommittedPrefix) async throws -> FiniteDecoderLease {
+            try await withCheckedThrowingContinuation { continuation in
+                if !producer.submit(verified: verified, prefix: candidate, deadline: .now() + 2,
+                                    completion: { continuation.resume(with: $0) }) {
+                    continuation.resume(throwing: CancellationError())
+                }
+            }
+        }
+
+        var wrongDigest = prefix.digest
+        wrongDigest[0] ^= 1
+        let mismatch = FiniteDecoderLease.CommittedPrefix(
+            stamp: prefix.stamp, epoch: prefix.epoch, frames: prefix.frames, rate: prefix.rate,
+            digest: wrongDigest)
+        do {
+            let rejected = try await prepare(mismatch)
+            try rejected.abandon()
+            XCTFail("Producer accepted a different PCM prefix")
+        } catch let error as ApoloError {
+            guard case .readFailed = error else { throw error }
+        }
+
+        let lease = try await prepare(prefix)
+        let owner = try XCTUnwrap(lease.take(stamp: prefix.stamp, epoch: prefix.epoch,
+                                            boundary: prefix.frames, rate: prefix.rate, deadline: .now() + 2))
+        defer { try? owner.close() }
+        var recoveredSuffix = Data()
+        while let buffer = try owner.read(stamp: prefix.stamp, epoch: prefix.epoch) {
+            recoveredSuffix.append(try XCTUnwrap(FiniteAcceptanceCapture.bytes(buffer)))
+        }
+        XCTAssertEqual(recoveredSuffix, Data(reference.bytes.dropFirst(prefixLength)))
+        try owner.close()
+
         host.stop()
+        XCTAssertFalse(prefix.stamp.isCurrent)
+        XCTAssertFalse(producer.submit(verified: verified, prefix: prefix, deadline: .now() + 2) { _ in
+            XCTFail("Retired prefix reached the worker")
+        })
         let afterStop = await host.finiteOriginFramesForAcceptance()
         XCTAssertNil(afterStop)
         print("G22_REMOTE_ORIGIN frames=\(pcm.frames) exact=\(pcm.pcm == reference.bytes) retired=\(afterStop == nil)")

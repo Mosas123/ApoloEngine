@@ -149,6 +149,14 @@ final class FiniteDecoderLease: @unchecked Sendable {
         }
     }
 
+    struct CommittedPrefix: Sendable {
+        let stamp: FinitePublicationStamp
+        let epoch: UInt64
+        let frames: Int64
+        let rate: Int32
+        let digest: Data
+    }
+
     final class PublicationFence: @unchecked Sendable {
         private let lock = NSLock()
         private let stamp: FinitePublicationStamp
@@ -380,8 +388,17 @@ final class FiniteDecoderLease: @unchecked Sendable {
 
         @discardableResult
         func submit(verified: FiniteSourceIdentity.IdentityObservation,
+                    prefix: CommittedPrefix, deadline: DispatchTime,
+                    completion: @escaping @Sendable (Result<FiniteDecoderLease, Error>) -> Void) -> Bool {
+            submit(verified: verified, stamp: prefix.stamp, epoch: prefix.epoch,
+                   boundary: prefix.frames, rate: prefix.rate, deadline: deadline,
+                   expectedPrefixDigest: prefix.digest, completion: completion)
+        }
+
+        @discardableResult
+        func submit(verified: FiniteSourceIdentity.IdentityObservation,
                     stamp: FinitePublicationStamp, epoch: UInt64, boundary: Int64,
-                    rate: Int32, deadline: DispatchTime,
+                    rate: Int32, deadline: DispatchTime, expectedPrefixDigest: Data? = nil,
                     completion: @escaping @Sendable (Result<FiniteDecoderLease, Error>) -> Void) -> Bool {
             let limit = min(deadline, DispatchTime.now() + 2)
             guard stamp.isCurrent, DispatchTime.now() < limit,
@@ -409,7 +426,8 @@ final class FiniteDecoderLease: @unchecked Sendable {
                 let result = Result {
                     try FiniteDecoderLease.prepare(verified: verified, stamp: stamp, epoch: epoch,
                                                    boundary: boundary, rate: rate, deadline: limit,
-                                                   precreatedFormat: format, slot: slot)
+                                                   precreatedFormat: format, slot: slot,
+                                                   expectedPrefixDigest: expectedPrefixDigest)
                 }
                 // Preparation releases the reservation only when cleanup has
                 // completed. On success the owner retains it until close.
@@ -574,7 +592,12 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private var recoveredReplacementPending = false
     private var recoveredCommittedFrames: Int64 = 0
     // Owner-queue only. Nil means sequential-from-origin recovery is ineligible.
-    private var finiteCommittedOriginFrames: Int64?
+    private var finiteCommittedOriginFrames: Int64? {
+        didSet {
+            if finiteCommittedOriginFrames == nil { firstCommittedPrefixObserver = nil }
+        }
+    }
+    private var firstCommittedPrefixObserver: (@Sendable (FiniteDecoderLease.CommittedPrefix) -> Void)?
 
     // One-shot acceptance plan; never installed by the normal host load.
     private struct RecoveredReplacementPlan: Sendable {
@@ -911,7 +934,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
 
     func load(url: URL, httpHeaders: [String: String], epoch: UInt64 = 0,
               finiteCancellation: FiniteReadCancellation? = nil,
-              sessionConfiguration: URLSessionConfiguration = .default) {
+              sessionConfiguration: URLSessionConfiguration = .default,
+              firstCommittedPrefix: (@Sendable (FiniteDecoderLease.CommittedPrefix) -> Void)? = nil) {
         let token = finiteCancellation ?? FiniteReadCancellation()
         let lifetime = FiniteSuccessorLifetime(initial: token)
         installLifetime(lifetime)
@@ -939,6 +963,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 }
                 self.decoder = decoder
                 self.finiteCommittedOriginFrames = 0
+                if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                    self.firstCommittedPrefixObserver = firstCommittedPrefix
+                }
                 self.wantsToPlay = true
                 self.publish(.loading)
                 self.startRequesting()
@@ -1367,6 +1394,23 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             diagnostics.emit("renderer.finiteCommitTiming epoch=\(epoch) waitNs=\(acquired - beforeCommit) holdNs=\(committed - acquired)"
                 + " rateNs=\(rateNs) enqueueNs=\(afterEnqueue - beforeEnqueue)"
                 + " first=\(first ? 1 : 0) successor=\(successorFirst ? 1 : 0)")
+        }
+        // Take the first committed prefix outside the cancellation lock.
+        if let observe = firstCommittedPrefixObserver {
+            firstCommittedPrefixObserver = nil
+            let snapshot = publicationSnapshot()
+            if let stamp = snapshot.stamp, stamp.token === token, stamp.isCurrent,
+               let frames = finiteCommittedOriginFrames,
+               frames == Int64(CMSampleBufferGetNumSamples(buffer)),
+               let description = CMSampleBufferGetFormatDescription(buffer),
+               let format = CMAudioFormatDescriptionGetStreamBasicDescription(description),
+               let rate = Int32(exactly: format.pointee.mSampleRate) {
+                var proof = FiniteDecoderLease.OriginProof(rate: rate)
+                if proof.append(buffer), stamp.isCurrent {
+                    observe(.init(stamp: stamp, epoch: snapshot.epoch, frames: frames,
+                                  rate: rate, digest: proof.digest()))
+                }
+            }
         }
         // Synchronous observation of the actual submitted buffer, only
         // after releasing the cancellation lock. No acoustic claim.
