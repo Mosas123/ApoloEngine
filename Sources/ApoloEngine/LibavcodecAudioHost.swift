@@ -560,6 +560,18 @@ final class FiniteDecoderLease: @unchecked Sendable {
 /// The decoder and the renderer plumbing live on one serial queue; the public
 /// methods only hop onto it. State and time callbacks are `@Sendable`, so the
 /// caller can bounce them to the main actor.
+struct FiniteSourceRenewal: Sendable {
+    struct Location: Sendable {
+        let url: URL
+        let headers: [String: String]
+    }
+
+    // This identity belongs to the original asset, before resolving a new URL.
+    let expectedLength: Int
+    let expectedDigest: Data
+    let resolve: @Sendable () async throws -> Location
+}
+
 final class LibavcodecAudioHost: @unchecked Sendable {
     private let renderer = AVSampleBufferAudioRenderer()
     private let synchronizer = AVSampleBufferRenderSynchronizer()
@@ -600,9 +612,14 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 committedOriginProof = nil
                 failedOriginRead = false
                 committedOriginRecovery = nil
+                finiteSourceRenewal = nil
+                finiteRenewalTask?.cancel()
+                finiteRenewalTask = nil
             }
         }
     }
+    private var finiteSourceRenewal: FiniteSourceRenewal?
+    private var finiteRenewalTask: Task<Void, Never>?
     private var failedOriginRead = false
     private var committedOriginRecovery: UUID?
     private var tracksCommittedPrefix = false
@@ -946,6 +963,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
               finiteCancellation: FiniteReadCancellation? = nil,
               sessionConfiguration: URLSessionConfiguration = .default,
               tracksCommittedPrefix: Bool = false,
+              renewal: FiniteSourceRenewal? = nil,
               firstCommittedPrefix: (@Sendable (FiniteDecoderLease.CommittedPrefix) -> Void)? = nil) {
         let token = finiteCancellation ?? FiniteReadCancellation()
         let lifetime = FiniteSuccessorLifetime(initial: token)
@@ -975,7 +993,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 self.decoder = decoder
                 self.finiteCommittedOriginFrames = 0
                 if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
-                    self.tracksCommittedPrefix = tracksCommittedPrefix
+                    self.tracksCommittedPrefix = tracksCommittedPrefix || renewal != nil
+                    self.finiteSourceRenewal = renewal
                     self.firstCommittedPrefixObserver = firstCommittedPrefix
                 }
                 self.wantsToPlay = true
@@ -995,7 +1014,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         epoch: UInt64 = 0,
         finiteCancellation: FiniteReadCancellation? = nil,
         sessionConfiguration: URLSessionConfiguration = .default,
-        tracksCommittedPrefix: Bool = false
+        tracksCommittedPrefix: Bool = false,
+        renewal: FiniteSourceRenewal? = nil
     ) {
         let token = isLive ? nil : (finiteCancellation ?? FiniteReadCancellation())
         let lifetime = token.map { FiniteSuccessorLifetime(initial: $0) }
@@ -1026,9 +1046,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                     return
                 }
                 self.decoder = decoder
-                if tracksCommittedPrefix, finiteCancellation != nil, !isLive {
+                if (tracksCommittedPrefix || renewal != nil), finiteCancellation != nil, !isLive {
                     self.finiteCommittedOriginFrames = 0
                     self.tracksCommittedPrefix = true
+                    self.finiteSourceRenewal = renewal
                 }
                 self.wantsToPlay = true
                 self.publish(.loading)
@@ -1220,7 +1241,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             requesting = false
             renderer.stopRequestingMediaData()
             synchronizer.setRate(0, time: synchronizer.currentTime())
-            publish(.failed(Self.describe(error)))
+            let reason = Self.describe(error)
+            if !beginFiniteSourceRenewal(failure: reason) {
+                publish(.failed(reason))
+            }
             return
         }
 
@@ -1990,13 +2014,53 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         committedOriginProof = proof
     }
 
+    private func beginFiniteSourceRenewal(failure: String) -> Bool {
+        guard let renewal = finiteSourceRenewal, let prefix = committedOriginPrefix() else { return false }
+        submittedLock.lock()
+        let generation = recoveredControlGeneration
+        submittedLock.unlock()
+        guard canRecoverCommittedOrigin(prefix, generation: generation) else { return false }
+        finiteSourceRenewal = nil
+        let configuration = finiteConfiguration
+        publish(.loading)
+        finiteRenewalTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let verification = FiniteReadCancellation(boundedReceiveEnabled: true)
+            let verified: FiniteSourceIdentity.IdentityObservation? = await withTaskCancellationHandler {
+                guard renewal.expectedLength > 0, renewal.expectedLength <= 16 << 20,
+                      renewal.expectedDigest.count == 32, !Task.isCancelled,
+                      let location = try? await renewal.resolve(), !Task.isCancelled,
+                      let scheme = location.url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+                      prefix.stamp.isCurrent else { return nil }
+                return FiniteSourceIdentity.observeIdentity(
+                    url: location.url, headers: location.headers, configuration: configuration,
+                    cancellation: verification, expectedLength: renewal.expectedLength,
+                    expectedDigest: renewal.expectedDigest
+                )
+            } onCancel: {
+                // Cancellation may wait on transport work. Keep it off the renderer queue.
+                DispatchQueue.global(qos: .userInitiated).async { verification.cancel() }
+            }
+            guard !Task.isCancelled, let self else { return }
+            if let verified, await self.recoverCommittedOriginForAcceptance(
+                verified: verified, prefix: prefix, expectedGeneration: generation
+            ) { return }
+            self.queue.async {
+                guard self.canRecoverCommittedOrigin(prefix, generation: generation) else { return }
+                self.finiteRenewalTask = nil
+                self.publish(.failed(failure))
+            }
+        }
+        return true
+    }
+
     // One verified recovery for a failed, unchanged finite playback session.
     // The producer prepares off-queue. Only the live renderer queue can adopt
     // the result, and the first recovered PCM must pass the publication fence.
     @MainActor
     func recoverCommittedOriginForAcceptance(
         verified: FiniteSourceIdentity.IdentityObservation,
-        prefix: FiniteDecoderLease.CommittedPrefix
+        prefix: FiniteDecoderLease.CommittedPrefix,
+        expectedGeneration: UInt64? = nil
     ) async -> Bool {
         guard verified.verdict == .match else { return false }
         return await withCheckedContinuation { continuation in
@@ -2004,7 +2068,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 self.submittedLock.lock()
                 let generation = self.recoveredControlGeneration
                 self.submittedLock.unlock()
-                guard self.committedOriginRecovery == nil,
+                guard expectedGeneration == nil || expectedGeneration == generation,
+                      self.committedOriginRecovery == nil,
                       self.canRecoverCommittedOrigin(prefix, generation: generation) else {
                     continuation.resume(returning: false)
                     return
@@ -2095,22 +2160,19 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         return true
     }
 
+    private func committedOriginPrefix() -> FiniteDecoderLease.CommittedPrefix? {
+        let snapshot = publicationSnapshot()
+        guard let stamp = snapshot.stamp, stamp.isCurrent, finiteCancellation === stamp.token,
+              let proof = committedOriginProof, proof.frames > 0,
+              proof.frames == finiteCommittedOriginFrames else { return nil }
+        return .init(stamp: stamp, epoch: snapshot.epoch, frames: proof.frames,
+                     rate: proof.rate, digest: proof.digest())
+    }
+
     @MainActor
     func committedOriginPrefixForAcceptance() async -> FiniteDecoderLease.CommittedPrefix? {
         await withCheckedContinuation { continuation in
-            queue.async {
-                let snapshot = self.publicationSnapshot()
-                guard let stamp = snapshot.stamp, stamp.isCurrent,
-                      self.finiteCancellation === stamp.token,
-                      let proof = self.committedOriginProof, proof.frames > 0,
-                      proof.frames == self.finiteCommittedOriginFrames else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                continuation.resume(returning: .init(stamp: stamp, epoch: snapshot.epoch,
-                                                      frames: proof.frames, rate: proof.rate,
-                                                      digest: proof.digest()))
-            }
+            queue.async { continuation.resume(returning: self.committedOriginPrefix()) }
         }
     }
 
