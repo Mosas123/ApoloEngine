@@ -567,9 +567,16 @@ struct FiniteSourceRenewal: Sendable {
     }
 
     // This identity belongs to the original asset, before resolving a new URL.
-    let expectedLength: Int
-    let expectedDigest: Data
+    let expectedLength: Int?
+    let expectedDigest: Data?
     let resolve: @Sendable () async throws -> Location
+
+    init(expectedLength: Int? = nil, expectedDigest: Data? = nil,
+         resolve: @escaping @Sendable () async throws -> Location) {
+        self.expectedLength = expectedLength
+        self.expectedDigest = expectedDigest
+        self.resolve = resolve
+    }
 }
 
 final class LibavcodecAudioHost: @unchecked Sendable {
@@ -2016,6 +2023,19 @@ final class LibavcodecAudioHost: @unchecked Sendable {
 
     private func beginFiniteSourceRenewal(failure: String) -> Bool {
         guard let renewal = finiteSourceRenewal, let prefix = committedOriginPrefix() else { return false }
+        let expectedLength: Int
+        let expectedDigest: Data
+        if let length = renewal.expectedLength, let digest = renewal.expectedDigest {
+            expectedLength = length
+            expectedDigest = digest
+        } else if renewal.expectedLength == nil, renewal.expectedDigest == nil,
+                  let original = decoder?.originalRepresentationMetadata {
+            expectedLength = original.length
+            expectedDigest = original.digest
+        } else {
+            return false
+        }
+        guard expectedLength > 0, expectedLength <= (16 << 20), expectedDigest.count == 32 else { return false }
         submittedLock.lock()
         let generation = recoveredControlGeneration
         submittedLock.unlock()
@@ -2026,15 +2046,13 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         finiteRenewalTask = Task.detached(priority: .userInitiated) { [weak self] in
             let verification = FiniteReadCancellation(boundedReceiveEnabled: true)
             let verified: FiniteSourceIdentity.IdentityObservation? = await withTaskCancellationHandler {
-                guard renewal.expectedLength > 0, renewal.expectedLength <= 16 << 20,
-                      renewal.expectedDigest.count == 32, !Task.isCancelled,
-                      let location = try? await renewal.resolve(), !Task.isCancelled,
+                guard !Task.isCancelled, let location = try? await renewal.resolve(), !Task.isCancelled,
                       let scheme = location.url.scheme?.lowercased(), scheme == "http" || scheme == "https",
                       prefix.stamp.isCurrent else { return nil }
                 return FiniteSourceIdentity.observeIdentity(
                     url: location.url, headers: location.headers, configuration: configuration,
-                    cancellation: verification, expectedLength: renewal.expectedLength,
-                    expectedDigest: renewal.expectedDigest
+                    cancellation: verification, expectedLength: expectedLength,
+                    expectedDigest: expectedDigest
                 )
             } onCancel: {
                 // Cancellation may wait on transport work. Keep it off the renderer queue.
