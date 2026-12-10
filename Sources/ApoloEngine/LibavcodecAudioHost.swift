@@ -594,9 +594,15 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     // Owner-queue only. Nil means sequential-from-origin recovery is ineligible.
     private var finiteCommittedOriginFrames: Int64? {
         didSet {
-            if finiteCommittedOriginFrames == nil { firstCommittedPrefixObserver = nil }
+            if finiteCommittedOriginFrames == nil {
+                firstCommittedPrefixObserver = nil
+                tracksCommittedPrefix = false
+                committedOriginProof = nil
+            }
         }
     }
+    private var tracksCommittedPrefix = false
+    private var committedOriginProof: FiniteDecoderLease.OriginProof?
     private var firstCommittedPrefixObserver: (@Sendable (FiniteDecoderLease.CommittedPrefix) -> Void)?
 
     // One-shot acceptance plan; never installed by the normal host load.
@@ -935,6 +941,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     func load(url: URL, httpHeaders: [String: String], epoch: UInt64 = 0,
               finiteCancellation: FiniteReadCancellation? = nil,
               sessionConfiguration: URLSessionConfiguration = .default,
+              tracksCommittedPrefix: Bool = false,
               firstCommittedPrefix: (@Sendable (FiniteDecoderLease.CommittedPrefix) -> Void)? = nil) {
         let token = finiteCancellation ?? FiniteReadCancellation()
         let lifetime = FiniteSuccessorLifetime(initial: token)
@@ -964,6 +971,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 self.decoder = decoder
                 self.finiteCommittedOriginFrames = 0
                 if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                    self.tracksCommittedPrefix = tracksCommittedPrefix
                     self.firstCommittedPrefixObserver = firstCommittedPrefix
                 }
                 self.wantsToPlay = true
@@ -982,7 +990,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         isLive: Bool = false,
         epoch: UInt64 = 0,
         finiteCancellation: FiniteReadCancellation? = nil,
-        sessionConfiguration: URLSessionConfiguration = .default
+        sessionConfiguration: URLSessionConfiguration = .default,
+        tracksCommittedPrefix: Bool = false
     ) {
         let token = isLive ? nil : (finiteCancellation ?? FiniteReadCancellation())
         let lifetime = token.map { FiniteSuccessorLifetime(initial: $0) }
@@ -1013,6 +1022,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                     return
                 }
                 self.decoder = decoder
+                if tracksCommittedPrefix, finiteCancellation != nil, !isLive {
+                    self.finiteCommittedOriginFrames = 0
+                    self.tracksCommittedPrefix = true
+                }
                 self.wantsToPlay = true
                 self.publish(.loading)
                 self.startRequesting()
@@ -1394,6 +1407,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             diagnostics.emit("renderer.finiteCommitTiming epoch=\(epoch) waitNs=\(acquired - beforeCommit) holdNs=\(committed - acquired)"
                 + " rateNs=\(rateNs) enqueueNs=\(afterEnqueue - beforeEnqueue)"
                 + " first=\(first ? 1 : 0) successor=\(successorFirst ? 1 : 0)")
+        }
+        if tracksCommittedPrefix {
+            appendCommittedOriginPCM(buffer, token: token)
         }
         // Take the first committed prefix outside the cancellation lock.
         if let observe = firstCommittedPrefixObserver {
@@ -1939,6 +1955,46 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                     && !self.requesting && !self.started && !self.wantsToPlay
                     && self.submittedSnapshot() == nil
                     && self.publicationSnapshot().stamp == nil)
+            }
+        }
+    }
+
+    private func appendCommittedOriginPCM(_ buffer: CMSampleBuffer, token: FiniteReadCancellation) {
+        guard !token.isCancelled,
+              let frames = finiteCommittedOriginFrames,
+              let description = CMSampleBufferGetFormatDescription(buffer),
+              let format = CMAudioFormatDescriptionGetStreamBasicDescription(description),
+              let rate = Int32(exactly: format.pointee.mSampleRate) else {
+            tracksCommittedPrefix = false
+            committedOriginProof = nil
+            return
+        }
+        let count = Int64(CMSampleBufferGetNumSamples(buffer))
+        // Drop the stored copy before mutating so the accumulator has one owner.
+        var proof = committedOriginProof ?? FiniteDecoderLease.OriginProof(rate: rate)
+        committedOriginProof = nil
+        guard proof.frames == frames - count, proof.append(buffer) else {
+            tracksCommittedPrefix = false
+            return
+        }
+        committedOriginProof = proof
+    }
+
+    @MainActor
+    func committedOriginPrefixForAcceptance() async -> FiniteDecoderLease.CommittedPrefix? {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                let snapshot = self.publicationSnapshot()
+                guard let stamp = snapshot.stamp, stamp.isCurrent,
+                      self.finiteCancellation === stamp.token,
+                      let proof = self.committedOriginProof, proof.frames > 0,
+                      proof.frames == self.finiteCommittedOriginFrames else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: .init(stamp: stamp, epoch: snapshot.epoch,
+                                                      frames: proof.frames, rate: proof.rate,
+                                                      digest: proof.digest()))
             }
         }
     }
