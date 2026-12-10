@@ -3011,11 +3011,16 @@ final class HTTPStreamTests: XCTestCase {
         try await checkAutomaticFiniteRenewal(.replaced)
     }
 
+    func testExperimentalAutomaticFiniteRenewalRequiresRepresentationDigest() async throws {
+        try await checkAutomaticFiniteRenewal(.missingRepresentationDigest)
+    }
+
     private enum AutomaticRenewalOutcome {
         case restored
         case differentAsset
         case stopped
         case replaced
+        case missingRepresentationDigest
     }
 
     private func checkAutomaticFiniteRenewal(_ outcome: AutomaticRenewalOutcome) async throws {
@@ -3026,7 +3031,10 @@ final class HTTPStreamTests: XCTestCase {
         var candidate = original
         if outcome == .differentAsset { candidate[candidate.count - 1] ^= 1 }
         MockURLProtocol.supportsRange = true
-        MockURLProtocol.setScopedPayload(original, for: originalURL)
+        let digest = Data(SHA256.hash(data: original)).base64EncodedString()
+        let representationHeader = outcome == .missingRepresentationDigest ? "Content-Digest" : "Repr-Digest"
+        MockURLProtocol.setScopedPayload(original, for: originalURL,
+                                         headers: [representationHeader: "sha-256=:\(digest):"])
         MockURLProtocol.setScopedPayload(candidate, for: renewedURL)
         defer {
             MockURLProtocol.resetFailures()
@@ -3079,9 +3087,7 @@ final class HTTPStreamTests: XCTestCase {
                                   finiteCancellation: token)
         }.value
         let delaysCancellation = outcome == .replaced
-        let renewal = FiniteSourceRenewal(
-            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original))
-        ) {
+        let renewal = FiniteSourceRenewal {
             events.append("resolve")
             let allowed: Bool?
             if delaysCancellation {
@@ -3103,7 +3109,8 @@ final class HTTPStreamTests: XCTestCase {
         }
         host.load(source: source, epoch: epoch, finiteCancellation: token,
                   sessionConfiguration: configuration, renewal: renewal)
-        guard await Self.awaitCancellationGate(seconds: 30, ready: { events.snapshot().contains("resolve") }) else {
+        let expectedEvent = outcome == .missingRepresentationDigest ? "failed" : "resolve"
+        guard await Self.awaitCancellationGate(seconds: 30, ready: { events.snapshot().contains(expectedEvent) }) else {
             XCTFail("Read failure did not request a renewal: \(events.snapshot())")
             return
         }
@@ -3111,6 +3118,10 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertGreaterThan(boundary, 0)
         XCTAssertLessThan(boundary, reference.frames)
         XCTAssertEqual(MockURLProtocol.requests(at: 1 << 20), 1)
+        if outcome == .missingRepresentationDigest {
+            XCTAssertFalse(events.snapshot().contains("resolve"))
+            return
+        }
 
         if outcome == .stopped {
             host.stop()
@@ -3127,6 +3138,8 @@ final class HTTPStreamTests: XCTestCase {
         }
         release.yield(true)
         switch outcome {
+        case .missingRepresentationDigest:
+            return
         case .restored:
             let completed = await Self.awaitCancellationGate(seconds: 20, ready: {
                 capture.snapshot().frames >= reference.frames || events.snapshot().contains("failed")
@@ -3565,16 +3578,19 @@ private final class MockURLProtocol: URLProtocol {
     nonisolated(unsafe) private static var requestOffsets: [Int] = []
     nonisolated(unsafe) private static var requestEnds: [(Int, Int)] = []
     nonisolated(unsafe) private static var scopedPayloads: [URL: Data] = [:]
+    nonisolated(unsafe) private static var scopedHeaders: [URL: [String: String]] = [:]
 
-    static func setScopedPayload(_ payload: Data, for url: URL) {
+    static func setScopedPayload(_ payload: Data, for url: URL, headers: [String: String] = [:]) {
         failureLock.lock()
         scopedPayloads[url] = payload
+        scopedHeaders[url] = headers
         failureLock.unlock()
     }
 
     static func removeScopedPayload(for url: URL) {
         failureLock.lock()
         scopedPayloads.removeValue(forKey: url)
+        scopedHeaders.removeValue(forKey: url)
         failureLock.unlock()
     }
 
@@ -3631,6 +3647,7 @@ private final class MockURLProtocol: URLProtocol {
 
         Self.failureLock.lock()
         let full = Self.scopedPayloads[url] ?? Self.payload
+        let additionalHeaders = Self.scopedHeaders[url] ?? [:]
         Self.failureLock.unlock()
         let requestedOffset = request.value(forHTTPHeaderField: "Range")
             .flatMap { Self.parseRange($0, total: full.count) }?
@@ -3688,6 +3705,7 @@ private final class MockURLProtocol: URLProtocol {
                 "bytes \(requested.lowerBound)-\(requested.upperBound - 1)/\(full.count)"
         }
 
+        headers.merge(additionalHeaders) { standard, _ in standard }
         guard let response = HTTPURLResponse(
             url: url,
             statusCode: status,
