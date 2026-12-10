@@ -58,6 +58,7 @@ public final class ApoloEngine {
     @ObservationIgnored var finitePrefetchEnabled = false
     @ObservationIgnored var finiteBoundedReceiveEnabled = false
     @ObservationIgnored var finiteCommittedPrefixEnabled = false
+    @ObservationIgnored var finiteSourceRenewal: ((ApoloTrack) -> FiniteSourceRenewal?)?
     @ObservationIgnored private var finiteRetirementCommandEpoch: UInt64?
     private var livePlaylistResolverTask: Task<URL, Error>?
     private var livePlaylistPausedInFlight = false
@@ -548,10 +549,11 @@ public final class ApoloEngine {
             route = .libavcodec
             host.stop()
             let tracksCommittedPrefix = finiteCommittedPrefixEnabled && finiteCancellation != nil
+            let renewal = finiteCancellation == nil ? nil : finiteSourceRenewal?(track)
             if let source {
                 libavHost?.load(source: source, epoch: epoch, finiteCancellation: finiteCancellation,
                                  sessionConfiguration: sessionConfiguration,
-                                 tracksCommittedPrefix: tracksCommittedPrefix)
+                                 tracksCommittedPrefix: tracksCommittedPrefix, renewal: renewal)
             } else {
                 libavHost?.load(
                     url: track.url,
@@ -559,7 +561,8 @@ public final class ApoloEngine {
                     epoch: epoch,
                     finiteCancellation: finiteCancellation,
                     sessionConfiguration: sessionConfiguration,
-                    tracksCommittedPrefix: tracksCommittedPrefix
+                    tracksCommittedPrefix: tracksCommittedPrefix,
+                    renewal: renewal
                 )
             }
         }
