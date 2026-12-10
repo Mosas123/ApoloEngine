@@ -15,6 +15,10 @@ import AetherLibswresample
 final class AudioDecoder {
     private var formatContext: UnsafeMutablePointer<AVFormatContext>?
     private var transport: (any AudioTransport)?
+
+    var originalRepresentationMetadata: HTTPStream.OriginalRepresentation? {
+        (transport as? HTTPTransport)?.originalRepresentationMetadata
+    }
     private var codecContext: UnsafeMutablePointer<AVCodecContext>?
     // Reused across buffers: allocating one packet/frame per read is pure churn.
     private var packet: UnsafeMutablePointer<AVPacket>?
