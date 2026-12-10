@@ -2033,6 +2033,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             expectedLength = original.length
             expectedDigest = original.digest
         } else {
+            diagnostics.emit("renderer.finiteRenewal skipped=originalIdentityUnavailable epoch=\(prefix.epoch)")
             return false
         }
         guard expectedLength > 0, expectedLength <= (16 << 20), expectedDigest.count == 32 else { return false }
@@ -2042,6 +2043,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         guard canRecoverCommittedOrigin(prefix, generation: generation) else { return false }
         finiteSourceRenewal = nil
         let configuration = finiteConfiguration
+        diagnostics.emit("renderer.finiteRenewal started epoch=\(prefix.epoch) frames=\(prefix.frames)")
         publish(.loading)
         finiteRenewalTask = Task.detached(priority: .userInitiated) { [weak self] in
             let verification = FiniteReadCancellation(boundedReceiveEnabled: true)
@@ -2061,10 +2063,14 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             guard !Task.isCancelled, let self else { return }
             if let verified, await self.recoverCommittedOriginForAcceptance(
                 verified: verified, prefix: prefix, expectedGeneration: generation
-            ) { return }
+            ) {
+                self.diagnostics.emit("renderer.finiteRenewal committed epoch=\(prefix.epoch)")
+                return
+            }
             self.queue.async {
                 guard self.canRecoverCommittedOrigin(prefix, generation: generation) else { return }
                 self.finiteRenewalTask = nil
+                self.diagnostics.emit("renderer.finiteRenewal failed epoch=\(prefix.epoch)")
                 self.publish(.failed(failure))
             }
         }
