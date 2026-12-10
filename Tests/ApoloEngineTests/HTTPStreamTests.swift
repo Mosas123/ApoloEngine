@@ -2869,8 +2869,6 @@ final class HTTPStreamTests: XCTestCase {
         let events = DiagnosticEvents()
         let epoch: UInt64 = 984
         let capture = FiniteAcceptanceCapture(oldEpoch: 983, newEpoch: epoch)
-        let (prefixes, prefixSink) = AsyncStream<FiniteDecoderLease.CommittedPrefix>.makeStream(
-            bufferingPolicy: .bufferingNewest(1))
         let host = LibavcodecAudioHost(onState: { state, observedEpoch in
             guard observedEpoch == epoch else { return }
             switch state {
@@ -2879,10 +2877,7 @@ final class HTTPStreamTests: XCTestCase {
             default: break
             }
         }, onTime: { _, _ in }, onTrackChange: { _, _ in }, diagnostics: AudioDiagnostics())
-        defer {
-            prefixSink.finish()
-            host.stop()
-        }
+        defer { host.stop() }
         host.volume = 0
         host.configure(equalizer: .flat, limiterEnabled: false, trackGainDB: 0)
         host.setFiniteCommitObserver { buffer, observedEpoch in
@@ -2891,9 +2886,14 @@ final class HTTPStreamTests: XCTestCase {
                 MockURLProtocol.configureFailure(offset: failedOffset, remaining: 1, status: 400)
             }
         }
-        host.load(url: originalURL, httpHeaders: [:], epoch: epoch,
-                  finiteCancellation: FiniteReadCancellation(), sessionConfiguration: makeConfiguration(),
-                  firstCommittedPrefix: { prefix in _ = prefixSink.yield(prefix) })
+        let playbackToken = FiniteReadCancellation()
+        let configuration = makeConfiguration()
+        let source = try await Task.detached(priority: .userInitiated) {
+            try OpenedSource.open(url: originalURL, sessionConfiguration: configuration,
+                                  finiteCancellation: playbackToken)
+        }.value
+        host.load(source: source, epoch: epoch, finiteCancellation: playbackToken,
+                  sessionConfiguration: configuration, tracksCommittedPrefix: true)
         guard await Self.awaitCancellationGate(seconds: 20, ready: {
             events.snapshot().contains { $0.hasPrefix("failed:") || $0 == "finished" }
         }) else {
@@ -2916,14 +2916,11 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertEqual(committedFrames, Int64(received.frames))
         XCTAssertEqual(received.pcm, Data(reference.bytes.prefix(received.pcm.count)))
 
-        prefixSink.finish()
-        var iterator = prefixes.makeAsyncIterator()
-        let initialPrefix = await iterator.next()
-        let initial = try XCTUnwrap(initialPrefix)
-        XCTAssertEqual(initial.epoch, epoch)
-        let failedBoundary = FiniteDecoderLease.CommittedPrefix(
-            stamp: initial.stamp, epoch: initial.epoch, frames: Int64(received.frames),
-            rate: initial.rate, digest: Data(SHA256.hash(data: received.pcm)))
+        let prefix = await host.committedOriginPrefixForAcceptance()
+        let failedBoundary = try XCTUnwrap(prefix)
+        XCTAssertEqual(failedBoundary.epoch, epoch)
+        XCTAssertEqual(failedBoundary.frames, Int64(received.frames))
+        XCTAssertEqual(failedBoundary.digest, Data(SHA256.hash(data: received.pcm)))
         let verified = FiniteSourceIdentity.observeIdentity(
             url: renewedURL, configuration: makeConfiguration(),
             cancellation: FiniteReadCancellation(boundedReceiveEnabled: true),
@@ -2963,6 +2960,8 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertTrue(failedBoundary.stamp.isCurrent)
         host.stop()
         XCTAssertFalse(failedBoundary.stamp.isCurrent)
+        let retiredPrefix = await host.committedOriginPrefixForAcceptance()
+        XCTAssertNil(retiredPrefix)
         let staleOwner = try pending.take(stamp: failedBoundary.stamp, epoch: epoch,
                                           boundary: failedBoundary.frames, rate: failedBoundary.rate,
                                           deadline: .now() + 2)
