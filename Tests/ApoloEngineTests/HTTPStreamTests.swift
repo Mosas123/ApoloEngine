@@ -2868,7 +2868,7 @@ final class HTTPStreamTests: XCTestCase {
 
         let events = DiagnosticEvents()
         let epoch: UInt64 = 984
-        let capture = FiniteAcceptanceCapture(oldEpoch: 983, newEpoch: epoch)
+        let capture = FiniteAcceptanceCapture(oldEpoch: 983, newEpoch: epoch, sequentialRate: 48_000)
         let host = LibavcodecAudioHost(onState: { state, observedEpoch in
             guard observedEpoch == epoch else { return }
             switch state {
@@ -2939,19 +2939,37 @@ final class HTTPStreamTests: XCTestCase {
                 }
             }
         }
-        let lease = try await prepareLease()
-        let owner = try XCTUnwrap(lease.take(stamp: failedBoundary.stamp, epoch: epoch,
-                                            boundary: failedBoundary.frames, rate: failedBoundary.rate,
-                                            deadline: .now() + 2))
-        defer { try? owner.close() }
-        var suffix = Data()
-        while let buffer = try owner.read(stamp: failedBoundary.stamp, epoch: epoch) {
-            suffix.append(try XCTUnwrap(FiniteAcceptanceCapture.bytes(buffer)))
+        var wrongDigest = failedBoundary.digest
+        wrongDigest[0] ^= 1
+        let wrongPrefix = FiniteDecoderLease.CommittedPrefix(
+            stamp: failedBoundary.stamp, epoch: failedBoundary.epoch,
+            frames: failedBoundary.frames, rate: failedBoundary.rate, digest: wrongDigest
+        )
+        let wrongPrefixAccepted = await host.recoverCommittedOriginForAcceptance(
+            verified: verified, prefix: wrongPrefix
+        )
+        XCTAssertFalse(wrongPrefixAccepted)
+        XCTAssertEqual(capture.snapshot().frames, received.frames)
+
+        let resumed = await host.recoverCommittedOriginForAcceptance(
+            verified: verified, prefix: failedBoundary
+        )
+        guard resumed else {
+            XCTFail("Verified replacement was not committed by the active renderer")
+            return
         }
-        XCTAssertEqual(received.pcm + suffix, reference.bytes)
-        try owner.close()
-        print("G22_REMOTE_READ_RECONSTRUCT committedFrames=\(received.frames) suffixBytes=\(suffix.count) "
-              + "exact=\(received.pcm + suffix == reference.bytes)")
+        guard await Self.awaitCancellationGate(seconds: 20, ready: {
+            capture.snapshot().frames >= reference.frames
+        }) else {
+            XCTFail("Recovered renderer did not publish the complete suffix")
+            return
+        }
+        let rendered = capture.snapshot()
+        XCTAssertFalse(rendered.invalid)
+        XCTAssertEqual(rendered.frames, reference.frames)
+        XCTAssertEqual(rendered.pcm, reference.bytes)
+        print("G22_REMOTE_ACTIVE_RECOVERY boundary=\(received.frames) frames=\(rendered.frames) "
+              + "exact=\(rendered.pcm == reference.bytes) sequentialPTS=\(!rendered.invalid)")
 
         let pending = try await prepareLease()
         defer { try? pending.abandon() }
@@ -2962,6 +2980,10 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertFalse(failedBoundary.stamp.isCurrent)
         let retiredPrefix = await host.committedOriginPrefixForAcceptance()
         XCTAssertNil(retiredPrefix)
+        let stoppedRecoveryAccepted = await host.recoverCommittedOriginForAcceptance(
+            verified: verified, prefix: failedBoundary
+        )
+        XCTAssertFalse(stoppedRecoveryAccepted)
         let staleOwner = try pending.take(stamp: failedBoundary.stamp, epoch: epoch,
                                           boundary: failedBoundary.frames, rate: failedBoundary.rate,
                                           deadline: .now() + 2)
@@ -3279,6 +3301,7 @@ private final class FiniteAcceptanceCapture: @unchecked Sendable {
     private let lock = NSLock()
     private let oldEpoch: UInt64
     private let newEpoch: UInt64
+    private let sequentialRate: Int32?
     private var pcm = Data()
     private var frames = 0
     private var oldFrames = 0
@@ -3286,9 +3309,10 @@ private final class FiniteAcceptanceCapture: @unchecked Sendable {
     private var stale = 0
     private var invalid = false
 
-    init(oldEpoch: UInt64, newEpoch: UInt64) {
+    init(oldEpoch: UInt64, newEpoch: UInt64, sequentialRate: Int32? = nil) {
         self.oldEpoch = oldEpoch
         self.newEpoch = newEpoch
+        self.sequentialRate = sequentialRate
     }
 
     static func bytes(_ buffer: CMSampleBuffer) -> Data? {
@@ -3311,6 +3335,11 @@ private final class FiniteAcceptanceCapture: @unchecked Sendable {
         } else if epoch == newEpoch {
             guard let bytes = Self.bytes(buffer), bytes.count <= (8 << 20) - pcm.count else {
                 invalid = true; return
+            }
+            if let sequentialRate,
+               CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(buffer),
+                             CMTime(value: Int64(frames), timescale: sequentialRate)) != 0 {
+                invalid = true
             }
             frames += CMSampleBufferGetNumSamples(buffer)
             pcm.append(bytes)
