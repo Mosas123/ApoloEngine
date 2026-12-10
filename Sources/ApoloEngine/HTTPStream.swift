@@ -21,7 +21,46 @@ final class HTTPStream: @unchecked Sendable {
     private let chunkSize = 1 << 20
     private let lock = NSLock()
 
+    struct OriginalRepresentation: Equatable, Sendable {
+        let length: Int
+        let digest: Data
+        let responseURL: URL
+    }
+
+    private var observedInitialRange = false
+    private var originalRepresentation: OriginalRepresentation?
     private var totalSize: Int64?
+
+    var originalRepresentationMetadata: OriginalRepresentation? {
+        lock.lock()
+        defer { lock.unlock() }
+        return originalRepresentation
+    }
+
+    // Narrow support for RFC 9530 SHA-256 on the entire, identity-coded
+    // representation. A range's Content-Digest cannot identify the asset.
+    static func parseOriginalRepresentation(_ response: HTTPURLResponse, total: Int64?) -> OriginalRepresentation? {
+        guard response.statusCode == 206, let url = response.url,
+              url.scheme?.lowercased() == "https", let total,
+              total > 0, total <= (16 << 20),
+              (response.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "identity") == "identity",
+              let field = response.value(forHTTPHeaderField: "Repr-Digest")?.trimmingCharacters(in: .whitespaces),
+              field.hasPrefix("sha-256=:"), field.hasSuffix(":"), field.utf8.count == 54,
+              let digest = Data(base64Encoded: String(field.dropFirst(9).dropLast())),
+              digest.count == 32 else { return nil }
+        return .init(length: Int(total), digest: digest, responseURL: url)
+    }
+
+    // Called under lock on the AVIO owner queue. Only the original zero-based
+    // range can establish identity. Later accepted ranges must agree.
+    private func recordOriginalRange(_ representation: OriginalRepresentation?, start: Int64) {
+        if !observedInitialRange {
+            observedInitialRange = true
+            originalRepresentation = start == 0 ? representation : nil
+        } else if representation != originalRepresentation {
+            originalRepresentation = nil
+        }
+    }
     private var cache = Data()
     private var cacheStart: Int64 = 0
     private var fullData: Data?
@@ -330,6 +369,8 @@ final class HTTPStream: @unchecked Sendable {
                         fail(URLError(.badServerResponse))
                         return false
                     }
+                    let representation = url.scheme?.lowercased() == "https"
+                        ? Self.parseOriginalRepresentation(http, total: range.total) : nil
                     if let cancellation, !cancellation.beginActive() {
                         fail(URLError(.cancelled))
                         return false
@@ -344,6 +385,7 @@ final class HTTPStream: @unchecked Sendable {
                         return false
                     }
                     totalSize = range.total ?? totalSize
+                    recordOriginalRange(representation, start: start)
                     cacheStart = range.start
                     cache = data
                     lock.unlock()
@@ -368,6 +410,8 @@ final class HTTPStream: @unchecked Sendable {
                         fail(URLError(.badServerResponse))
                         return false
                     }
+                    observedInitialRange = true
+                    originalRepresentation = nil
                     spool = disk
                     fullData = disk == nil ? data : nil
                     totalSize = Int64(disk?.length ?? data.count)
@@ -521,10 +565,13 @@ final class HTTPStream: @unchecked Sendable {
             diagnostics?.emit("http.prefetch.fallback start=\(start)")
             return false
         }
+        let representation = url.scheme?.lowercased() == "https"
+            ? Self.parseOriginalRepresentation(http, total: range.total) : nil
         guard cancellation.beginActive() else { return false }
         lock.lock()
         let valid = totalSize == slot.total && loadError == nil
         if valid {
+            recordOriginalRange(representation, start: start)
             cacheStart = start
             cache = data
         }
@@ -1210,6 +1257,10 @@ final class HTTPTransport: @unchecked Sendable {
 
     var context: UnsafeMutablePointer<AVIOContext>? {
         avio
+    }
+
+    var originalRepresentationMetadata: HTTPStream.OriginalRepresentation? {
+        stream?.originalRepresentationMetadata
     }
 
     func close() {
