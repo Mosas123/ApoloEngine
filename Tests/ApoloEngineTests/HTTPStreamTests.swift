@@ -2995,6 +2995,123 @@ final class HTTPStreamTests: XCTestCase {
         print("G22_REMOTE_READ_STOP rejected=\(staleOwner == nil) cleaned=\(cleaned) hostReleased=\(hostReleased)")
     }
 
+    func testExperimentalAutomaticFiniteRenewalResumesRenderer() async throws {
+        try await checkAutomaticFiniteRenewal(.restored)
+    }
+
+    func testExperimentalAutomaticFiniteRenewalRejectsDifferentBytes() async throws {
+        try await checkAutomaticFiniteRenewal(.differentAsset)
+    }
+
+    func testExperimentalAutomaticFiniteRenewalStopsWhileResolving() async throws {
+        try await checkAutomaticFiniteRenewal(.stopped)
+    }
+
+    private enum AutomaticRenewalOutcome {
+        case restored
+        case differentAsset
+        case stopped
+    }
+
+    private func checkAutomaticFiniteRenewal(_ outcome: AutomaticRenewalOutcome) async throws {
+        let originalURL = try XCTUnwrap(URL(string: "https://mock.local/g22-auto-original.flac"))
+        let renewedURL = try XCTUnwrap(URL(string: "https://mock.local/g22-auto-renewed.flac"))
+        let original = makeRecoveryFLAC(rate: 48_000, blocks: 128)
+        var candidate = original
+        if outcome == .differentAsset { candidate[candidate.count - 1] ^= 1 }
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.setScopedPayload(original, for: originalURL)
+        MockURLProtocol.setScopedPayload(candidate, for: renewedURL)
+        defer {
+            MockURLProtocol.resetFailures()
+            MockURLProtocol.removeScopedPayload(for: originalURL)
+            MockURLProtocol.removeScopedPayload(for: renewedURL)
+        }
+        let reference = try decodeIntegratedHandoffPCM(originalURL)
+        MockURLProtocol.resetFailures()
+
+        let epoch: UInt64 = 986
+        let capture = FiniteAcceptanceCapture(oldEpoch: 985, newEpoch: epoch, sequentialRate: 48_000)
+        let events = DiagnosticEvents()
+        let commits = DiagnosticEvents()
+        let (permission, release) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        defer { release.finish() }
+        let host = LibavcodecAudioHost(onState: { state, observedEpoch in
+            guard observedEpoch == epoch else { return }
+            if case .failed = state { events.append("failed") }
+        }, onTime: { _, _ in }, onTrackChange: { _, _ in }, diagnostics: AudioDiagnostics())
+        defer { host.stop() }
+        host.volume = 0
+        host.configure(equalizer: .flat, limiterEnabled: false, trackGainDB: 0)
+        host.setFiniteCommitObserver { buffer, observedEpoch in
+            capture.record(buffer, epoch: observedEpoch)
+            if observedEpoch == epoch, commits.claimOnce() {
+                MockURLProtocol.configureFailure(offset: 1 << 20, remaining: 1, status: 400)
+            }
+        }
+
+        let token = FiniteReadCancellation()
+        let configuration = makeConfiguration()
+        let source = try await Task.detached(priority: .userInitiated) {
+            try OpenedSource.open(url: originalURL, sessionConfiguration: configuration,
+                                  finiteCancellation: token)
+        }.value
+        let renewal = FiniteSourceRenewal(
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original))
+        ) {
+            events.append("resolve")
+            var gate = permission.makeAsyncIterator()
+            guard await gate.next() == true else {
+                events.append("resolverEnded")
+                throw CancellationError()
+            }
+            events.append("resolverEnded")
+            return .init(url: renewedURL, headers: [:])
+        }
+        host.load(source: source, epoch: epoch, finiteCancellation: token,
+                  sessionConfiguration: configuration, renewal: renewal)
+        guard await Self.awaitCancellationGate(seconds: 30, ready: { events.snapshot().contains("resolve") }) else {
+            XCTFail("Read failure did not request a renewal: \(events.snapshot())")
+            return
+        }
+        let boundary = capture.snapshot().frames
+        XCTAssertGreaterThan(boundary, 0)
+        XCTAssertLessThan(boundary, reference.frames)
+        XCTAssertEqual(MockURLProtocol.requests(at: 1 << 20), 1)
+
+        if outcome == .stopped {
+            host.stop()
+            let released = await host.finiteOwnerReleasedForAcceptance()
+            XCTAssertTrue(released)
+        }
+        release.yield(true)
+        switch outcome {
+        case .restored:
+            let completed = await Self.awaitCancellationGate(seconds: 20, ready: {
+                capture.snapshot().frames >= reference.frames || events.snapshot().contains("failed")
+            })
+            XCTAssertTrue(completed)
+            let rendered = capture.snapshot()
+            XCTAssertFalse(events.snapshot().contains("failed"))
+            XCTAssertFalse(rendered.invalid)
+            XCTAssertEqual(rendered.frames, reference.frames)
+            XCTAssertEqual(rendered.pcm, reference.bytes)
+        case .differentAsset:
+            let failed = await Self.awaitCancellationGate(seconds: 20, ready: { events.snapshot().contains("failed") })
+            XCTAssertTrue(failed)
+            XCTAssertEqual(capture.snapshot().frames, boundary)
+        case .stopped:
+            let ended = await Self.awaitCancellationGate(seconds: 10, ready: {
+                events.snapshot().contains("resolverEnded")
+            })
+            XCTAssertTrue(ended)
+            XCTAssertFalse(events.snapshot().contains("failed"))
+            XCTAssertEqual(capture.snapshot().frames, boundary)
+        }
+        XCTAssertEqual(events.snapshot().filter { $0 == "resolve" }.count, 1)
+        print("G22_AUTO_RENEWAL outcome=\(outcome) boundary=\(boundary) frames=\(capture.snapshot().frames)")
+    }
+
     func testExperimentalVerifiedLeaseRequiresMatchingPCMPrefix() throws {
         for rate: Int32 in [44_100, 48_000] {
             let url = URL(string: "https://mock.local/g22-prefix-\(rate).flac")!
