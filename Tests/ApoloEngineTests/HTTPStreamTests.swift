@@ -3007,15 +3007,21 @@ final class HTTPStreamTests: XCTestCase {
         try await checkAutomaticFiniteRenewal(.stopped)
     }
 
+    func testExperimentalAutomaticFiniteRenewalIgnoresReplyAfterTrackChange() async throws {
+        try await checkAutomaticFiniteRenewal(.replaced)
+    }
+
     private enum AutomaticRenewalOutcome {
         case restored
         case differentAsset
         case stopped
+        case replaced
     }
 
     private func checkAutomaticFiniteRenewal(_ outcome: AutomaticRenewalOutcome) async throws {
         let originalURL = try XCTUnwrap(URL(string: "https://mock.local/g22-auto-original.flac"))
         let renewedURL = try XCTUnwrap(URL(string: "https://mock.local/g22-auto-renewed.flac"))
+        let replacementURL = try XCTUnwrap(URL(string: "https://mock.local/g22-auto-replacement.flac"))
         let original = makeRecoveryFLAC(rate: 48_000, blocks: 128)
         var candidate = original
         if outcome == .differentAsset { candidate[candidate.count - 1] ^= 1 }
@@ -3026,12 +3032,24 @@ final class HTTPStreamTests: XCTestCase {
             MockURLProtocol.resetFailures()
             MockURLProtocol.removeScopedPayload(for: originalURL)
             MockURLProtocol.removeScopedPayload(for: renewedURL)
+            MockURLProtocol.removeScopedPayload(for: replacementURL)
+        }
+        let replacementPCM: Data?
+        if outcome == .replaced {
+            MockURLProtocol.setScopedPayload(makeRecoveryFLAC(rate: 44_100, blocks: 4), for: replacementURL)
+            replacementPCM = try decodeIntegratedHandoffPCM(replacementURL).bytes
+        } else {
+            replacementPCM = nil
         }
         let reference = try decodeIntegratedHandoffPCM(originalURL)
         MockURLProtocol.resetFailures()
 
         let epoch: UInt64 = 986
         let capture = FiniteAcceptanceCapture(oldEpoch: 985, newEpoch: epoch, sequentialRate: 48_000)
+        let replacementEpoch: UInt64 = 987
+        let replacementCapture = FiniteAcceptanceCapture(
+            oldEpoch: epoch, newEpoch: replacementEpoch, sequentialRate: 44_100
+        )
         let events = DiagnosticEvents()
         let commits = DiagnosticEvents()
         let (permission, release) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingNewest(1))
@@ -3044,6 +3062,10 @@ final class HTTPStreamTests: XCTestCase {
         host.volume = 0
         host.configure(equalizer: .flat, limiterEnabled: false, trackGainDB: 0)
         host.setFiniteCommitObserver { buffer, observedEpoch in
+            if observedEpoch == replacementEpoch {
+                replacementCapture.record(buffer, epoch: observedEpoch)
+                return
+            }
             capture.record(buffer, epoch: observedEpoch)
             if observedEpoch == epoch, commits.claimOnce() {
                 MockURLProtocol.configureFailure(offset: 1 << 20, remaining: 1, status: 400)
@@ -3056,12 +3078,23 @@ final class HTTPStreamTests: XCTestCase {
             try OpenedSource.open(url: originalURL, sessionConfiguration: configuration,
                                   finiteCancellation: token)
         }.value
+        let delaysCancellation = outcome == .replaced
         let renewal = FiniteSourceRenewal(
             expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original))
         ) {
             events.append("resolve")
-            var gate = permission.makeAsyncIterator()
-            guard await gate.next() == true else {
+            let allowed: Bool?
+            if delaysCancellation {
+                // Simulate a provider which answers even after its caller was cancelled.
+                allowed = await Task.detached {
+                    var gate = permission.makeAsyncIterator()
+                    return await gate.next()
+                }.value
+            } else {
+                var gate = permission.makeAsyncIterator()
+                allowed = await gate.next()
+            }
+            guard allowed == true else {
                 events.append("resolverEnded")
                 throw CancellationError()
             }
@@ -3083,6 +3116,14 @@ final class HTTPStreamTests: XCTestCase {
             host.stop()
             let released = await host.finiteOwnerReleasedForAcceptance()
             XCTAssertTrue(released)
+        } else if outcome == .replaced {
+            host.load(url: replacementURL, httpHeaders: [:], epoch: replacementEpoch,
+                      finiteCancellation: FiniteReadCancellation(), sessionConfiguration: configuration)
+            let replacementStarted = await Self.awaitCancellationGate(seconds: 15, ready: {
+                replacementCapture.snapshot().frames > 0
+            })
+            XCTAssertTrue(replacementStarted)
+            XCTAssertTrue(token.isCancelled, "Previous source token must be retired before the reply")
         }
         release.yield(true)
         switch outcome {
@@ -3100,13 +3141,22 @@ final class HTTPStreamTests: XCTestCase {
             let failed = await Self.awaitCancellationGate(seconds: 20, ready: { events.snapshot().contains("failed") })
             XCTAssertTrue(failed)
             XCTAssertEqual(capture.snapshot().frames, boundary)
-        case .stopped:
+        case .stopped, .replaced:
             let ended = await Self.awaitCancellationGate(seconds: 10, ready: {
                 events.snapshot().contains("resolverEnded")
             })
             XCTAssertTrue(ended)
             XCTAssertFalse(events.snapshot().contains("failed"))
             XCTAssertEqual(capture.snapshot().frames, boundary)
+            if let replacementPCM {
+                let finished = await Self.awaitCancellationGate(seconds: 12, ready: {
+                    replacementCapture.snapshot().pcm.count >= replacementPCM.count
+                })
+                XCTAssertTrue(finished)
+                let played = replacementCapture.snapshot()
+                XCTAssertFalse(played.invalid)
+                XCTAssertEqual(played.pcm, replacementPCM)
+            }
         }
         XCTAssertEqual(events.snapshot().filter { $0 == "resolve" }.count, 1)
         print("G22_AUTO_RENEWAL outcome=\(outcome) boundary=\(boundary) frames=\(capture.snapshot().frames)")
