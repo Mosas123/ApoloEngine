@@ -598,9 +598,13 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 firstCommittedPrefixObserver = nil
                 tracksCommittedPrefix = false
                 committedOriginProof = nil
+                failedOriginRead = false
+                committedOriginRecovery = nil
             }
         }
     }
+    private var failedOriginRead = false
+    private var committedOriginRecovery: UUID?
     private var tracksCommittedPrefix = false
     private var committedOriginProof: FiniteDecoderLease.OriginProof?
     private var firstCommittedPrefixObserver: (@Sendable (FiniteDecoderLease.CommittedPrefix) -> Void)?
@@ -1204,6 +1208,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 failRecoveredRefill(Self.describe(error))
                 return
             }
+            if let fault = error as? ApoloError, case .readFailed = fault {
+                failedOriginRead = committedOriginProof != nil
+            }
             diagnostics.emit(
                 "renderer.decodeFailure epoch=\(currentPlaybackEpoch) "
                     + "readMs=\(AudioDiagnostics.elapsedMs(since: readStarted)) "
@@ -1778,7 +1785,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         return accepted
     }
 
-    private func enqueueRecoveredRefill(_ pcm: CMSampleBuffer) -> Bool {
+    private func enqueueRecoveredRefill(_ pcm: CMSampleBuffer, resumingAt: CMTime? = nil) -> Bool {
         let snapshot = publicationSnapshot()
         guard let stamp = snapshot.stamp, let fence = recoveredFence,
               let generation = recoveredGeneration, !recoveredFailed,
@@ -1805,6 +1812,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             self.renderer.enqueue(buffer)
             self.timelineEnd = end
             self.recoveredCommittedFrames += Int64(CMSampleBufferGetNumSamples(buffer))
+            if let resumingAt, self.wantsToPlay {
+                self.synchronizer.setRate(1, time: resumingAt)
+            }
         })
         submittedLock.unlock()
         guard committed else { return false }
@@ -1978,6 +1988,111 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             return
         }
         committedOriginProof = proof
+    }
+
+    // One verified recovery for a failed, unchanged finite playback session.
+    // The producer prepares off-queue. Only the live renderer queue can adopt
+    // the result, and the first recovered PCM must pass the publication fence.
+    @MainActor
+    func recoverCommittedOriginForAcceptance(
+        verified: FiniteSourceIdentity.IdentityObservation,
+        prefix: FiniteDecoderLease.CommittedPrefix
+    ) async -> Bool {
+        guard verified.verdict == .match else { return false }
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                self.submittedLock.lock()
+                let generation = self.recoveredControlGeneration
+                self.submittedLock.unlock()
+                guard self.committedOriginRecovery == nil,
+                      self.canRecoverCommittedOrigin(prefix, generation: generation) else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                let recovery = UUID()
+                self.committedOriginRecovery = recovery
+                let producer = FiniteDecoderLease.Producer()
+                let deadline = DispatchTime.now() + 2
+                let admitted = producer.submit(verified: verified, prefix: prefix, deadline: deadline) { result in
+                    self.queue.async {
+                        let lease = try? result.get()
+                        guard self.committedOriginRecovery == recovery else {
+                            self.abandonRecoveredReplacement(lease, epoch: prefix.epoch, boundary: prefix.frames)
+                            continuation.resume(returning: false)
+                            return
+                        }
+                        self.committedOriginRecovery = nil
+                        guard let lease else {
+                            continuation.resume(returning: false)
+                            return
+                        }
+                        let adopted = self.adoptCommittedOrigin(
+                            lease, prefix: prefix, generation: generation, deadline: deadline
+                        )
+                        if !adopted {
+                            self.abandonRecoveredReplacement(lease, epoch: prefix.epoch, boundary: prefix.frames)
+                        }
+                        continuation.resume(returning: adopted)
+                    }
+                }
+                if !admitted {
+                    self.committedOriginRecovery = nil
+                    continuation.resume(returning: false)
+                }
+            }
+        }
+    }
+
+    private func canRecoverCommittedOrigin(_ prefix: FiniteDecoderLease.CommittedPrefix,
+                                           generation: UInt64) -> Bool {
+        let snapshot = publicationSnapshot()
+        guard failedOriginRead, decoder != nil, started, !requesting,
+              !recoveredSession, nextTrack == nil, currentTrackStart == 0,
+              let stamp = snapshot.stamp, snapshot.epoch == prefix.epoch,
+              stamp.lifetime === prefix.stamp.lifetime, stamp.token === prefix.stamp.token,
+              finiteLifetime === stamp.lifetime, finiteCancellation === stamp.token,
+              matchesRecoveredControl(stamp.lifetime, generation: generation), stamp.isCurrent,
+              let proof = committedOriginProof, finiteCommittedOriginFrames == prefix.frames,
+              proof.frames == prefix.frames, proof.rate == prefix.rate,
+              proof.digest() == prefix.digest else { return false }
+        return true
+    }
+
+    private func adoptCommittedOrigin(
+        _ lease: FiniteDecoderLease, prefix: FiniteDecoderLease.CommittedPrefix,
+        generation: UInt64, deadline: DispatchTime
+    ) -> Bool {
+        guard canRecoverCommittedOrigin(prefix, generation: generation),
+              renderer.isReadyForMoreMediaData,
+              let owner = try? lease.take(stamp: prefix.stamp, epoch: prefix.epoch,
+                                          boundary: prefix.frames, rate: prefix.rate, deadline: deadline)
+        else { return false }
+        let fence = FiniteDecoderLease.PublicationFence(
+            stamp: prefix.stamp, epoch: prefix.epoch, rate: prefix.rate, boundary: prefix.frames
+        )
+        recoveredFence = fence
+        recoveredGeneration = generation
+        recoveredCommittedFrames = prefix.frames
+        let frontier = CMTime(value: prefix.frames, timescale: prefix.rate)
+        let clock = synchronizer.currentTime()
+        let resumeTime = clock.isNumeric && CMTimeCompare(clock, frontier) < 0 ? clock : frontier
+        guard let first = try? owner.read(stamp: prefix.stamp, epoch: prefix.epoch),
+              enqueueRecoveredRefill(first, resumingAt: resumeTime) else {
+            fence.retire()
+            recoveredFence = nil
+            recoveredGeneration = nil
+            recoveredCommittedFrames = 0
+            closeRecoveredOwner(owner)
+            return false
+        }
+        recoveredOwner = owner
+        recoveredSession = true
+        finiteCommittedOriginFrames = nil
+        decoder?.close()
+        decoder = nil
+        if wantsToPlay { publish(.playing) }
+        startRequesting()
+        return true
     }
 
     @MainActor
