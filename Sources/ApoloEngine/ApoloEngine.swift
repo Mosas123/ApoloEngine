@@ -241,7 +241,8 @@ public final class ApoloEngine {
         metadata: NowPlayingMetadata? = nil,
         sourceMIMEType: String? = nil,
         isAtmos: Bool = false,
-        streamMode: StreamMode = .onDemand
+        streamMode: StreamMode = .onDemand,
+        renewSource: (@Sendable () async throws -> URL)? = nil
     ) async throws {
         let track = ApoloTrack(
             url: url,
@@ -259,7 +260,7 @@ public final class ApoloEngine {
         liveShouldPlay = true
         queue.start(track)
         loadEpoch &+= 1
-        try await startPlayback(track, epoch: loadEpoch)
+        try await startPlayback(track, epoch: loadEpoch, renewSource: renewSource)
     }
 
     /// Start a live broadcast through native HLS/MP3/AAC or FFmpeg Ogg/Opus,
@@ -280,7 +281,10 @@ public final class ApoloEngine {
         )
     }
 
-    private func startPlayback(_ track: ApoloTrack, epoch: UInt64) async throws {
+    private func startPlayback(
+        _ track: ApoloTrack, epoch: UInt64,
+        renewSource: (@Sendable () async throws -> URL)? = nil
+    ) async throws {
         guard epoch == loadEpoch else { return }
         // Retire the previous manually selected finite source before probing
         // or queueing any host teardown. Pause and seek do not retire it.
@@ -459,7 +463,8 @@ public final class ApoloEngine {
                 source: nil,
                 epoch: epoch,
                 finiteCancellation: finite,
-                sessionConfiguration: configuration
+                sessionConfiguration: configuration,
+                renewSource: renewSource
             )
             return
         }
@@ -502,7 +507,8 @@ public final class ApoloEngine {
             source: source,
             epoch: epoch,
             finiteCancellation: finite,
-            sessionConfiguration: configuration
+            sessionConfiguration: configuration,
+            renewSource: renewSource
         )
     }
 
@@ -512,7 +518,8 @@ public final class ApoloEngine {
         source: OpenedSource?,
         epoch: UInt64,
         finiteCancellation: FiniteReadCancellation?,
-        sessionConfiguration: URLSessionConfiguration
+        sessionConfiguration: URLSessionConfiguration,
+        renewSource: (@Sendable () async throws -> URL)?
     ) async throws {
         guard epoch == loadEpoch, finiteCancellation?.isCancelled != true else {
             source?.close()
@@ -549,7 +556,19 @@ public final class ApoloEngine {
             route = .libavcodec
             host.stop()
             let tracksCommittedPrefix = finiteCommittedPrefixEnabled && finiteCancellation != nil
-            let renewal = finiteCancellation == nil ? nil : finiteSourceRenewal?(track)
+            let renewal: FiniteSourceRenewal?
+            if finiteCancellation == nil {
+                renewal = nil
+            } else if let renewSource {
+                let headers = track.httpHeaders
+                renewal = FiniteSourceRenewal {
+                    let url = try await renewSource()
+                    guard url.scheme?.lowercased() == "https" else { throw ApoloError.unsupportedFormat }
+                    return .init(url: url, headers: headers)
+                }
+            } else {
+                renewal = finiteSourceRenewal?(track)
+            }
             if let source {
                 libavHost?.load(source: source, epoch: epoch, finiteCancellation: finiteCancellation,
                                  sessionConfiguration: sessionConfiguration,
