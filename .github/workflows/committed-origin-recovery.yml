@@ -73,6 +73,7 @@ jobs:
             -only-testing:ApoloEngineTests/HTTPStreamTests/testExperimentalAutomaticFiniteRenewalRejectsDifferentBytes \
             -only-testing:ApoloEngineTests/HTTPStreamTests/testExperimentalAutomaticFiniteRenewalStopsWhileResolving \
             -only-testing:ApoloEngineTests/HTTPStreamTests/testExperimentalAutomaticFiniteRenewalIgnoresReplyAfterTrackChange \
+            -only-testing:ApoloEngineTests/HTTPStreamTests/testExperimentalAutomaticFiniteRenewalRequiresRepresentationDigest \
             -scheme ApoloEngine \
             -destination "platform=iOS Simulator,name=${{ steps.sim.outputs.name }}" \
             -derivedDataPath .build/DerivedData \
