@@ -57,6 +57,7 @@ public final class ApoloEngine {
     // playback uses the unchanged synchronous retirement by default.
     @ObservationIgnored var finiteAsyncReplacementEnabled = false
     @ObservationIgnored var finitePrefetchEnabled = false
+    private let expandedRemotePrefetch: Bool
     @ObservationIgnored var finiteBoundedReceiveEnabled = false
     @ObservationIgnored var finiteCommittedPrefixEnabled = false
     @ObservationIgnored var finiteSourceRenewal: ((ApoloTrack) -> FiniteSourceRenewal?)?
@@ -82,15 +83,20 @@ public final class ApoloEngine {
     /// `AVAudioSession`. Pass `false` for either when the host app owns it.
     /// Set `requiresFFmpeg` to disable native AVPlayer routing.
     /// `prefetchRemoteRanges` requests the next byte range in advance for finite HTTP sources.
+    /// `expandedRemotePrefetch` permits a bounded larger read after successful prefetches.
     public init(
         managesSystemMediaControls: Bool = true,
         managesAudioSession: Bool = true,
         requiresFFmpeg: Bool = false,
-        prefetchRemoteRanges: Bool = false
+        prefetchRemoteRanges: Bool = false,
+        expandedRemotePrefetch: Bool = false
     ) {
         self.managesSystemMediaControls = managesSystemMediaControls
         self.requiresFFmpeg = requiresFFmpeg
         finitePrefetchEnabled = prefetchRemoteRanges
+        let useExpandedPrefetch = prefetchRemoteRanges && expandedRemotePrefetch
+        self.expandedRemotePrefetch = useExpandedPrefetch
+        finiteBoundedReceiveEnabled = useExpandedPrefetch
         self.session = AudioSessionController(
             managesSession: managesAudioSession
         )
@@ -457,7 +463,7 @@ public final class ApoloEngine {
 
         // Native Apple and live branches returned above. Only finite HTTP
         // sources on the FFmpeg route receive a new one-shot token.
-        let finite = isRemote(track.url) ? FiniteReadCancellation(prefetchEnabled: finitePrefetchEnabled, boundedReceiveEnabled: finiteBoundedReceiveEnabled) : nil
+        let finite = isRemote(track.url) ? FiniteReadCancellation(prefetchEnabled: finitePrefetchEnabled, boundedReceiveEnabled: finiteBoundedReceiveEnabled, expandedPrefetch: expandedRemotePrefetch) : nil
         finiteCancellation = finite
         let configuration = finiteHTTPConfiguration
         if let cached = MediaProbe.cachedInfo(

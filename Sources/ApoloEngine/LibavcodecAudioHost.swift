@@ -19,7 +19,8 @@ final class FiniteSuccessorLifetime: @unchecked Sendable {
         guard !invalidated else { lock.unlock(); return nil }
         let old = pending
         let fresh = FiniteReadCancellation(prefetchEnabled: active?.prefetchEnabled == true,
-                                           boundedReceiveEnabled: active?.boundedReceiveEnabled == true)
+                                           boundedReceiveEnabled: active?.boundedReceiveEnabled == true,
+                                           expandedPrefetch: active?.expandedPrefetch == true)
         pending = fresh
         lock.unlock()
         old?.cancel()

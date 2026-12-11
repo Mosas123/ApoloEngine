@@ -70,6 +70,7 @@ final class HTTPStream: @unchecked Sendable {
     private var previousResponseURL: URL?
     // Serial AVIO owner; only the private result crosses into completion.
     private var prefetched: PrefetchedRange?
+    private var prefetchLength: Int64 = 1 << 20
 
     init(
         url: URL,
@@ -495,7 +496,7 @@ final class HTTPStream: @unchecked Sendable {
     private func schedulePrefetch(start: Int64, total: Int64, responseURL: URL?) {
         guard let cancellation, cancellation.prefetchEnabled,
               prefetched == nil, start >= 0, start < total, let responseURL else { return }
-        let length = min(Int64(chunkSize), total - start)
+        let length = min(prefetchLength, total - start)
         let (task, result, waiter) = makeRangeFetch(start: start, end: start + length - 1, speculative: true)
         let started: Bool
         if let wake = result.speculativeWake {
@@ -516,6 +517,7 @@ final class HTTPStream: @unchecked Sendable {
     private func discardPrefetch() {
         guard let slot = prefetched else { return }
         prefetched = nil
+        prefetchLength = Int64(chunkSize)
         slot.task.cancel()
         cancellation?.finish(slot.task)
         removeRangeFetch(slot.task, result: slot.result, abort: URLError(.cancelled))
@@ -562,6 +564,7 @@ final class HTTPStream: @unchecked Sendable {
               let range = Self.parseContentRange(http.value(forHTTPHeaderField: "Content-Range")),
               range.start == start, range.end == start + slot.length - 1,
               range.total == slot.total else {
+            prefetchLength = Int64(chunkSize)
             diagnostics?.emit("http.prefetch.fallback start=\(start)")
             return false
         }
@@ -579,6 +582,9 @@ final class HTTPStream: @unchecked Sendable {
         cancellation.endActive()
         guard valid else { return false }
         diagnostics?.emit("http.prefetch.hit start=\(start) bytes=\(data.count)")
+        if cancellation.expandedPrefetch {
+            prefetchLength = min(prefetchLength * 2, 4 << 20)
+        }
         schedulePrefetch(start: range.end + 1, total: slot.total, responseURL: slot.responseURL)
         return true
     }
@@ -670,11 +676,13 @@ final class FiniteReadCancellation: @unchecked Sendable {
     // No observer is invoked while the token or stream lock is held.
     let prefetchEnabled: Bool
     let boundedReceiveEnabled: Bool
+    let expandedPrefetch: Bool
 
-    init(prefetchEnabled: Bool = false, boundedReceiveEnabled: Bool = false,
+    init(prefetchEnabled: Bool = false, boundedReceiveEnabled: Bool = false, expandedPrefetch: Bool = false,
          trace: (@Sendable (String, UInt64) -> Void)? = nil) {
         self.prefetchEnabled = prefetchEnabled
         self.boundedReceiveEnabled = boundedReceiveEnabled
+        self.expandedPrefetch = expandedPrefetch && boundedReceiveEnabled
         self.trace = trace
     }
 
@@ -827,7 +835,7 @@ private final class FetchResult: @unchecked Sendable {
         case 206:
             guard let range = HTTPStream.parseContentRange(http.value(forHTTPHeaderField: "Content-Range")),
                   range.start == start, range.end <= end,
-                  range.end - range.start < 1 << 20 else {
+                  range.end - range.start < 4 << 20 else {
                 rejected = true; return false
             }
             expected = range.end - range.start + 1
