@@ -511,6 +511,9 @@ final class HTTPStream: @unchecked Sendable {
         prefetched = PrefetchedRange(offset: start, length: length, total: total,
                                      responseURL: responseURL, result: result,
                                      waiter: waiter, task: task)
+        #if DEBUG
+        print("B06_DEBUG schedule start=\(start) wake=\(String(describing: result.speculativeWake.map(ObjectIdentifier.init))) started=\(started)")
+        #endif
         diagnostics?.emit("http.prefetch.launch start=\(start) bytes=\(length)")
     }
 
@@ -531,6 +534,9 @@ final class HTTPStream: @unchecked Sendable {
             return false
         }
         prefetched = nil
+        #if DEBUG
+        print("B06_DEBUG promote start=\(start) wake=\(String(describing: slot.result.speculativeWake.map(ObjectIdentifier.init)))")
+        #endif
         cancellation.tracePhase("prefetch.beforeWait")
         let deadline = DispatchTime.now() + 5
         let ready = (slot.result.speculativeWake?.wait(timeout: deadline)
@@ -779,11 +785,21 @@ private final class B06SpeculativeWake: @unchecked Sendable {
         guard !signalled else { lock.unlock(); return }
         signalled = true
         lock.unlock()
+        #if DEBUG
+        print("B06_DEBUG signal id=\(ObjectIdentifier(self))")
+        #endif
         group.leave()
     }
 
     func wait(timeout: DispatchTime) -> DispatchTimeoutResult {
-        group.wait(timeout: timeout)
+        #if DEBUG
+        print("B06_DEBUG wait enter id=\(ObjectIdentifier(self))")
+        #endif
+        let result = group.wait(timeout: timeout)
+        #if DEBUG
+        print("B06_DEBUG wait exit id=\(ObjectIdentifier(self)) result=\(result)")
+        #endif
+        return result
     }
 }
 
