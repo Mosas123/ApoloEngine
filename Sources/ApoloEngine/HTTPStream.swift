@@ -667,6 +667,9 @@ final class HTTPStream: @unchecked Sendable {
 /// reader. No AVIO/decoder ownership crosses this boundary. The owner must
 /// cancel before queuing teardown. Engine/host wiring is a later increment.
 final class FiniteReadCancellation: @unchecked Sendable {
+    /// Nanoseconds at which the last cancellation wake was delivered. Test-only
+    /// observability for the bounded-prefetch gate; nil before the first cancel.
+    private(set) var lastCancelWakeAt: UInt64?
     private let lock = NSLock()
     private var cancelled = false
     private var active: (task: URLSessionDataTask, wake: @Sendable () -> Void)?
@@ -708,6 +711,10 @@ final class FiniteReadCancellation: @unchecked Sendable {
         if let pending {
             tracePhase("cancel.beforeSignal")
             pending.wake()
+            let wokeAt = DispatchTime.now().uptimeNanoseconds
+            lock.lock()
+            lastCancelWakeAt = wokeAt
+            lock.unlock()
             tracePhase("cancel.afterSignal")
             pending.task.cancel()
             tracePhase("cancel.afterTaskCancel")
@@ -783,7 +790,8 @@ private final class B06SpeculativeWake: @unchecked Sendable {
     }
 
     func wait(timeout: DispatchTime) -> DispatchTimeoutResult {
-        group.wait(timeout: timeout)
+        let result = group.wait(timeout: timeout)
+        return result
     }
 }
 
