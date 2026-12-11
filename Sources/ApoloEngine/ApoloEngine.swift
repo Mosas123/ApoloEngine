@@ -43,6 +43,7 @@ public final class ApoloEngine {
     private let session: AudioSessionController
     private let nowPlaying = NowPlayingController()
     private let managesSystemMediaControls: Bool
+    private let requiresFFmpeg: Bool
     private var libavHost: LibavcodecAudioHost?
     private var route: AudioRoute = .avPlayer
     private var metadata: NowPlayingMetadata?
@@ -79,11 +80,14 @@ public final class ApoloEngine {
     /// `managesSystemMediaControls` registers the remote commands and the Now
     /// Playing card; `managesAudioSession` configures and observes
     /// `AVAudioSession`. Pass `false` for either when the host app owns it.
+    /// Set `requiresFFmpeg` to disable native AVPlayer routing.
     public init(
         managesSystemMediaControls: Bool = true,
-        managesAudioSession: Bool = true
+        managesAudioSession: Bool = true,
+        requiresFFmpeg: Bool = false
     ) {
         self.managesSystemMediaControls = managesSystemMediaControls
+        self.requiresFFmpeg = requiresFFmpeg
         self.session = AudioSessionController(
             managesSession: managesAudioSession
         )
@@ -365,7 +369,7 @@ public final class ApoloEngine {
             } else {
                 liveTrack = track
             }
-            if Self.supportsNativeLive(liveTrack.url, hint: liveTrack.sourceMIMEType) {
+            if !requiresFFmpeg, Self.supportsNativeLive(liveTrack.url, hint: liveTrack.sourceMIMEType) {
                 guard epoch == loadEpoch else { return }
                 try? session.activateMultichannel()
                 metadataGainDB = nil
@@ -432,7 +436,8 @@ public final class ApoloEngine {
         //
         // Native and remote AVFoundation sources do not pass through FFmpeg's
         // network/probe transport; Spatial/Atmos audio remains untouched.
-        if Self.supportsNativeLocal(track.url, hint: track.sourceMIMEType)
+        if !requiresFFmpeg,
+           Self.supportsNativeLocal(track.url, hint: track.sourceMIMEType)
             || (isRemote(track.url)
                 && !isExoticRemote(track.url, hint: track.sourceMIMEType)) {
 
@@ -540,7 +545,7 @@ public final class ApoloEngine {
         metadataGainDB = info.trackGainDB
         applyProcessing()
 
-        let codecRoute: AudioRoute = isRemote(track.url)
+        let codecRoute: AudioRoute = requiresFFmpeg || isRemote(track.url)
             ? .libavcodec
             : CodecSupport.route(
                 forCodec: audioTrack.codec,
