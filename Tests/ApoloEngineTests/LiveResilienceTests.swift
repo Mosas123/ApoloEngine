@@ -115,4 +115,67 @@ final class LiveResilienceTests: XCTestCase {
         wait(for: [started], timeout: 8)
         host.stop()
     }
+    func testStopPublishesIdleAndSuppressesLatePlaying() throws {
+        let url = try XCTUnwrap(Bundle.module.url(
+            forResource: "tone", withExtension: "flac",
+            subdirectory: "Fixtures"
+        ))
+        let loading = expectation(description: "loading")
+        let playing = expectation(description: "playing")
+        let idle = expectation(description: "idle after stop")
+        let lock = NSLock()
+        var loadingFulfilled = false
+        var playingFulfilled = false
+        var idleFulfilled = false
+        var idleSeen = false
+        var latePlaying = false
+
+        let host = LibavcodecAudioHost(
+            onState: { state, _ in
+                lock.lock()
+                switch state {
+                case .loading:
+                    let first = !loadingFulfilled
+                    loadingFulfilled = true
+                    lock.unlock()
+                    if first { loading.fulfill() }
+                case .playing:
+                    if idleSeen {
+                        latePlaying = true
+                        lock.unlock()
+                    } else {
+                        let first = !playingFulfilled
+                        playingFulfilled = true
+                        lock.unlock()
+                        if first { playing.fulfill() }
+                    }
+                case .idle:
+                    let first = !idleFulfilled
+                    idleFulfilled = true
+                    idleSeen = true
+                    lock.unlock()
+                    if first { idle.fulfill() }
+                default:
+                    lock.unlock()
+                }
+            },
+            onTime: { _, _ in },
+            onTrackChange: { _, _ in }
+        )
+        host.load(url: url, httpHeaders: [:], epoch: 81)
+        wait(for: [loading], timeout: 8)
+        host.play()
+        wait(for: [playing], timeout: 8)
+        host.stop()
+        wait(for: [idle], timeout: 8)
+
+        let settle = expectation(description: "late callback window")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { settle.fulfill() }
+        wait(for: [settle], timeout: 2)
+
+        lock.lock()
+        let late = latePlaying
+        lock.unlock()
+        XCTAssertFalse(late, "Stop must fence late playing publications")
+    }
 }
