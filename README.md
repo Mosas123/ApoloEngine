@@ -4,6 +4,8 @@ Music and streaming engine for iOS. AVFoundation plays what it can; FFmpeg
 covers the rest and feeds the same Apple renderer, so Spatial Audio and Atmos
 stay available on both routes.
 
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/Jguba)
+
 ## Architecture
 
 ```
