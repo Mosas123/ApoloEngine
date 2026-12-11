@@ -1867,9 +1867,11 @@ final class HTTPStreamTests: XCTestCase {
         let token = FiniteReadCancellation(prefetchEnabled: true, boundedReceiveEnabled: bounded,
                                            trace: { phase, ns in gate.trace(phase, ns: ns) })
         let url = URL(string: "https://cancel.local/prefetch")!
+        let transfer = B06TransferBudget(limit: 8 << 20)
         CancellationURLProtocol.install(gate, expectedURL: url)
         defer { token.cancel(); CancellationURLProtocol.remove(gate) }
-        let stream = HTTPStream(url: url, headers: [:], configuration: makeCancellationConfiguration(), cancellation: token)
+        let stream = HTTPStream(url: url, headers: [:], configuration: makeCancellationConfiguration(),
+                                cancellation: token, transferBudget: transfer)
         let reader = DispatchQueue(label: "g22.prefetch-reader", qos: .userInitiated)
         reader.async {
             gate.trace("worker.enter")
@@ -1910,6 +1912,7 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertEqual(result.bytes, [0xee, 0xee, 0xee, 0xee])
         XCTAssertTrue(result.error)
         XCTAssertEqual(gate.requests(), 1)
+        XCTAssertEqual(transfer.snapshot().used, 0)
         XCTAssertTrue(gate.traceReport().contains("prefetch.firstWindowExact="))
         print("G22_PREFETCH_CANCEL readMs=\(ms) wakeMs=\(wakeMs) speculativeRequests=\(gate.requests()) bounded=\(bounded) cancelMs=\(cancelMs)")
     }
