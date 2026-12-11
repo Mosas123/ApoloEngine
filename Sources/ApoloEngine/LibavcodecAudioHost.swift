@@ -665,6 +665,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private var trackGainDB: Double = 0
     private var nextTrack: (track: ApoloTrack, token: FiniteReadCancellation)?
     private var timelineEnd: TimeInterval = 0
+    // Owned by the renderer queue. Nil means the timeline may run.
+    private var finiteBufferThreshold: TimeInterval?
     /// Absolute synchronizer position where the current track starts. The
     /// public time is always relative to it, even after gapless switches.
     private var trackStart: TimeInterval = 0
@@ -1079,6 +1081,12 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 guard self.reprimeAtCurrentClock(reason: "manualPlay") else {
                     return
                 }
+            } else if self.finiteCancellation?.expandedPrefetch == true,
+                       !self.started || self.finiteBufferThreshold != nil {
+                self.publish(.loading)
+                self.resumeFiniteBufferIfReady()
+                self.startRequesting()
+                return
             } else if self.started {
                 self.synchronizer.setRate(1, time: self.synchronizer.currentTime())
             }
@@ -1223,6 +1231,17 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         let readStarted = DispatchTime.now().uptimeNanoseconds
         let beforeClock = synchronizer.currentTime().seconds
         let beforeAhead = max(0, timelineEnd - beforeClock)
+        if let finiteCancellation, finiteCancellation.expandedPrefetch,
+           started, wantsToPlay, finiteBufferThreshold == nil,
+           beforeClock.isFinite, beforeAhead < 0.12,
+           finiteCancellation.beginActive() {
+            finiteBufferThreshold = 0.8
+            let anchor = min(beforeClock, timelineEnd)
+            synchronizer.setRate(0, time: CMTime(seconds: anchor, preferredTimescale: 600_000))
+            finiteCancellation.endActive()
+            diagnostics.emit("renderer.buffer.wait epoch=\(currentPlaybackEpoch) ahead=\(beforeAhead)")
+            publish(.loading)
+        }
         do {
             if let owner = recoveredOwner {
                 let snapshot = publicationSnapshot()
@@ -1314,6 +1333,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 + "remaining=\(String(format: "%.3f", max(0, timelineEnd - synchronizer.currentTime().seconds))) "
                 + "wantsPlay=\(wantsToPlay)"
         )
+        resumeFiniteBufferIfReady(atEnd: true)
         requesting = false
         renderer.stopRequestingMediaData()
         // The renderer still holds enqueued audio. Do not stop the clock now
@@ -1426,7 +1446,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             started = true
             lastPCMRouteWasExternal = external
             let beforeRate = DispatchTime.now().uptimeNanoseconds
-            synchronizer.setRate(wantsToPlay ? 1 : 0, time: start)
+            if token.expandedPrefetch {
+                finiteBufferThreshold = 0.45
+            }
+            synchronizer.setRate(wantsToPlay && finiteBufferThreshold == nil ? 1 : 0, time: start)
             rateNs = DispatchTime.now().uptimeNanoseconds - beforeRate
         }
         timelineEnd = max(timelineEnd, end)
@@ -1480,6 +1503,21 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             }
         }
         if successorFirst { diagnostics.emit("renderer.finiteSuccessorFirstPCM epoch=\(epoch)") }
+        resumeFiniteBufferIfReady()
+    }
+
+    private func resumeFiniteBufferIfReady(atEnd: Bool = false) {
+        guard let threshold = finiteBufferThreshold, let finiteCancellation,
+              wantsToPlay, started else { return }
+        let clock = synchronizer.currentTime()
+        let ahead = timelineEnd - clock.seconds
+        guard ahead.isFinite, ahead > 0, atEnd || ahead >= threshold,
+              finiteCancellation.beginActive() else { return }
+        finiteBufferThreshold = nil
+        synchronizer.setRate(1, time: clock)
+        finiteCancellation.endActive()
+        diagnostics.emit("renderer.buffer.resume epoch=\(currentPlaybackEpoch) ahead=\(ahead) threshold=\(threshold)")
+        publish(.playing)
     }
 
     // Explicit experimental renderer acceptance path, not called by ApoloEngine.
@@ -2332,6 +2370,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         awaitingManualRouteRecovery = false
         nextTrack = nil
         timelineEnd = 0
+        finiteBufferThreshold = nil
         setTrackStart(0)
         finishToken &+= 1
         if measured {
