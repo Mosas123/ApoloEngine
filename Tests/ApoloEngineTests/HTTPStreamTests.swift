@@ -1975,6 +1975,29 @@ final class HTTPStreamTests: XCTestCase {
         print("G22_BOUNDED_REJECT declared=\((16 << 20) + 1) peak=\(budget.snapshot().peak) error=\(stream.hasError)")
     }
 
+    func testTransferBudgetRejectsRangeAboveLimit() {
+        let transfer = B06TransferBudget(limit: 512 << 10)
+        let spool = B06SpoolBudget(limit: 12 << 20)
+        let payload = Data(repeating: 0x5a, count: 2 << 20)
+        let url = URL(string: "https://mock.local/b06-transfer-limit")!
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.setScopedPayload(payload, for: url)
+        defer { MockURLProtocol.removeScopedPayload(for: url) }
+
+        let stream = HTTPStream(url: url, headers: [:], configuration: makeConfiguration(),
+                                cancellation: FiniteReadCancellation(boundedReceiveEnabled: true),
+                                spoolBudget: spool, transferBudget: transfer)
+        var bytes = [UInt8](repeating: 0xee, count: 4)
+        XCTAssertEqual(bytes.withUnsafeMutableBufferPointer {
+            stream.read(into: $0.baseAddress!, count: $0.count)
+        }, 0)
+        XCTAssertTrue(stream.hasError)
+        XCTAssertGreaterThan(transfer.snapshot().denied, 0)
+        XCTAssertEqual(transfer.snapshot().used, 0)
+        XCTAssertEqual(spool.snapshot().used, 0)
+        print("B06_TRANSFER_REJECT limit=\(transfer.limit) denied=\(transfer.snapshot().denied)")
+    }
+
     func testBoundedReceivePrefetchCancellationWakesDemand() async {
         await exerciseIntegratedPrefetchCancellation(bounded: true)
     }
