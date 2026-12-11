@@ -1819,7 +1819,7 @@ final class HTTPStreamTests: XCTestCase {
 
     func testExpandedPrefetchGrowsWithinFourMiBBound() throws {
         let window = 1 << 20
-        let payload = Data(repeating: 0x5A, count: 5 * window)
+        let payload = Data(repeating: 0x5A, count: 9 * window)
         let url = URL(string: "https://mock.local/g1-prefetch-growth")!
         MockURLProtocol.supportsRange = true
         MockURLProtocol.setScopedPayload(payload, for: url)
