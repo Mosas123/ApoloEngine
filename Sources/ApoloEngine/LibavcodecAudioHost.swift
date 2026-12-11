@@ -580,6 +580,15 @@ struct FiniteSourceRenewal: Sendable {
     }
 }
 
+/// B01 liveness contract: a playback state may only become `.playing` after
+/// the timeline has started and the owner still wants to play. A play request
+/// issued before the first PCM stays pending instead of claiming playback.
+enum PlaybackLivenessPolicy {
+    static func shouldPublishPlaying(hasPCM: Bool, wantsPlay: Bool, started: Bool) -> Bool {
+        hasPCM && wantsPlay && started
+    }
+}
+
 final class LibavcodecAudioHost: @unchecked Sendable {
     private let renderer = AVSampleBufferAudioRenderer()
     private let synchronizer = AVSampleBufferRenderSynchronizer()
@@ -1082,7 +1091,13 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             } else if self.started {
                 self.synchronizer.setRate(1, time: self.synchronizer.currentTime())
             }
-            self.publish(.playing)
+            if PlaybackLivenessPolicy.shouldPublishPlaying(
+                hasPCM: self.started,
+                wantsPlay: self.wantsToPlay,
+                started: self.started
+            ) {
+                self.publish(.playing)
+            }
             self.startRequesting()
         }
     }
@@ -1379,7 +1394,11 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 )
             }
             synchronizer.setRate(wantsToPlay ? 1 : 0, time: start)
-            if isLive && wantsToPlay {
+            if PlaybackLivenessPolicy.shouldPublishPlaying(
+                hasPCM: true,
+                wantsPlay: wantsToPlay,
+                started: true
+            ) {
                 publish(.playing)
             }
         }
@@ -2188,7 +2207,13 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         finiteCommittedOriginFrames = nil
         decoder?.close()
         decoder = nil
-        if wantsToPlay { publish(.playing) }
+        if PlaybackLivenessPolicy.shouldPublishPlaying(
+            hasPCM: started,
+            wantsPlay: wantsToPlay,
+            started: started
+        ) {
+            publish(.playing)
+        }
         startRequesting()
         return true
     }

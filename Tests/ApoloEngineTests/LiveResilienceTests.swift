@@ -116,6 +116,24 @@ final class LiveResilienceTests: XCTestCase {
         host.stop()
     }
 
+    func testPlaybackLivenessRequiresPCMIntentAndStarted() {
+        XCTAssertFalse(PlaybackLivenessPolicy.shouldPublishPlaying(
+            hasPCM: false, wantsPlay: true, started: false
+        ))
+        XCTAssertFalse(PlaybackLivenessPolicy.shouldPublishPlaying(
+            hasPCM: true, wantsPlay: false, started: true
+        ))
+        XCTAssertFalse(PlaybackLivenessPolicy.shouldPublishPlaying(
+            hasPCM: true, wantsPlay: true, started: false
+        ))
+        XCTAssertFalse(PlaybackLivenessPolicy.shouldPublishPlaying(
+            hasPCM: false, wantsPlay: false, started: false
+        ))
+        XCTAssertTrue(PlaybackLivenessPolicy.shouldPublishPlaying(
+            hasPCM: true, wantsPlay: true, started: true
+        ))
+    }
+
     func testStopPublishesIdleAndSuppressesLatePlaying() throws {
         let url = try XCTUnwrap(Bundle.module.url(
             forResource: "tone", withExtension: "flac",
