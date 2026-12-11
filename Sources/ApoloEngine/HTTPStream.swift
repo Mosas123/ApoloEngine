@@ -16,6 +16,7 @@ final class HTTPStream: @unchecked Sendable {
     private let session: URLSession
     private let boundedDelegate: B06BoundedDelegate?
     private let spoolBudget: B06SpoolBudget
+    private let transferBudget: B06TransferBudget
     private let diagnostics: AudioDiagnostics?
     private let cancellation: FiniteReadCancellation?
     private let chunkSize = 1 << 20
@@ -78,7 +79,8 @@ final class HTTPStream: @unchecked Sendable {
         configuration: URLSessionConfiguration = .default,
         diagnostics: AudioDiagnostics? = nil,
         cancellation: FiniteReadCancellation? = nil,
-        spoolBudget: B06SpoolBudget = .shared
+        spoolBudget: B06SpoolBudget = .shared,
+        transferBudget: B06TransferBudget = .shared
     ) {
         self.url = url
         self.headers = headers
@@ -87,6 +89,7 @@ final class HTTPStream: @unchecked Sendable {
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 600
         self.spoolBudget = spoolBudget
+        self.transferBudget = transferBudget
         if cancellation?.boundedReceiveEnabled == true {
             let delegate = B06BoundedDelegate()
             boundedDelegate = delegate
@@ -472,6 +475,7 @@ final class HTTPStream: @unchecked Sendable {
     private func makeRangeFetch(start: Int64, end: Int64, speculative: Bool)
         -> (URLSessionDataTask, FetchResult, DispatchSemaphore) {
         let result = FetchResult(start: start, end: end, speculative: speculative, budget: spoolBudget,
+                                 transferBudget: transferBudget,
                                  boundedSpeculative: boundedDelegate != nil && speculative)
         let request = rangeRequest(from: start, through: end)
         if let boundedDelegate {
@@ -805,6 +809,8 @@ private final class FetchResult: @unchecked Sendable {
     private let end: Int64
     private let speculative: Bool
     private let budget: B06SpoolBudget
+    private let transferBudget: B06TransferBudget
+    private var reservedTransfer = 0
     private var body = Data()
     private var spool: B06DiskSpool?
     private var response: URLResponse?
@@ -815,9 +821,26 @@ private final class FetchResult: @unchecked Sendable {
     private var limit = 0
     private var accepted = 0
 
-    init(start: Int64, end: Int64, speculative: Bool, budget: B06SpoolBudget, boundedSpeculative: Bool) {
+    init(start: Int64, end: Int64, speculative: Bool, budget: B06SpoolBudget,
+         transferBudget: B06TransferBudget, boundedSpeculative: Bool) {
         self.start = start; self.end = end; self.speculative = speculative; self.budget = budget
+        self.transferBudget = transferBudget
         speculativeWake = boundedSpeculative ? B06SpeculativeWake() : nil
+    }
+
+    deinit {
+        if reservedTransfer > 0 { transferBudget.release(reservedTransfer) }
+    }
+
+    private func reserveTransfer(_ n: Int) -> Bool {
+        guard n > 0, reservedTransfer == 0 else { return true }
+        guard transferBudget.reserve(n) else {
+            error = URLError(.resourceUnavailable)
+            rejected = true
+            return false
+        }
+        reservedTransfer = n
+        return true
     }
 
     // Completion handler for the unchanged, non-opt-in path.
@@ -851,12 +874,15 @@ private final class FetchResult: @unchecked Sendable {
             if http.expectedContentLength >= 0 && http.expectedContentLength != expected {
                 rejected = true; return false
             }
+            guard reserveTransfer(limit) else { return false }
         case 200:
             // A speculative request must never download a whole resource.
             guard !speculative else { rejected = true; return false }
             expected = http.expectedContentLength
             if expected >= 0 && expected <= 2 << 20 {
                 limit = 2 << 20
+                let amount = expected >= 0 ? min(limit, Int(expected)) : limit
+                guard reserveTransfer(amount) else { return false }
             } else {
                 limit = 16 << 20
                 guard expected <= Int64(limit) else { rejected = true; return false }
@@ -905,7 +931,10 @@ private final class FetchResult: @unchecked Sendable {
         }
         if rejected { self.error = self.error ?? URLError(.badServerResponse) }
         if self.error != nil { body = Data(); spool = nil }
+        let release = reservedTransfer
+        reservedTransfer = 0
         lock.unlock()
+        transferBudget.release(release)
         speculativeWake?.signal()
         done.signal()
     }
@@ -942,6 +971,32 @@ private final class B06BoundedDelegate: NSObject, URLSessionDataDelegate, @unche
 }
 
 private struct B06SpoolQuotaError: Error {}
+
+// B06 in-flight/wire budget: caps response bytes resident in memory across
+// concurrent demand and speculative requests. It is a logical budget, not a
+// physical RSS measurement; spooled bytes are covered by B06SpoolBudget.
+final class B06TransferBudget: @unchecked Sendable {
+    static let shared = B06TransferBudget(limit: 8 << 20)
+    let limit: Int
+    private let lock = NSLock()
+    private var used = 0, peak = 0, denied = 0
+    init(limit: Int) { precondition(limit > 0); self.limit = limit }
+    func reserve(_ n: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard n >= 0, n <= limit - used else { denied += 1; return false }
+        used += n; peak = max(peak, used); return true
+    }
+    func release(_ n: Int) {
+        guard n > 0 else { return }
+        lock.lock(); defer { lock.unlock() }
+        precondition(n <= used)
+        used -= n
+    }
+    func snapshot() -> (used: Int, peak: Int, denied: Int) {
+        lock.lock(); defer { lock.unlock() }
+        return (used, peak, denied)
+    }
+}
 
 // #258/#259 reservation ledger, process-local, not physical disk allocation.
 // Failed cleanup keeps its reservation. No scan or recursive deletion.
