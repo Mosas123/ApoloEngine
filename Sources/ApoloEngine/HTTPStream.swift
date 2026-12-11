@@ -761,17 +761,15 @@ private struct PrefetchedRange {
     let task: URLSessionDataTask
 }
 
-// Experimental #337 bounded-prefetch wake: a sticky, one-shot group shared
-// by completion and cancellation. Unlike a counting semaphore, repeated
-// notifications cannot accumulate credits. No network calls under its lock.
+// Experimental #337 bounded-prefetch wake: a sticky, one-shot signal shared
+// by completion and cancellation. The guard prevents repeated credits; the
+// signalled fast path keeps later waits non-blocking. No network under lock.
 private final class B06SpeculativeWake: @unchecked Sendable {
-    private let group = DispatchGroup()
+    private let semaphore = DispatchSemaphore(value: 0)
     private let lock = NSLock()
     private var signalled = false
 
-    init() { group.enter() }
-
-    // Balance the enter even when a never-started task is discarded.
+    // Wake a pending waiter when a never-started task is discarded.
     deinit { signal() }
 
     func signal() {
@@ -779,11 +777,14 @@ private final class B06SpeculativeWake: @unchecked Sendable {
         guard !signalled else { lock.unlock(); return }
         signalled = true
         lock.unlock()
-        group.leave()
+        semaphore.signal()
     }
 
     func wait(timeout: DispatchTime) -> DispatchTimeoutResult {
-        group.wait(timeout: timeout)
+        lock.lock()
+        if signalled { lock.unlock(); return .success }
+        lock.unlock()
+        return semaphore.wait(timeout: timeout)
     }
 }
 
