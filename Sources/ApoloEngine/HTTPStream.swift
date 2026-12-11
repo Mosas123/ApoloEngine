@@ -21,7 +21,46 @@ final class HTTPStream: @unchecked Sendable {
     private let chunkSize = 1 << 20
     private let lock = NSLock()
 
+    struct OriginalRepresentation: Equatable, Sendable {
+        let length: Int
+        let digest: Data
+        let responseURL: URL
+    }
+
+    private var observedInitialRange = false
+    private var originalRepresentation: OriginalRepresentation?
     private var totalSize: Int64?
+
+    var originalRepresentationMetadata: OriginalRepresentation? {
+        lock.lock()
+        defer { lock.unlock() }
+        return originalRepresentation
+    }
+
+    // Narrow support for RFC 9530 SHA-256 on the entire, identity-coded
+    // representation. A range's Content-Digest cannot identify the asset.
+    static func parseOriginalRepresentation(_ response: HTTPURLResponse, total: Int64?) -> OriginalRepresentation? {
+        guard response.statusCode == 206, let url = response.url,
+              url.scheme?.lowercased() == "https", let total,
+              total > 0, total <= (16 << 20),
+              (response.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "identity") == "identity",
+              let field = response.value(forHTTPHeaderField: "Repr-Digest")?.trimmingCharacters(in: .whitespaces),
+              field.hasPrefix("sha-256=:"), field.hasSuffix(":"), field.utf8.count == 54,
+              let digest = Data(base64Encoded: String(field.dropFirst(9).dropLast())),
+              digest.count == 32 else { return nil }
+        return .init(length: Int(total), digest: digest, responseURL: url)
+    }
+
+    // Called under lock on the AVIO owner queue. Only the original zero-based
+    // range can establish identity. Later accepted ranges must agree.
+    private func recordOriginalRange(_ representation: OriginalRepresentation?, start: Int64) {
+        if !observedInitialRange {
+            observedInitialRange = true
+            originalRepresentation = start == 0 ? representation : nil
+        } else if representation != originalRepresentation {
+            originalRepresentation = nil
+        }
+    }
     private var cache = Data()
     private var cacheStart: Int64 = 0
     private var fullData: Data?
@@ -31,6 +70,7 @@ final class HTTPStream: @unchecked Sendable {
     private var previousResponseURL: URL?
     // Serial AVIO owner; only the private result crosses into completion.
     private var prefetched: PrefetchedRange?
+    private var prefetchLength: Int64 = 1 << 20
 
     init(
         url: URL,
@@ -330,6 +370,8 @@ final class HTTPStream: @unchecked Sendable {
                         fail(URLError(.badServerResponse))
                         return false
                     }
+                    let representation = url.scheme?.lowercased() == "https"
+                        ? Self.parseOriginalRepresentation(http, total: range.total) : nil
                     if let cancellation, !cancellation.beginActive() {
                         fail(URLError(.cancelled))
                         return false
@@ -344,6 +386,7 @@ final class HTTPStream: @unchecked Sendable {
                         return false
                     }
                     totalSize = range.total ?? totalSize
+                    recordOriginalRange(representation, start: start)
                     cacheStart = range.start
                     cache = data
                     lock.unlock()
@@ -368,6 +411,8 @@ final class HTTPStream: @unchecked Sendable {
                         fail(URLError(.badServerResponse))
                         return false
                     }
+                    observedInitialRange = true
+                    originalRepresentation = nil
                     spool = disk
                     fullData = disk == nil ? data : nil
                     totalSize = Int64(disk?.length ?? data.count)
@@ -451,7 +496,7 @@ final class HTTPStream: @unchecked Sendable {
     private func schedulePrefetch(start: Int64, total: Int64, responseURL: URL?) {
         guard let cancellation, cancellation.prefetchEnabled,
               prefetched == nil, start >= 0, start < total, let responseURL else { return }
-        let length = min(Int64(chunkSize), total - start)
+        let length = min(prefetchLength, total - start)
         let (task, result, waiter) = makeRangeFetch(start: start, end: start + length - 1, speculative: true)
         let started: Bool
         if let wake = result.speculativeWake {
@@ -472,6 +517,7 @@ final class HTTPStream: @unchecked Sendable {
     private func discardPrefetch() {
         guard let slot = prefetched else { return }
         prefetched = nil
+        prefetchLength = Int64(chunkSize)
         slot.task.cancel()
         cancellation?.finish(slot.task)
         removeRangeFetch(slot.task, result: slot.result, abort: URLError(.cancelled))
@@ -518,13 +564,17 @@ final class HTTPStream: @unchecked Sendable {
               let range = Self.parseContentRange(http.value(forHTTPHeaderField: "Content-Range")),
               range.start == start, range.end == start + slot.length - 1,
               range.total == slot.total else {
+            prefetchLength = Int64(chunkSize)
             diagnostics?.emit("http.prefetch.fallback start=\(start)")
             return false
         }
+        let representation = url.scheme?.lowercased() == "https"
+            ? Self.parseOriginalRepresentation(http, total: range.total) : nil
         guard cancellation.beginActive() else { return false }
         lock.lock()
         let valid = totalSize == slot.total && loadError == nil
         if valid {
+            recordOriginalRange(representation, start: start)
             cacheStart = start
             cache = data
         }
@@ -532,6 +582,9 @@ final class HTTPStream: @unchecked Sendable {
         cancellation.endActive()
         guard valid else { return false }
         diagnostics?.emit("http.prefetch.hit start=\(start) bytes=\(data.count)")
+        if cancellation.expandedPrefetch {
+            prefetchLength = min(prefetchLength * 2, 4 << 20)
+        }
         schedulePrefetch(start: range.end + 1, total: slot.total, responseURL: slot.responseURL)
         return true
     }
@@ -614,6 +667,9 @@ final class HTTPStream: @unchecked Sendable {
 /// reader. No AVIO/decoder ownership crosses this boundary. The owner must
 /// cancel before queuing teardown. Engine/host wiring is a later increment.
 final class FiniteReadCancellation: @unchecked Sendable {
+    /// Nanoseconds at which the last cancellation wake was delivered. Test-only
+    /// observability for the bounded-prefetch gate; nil before the first cancel.
+    private(set) var lastCancelWakeAt: UInt64?
     private let lock = NSLock()
     private var cancelled = false
     private var active: (task: URLSessionDataTask, wake: @Sendable () -> Void)?
@@ -623,11 +679,13 @@ final class FiniteReadCancellation: @unchecked Sendable {
     // No observer is invoked while the token or stream lock is held.
     let prefetchEnabled: Bool
     let boundedReceiveEnabled: Bool
+    let expandedPrefetch: Bool
 
-    init(prefetchEnabled: Bool = false, boundedReceiveEnabled: Bool = false,
+    init(prefetchEnabled: Bool = false, boundedReceiveEnabled: Bool = false, expandedPrefetch: Bool = false,
          trace: (@Sendable (String, UInt64) -> Void)? = nil) {
         self.prefetchEnabled = prefetchEnabled
         self.boundedReceiveEnabled = boundedReceiveEnabled
+        self.expandedPrefetch = expandedPrefetch && boundedReceiveEnabled
         self.trace = trace
     }
 
@@ -653,6 +711,10 @@ final class FiniteReadCancellation: @unchecked Sendable {
         if let pending {
             tracePhase("cancel.beforeSignal")
             pending.wake()
+            let wokeAt = DispatchTime.now().uptimeNanoseconds
+            lock.lock()
+            lastCancelWakeAt = wokeAt
+            lock.unlock()
             tracePhase("cancel.afterSignal")
             pending.task.cancel()
             tracePhase("cancel.afterTaskCancel")
@@ -728,7 +790,8 @@ private final class B06SpeculativeWake: @unchecked Sendable {
     }
 
     func wait(timeout: DispatchTime) -> DispatchTimeoutResult {
-        group.wait(timeout: timeout)
+        let result = group.wait(timeout: timeout)
+        return result
     }
 }
 
@@ -780,7 +843,7 @@ private final class FetchResult: @unchecked Sendable {
         case 206:
             guard let range = HTTPStream.parseContentRange(http.value(forHTTPHeaderField: "Content-Range")),
                   range.start == start, range.end <= end,
-                  range.end - range.start < 1 << 20 else {
+                  range.end - range.start < 4 << 20 else {
                 rejected = true; return false
             }
             expected = range.end - range.start + 1
@@ -1075,6 +1138,73 @@ enum FiniteSourceIdentity {
                      snapshot: match ? snapshot : nil)
     }
 
+    // Experimental escaping ownership. Only a verified immutable snapshot
+    // can create this lease; the decoder owner must close before removing it.
+    final class LocalFileLease: @unchecked Sendable {
+        let url: URL
+        private let directory: URL
+        private let lock = NSLock()
+        private var removed = false
+
+        fileprivate init(url: URL, directory: URL) {
+            self.url = url
+            self.directory = directory
+        }
+
+        // The lease's owner serializes decoder access. Failed removal is
+        // retryable; no successful close is reported until deletion succeeds.
+        func close() throws {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !removed else { return }
+            do {
+                try FileManager.default.removeItem(at: directory)
+            } catch let error as NSError {
+                guard error.domain == NSCocoaErrorDomain,
+                      error.code == NSFileNoSuchFileError else { throw error }
+            }
+            removed = true
+        }
+
+        deinit { try? close() }
+    }
+
+    // Only this error means a temporary directory may remain. Callers
+    // must not reuse their resource reservation after uncertain cleanup.
+    struct LeaseCleanupFailure: Error {
+        let directory: URL
+        let underlying: Error
+    }
+
+    static func leaseVerifiedLocalFile(
+        _ observation: IdentityObservation, ext: String,
+        cancellation: FiniteReadCancellation
+    ) throws -> LocalFileLease {
+        guard observation.verdict == .match, let bytes = observation.snapshot,
+              bytes.count == observation.bytes, !bytes.isEmpty, bytes.count <= 16 << 20,
+              ["flac", "wav"].contains(ext) else { throw ApoloError.readFailed(code: -5) }
+        guard !cancellation.isCancelled else { throw CancellationError() }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("g22-lease-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let file = directory.appendingPathComponent("snapshot").appendingPathExtension(ext)
+        let lease = LocalFileLease(url: file, directory: directory)
+        do {
+            try bytes.write(to: file, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: file.path)
+            guard try Data(contentsOf: file) == bytes else { throw ApoloError.readFailed(code: -5) }
+            guard cancellation.beginActive() else { throw CancellationError() }
+            defer { cancellation.endActive() }
+            return lease
+        } catch {
+            let original = error
+            do { try lease.close() }
+            catch { throw LeaseCleanupFailure(directory: directory, underlying: error) }
+            throw original
+        }
+    }
+
     // Reuse #299's scoped local handoff, for synchronous finite decoding only.
     // Body must close decoder/source before returning; no escaping file owner.
     // Private directory models remote mutation, not a hostile local writer.
@@ -1143,6 +1273,10 @@ final class HTTPTransport: @unchecked Sendable {
 
     var context: UnsafeMutablePointer<AVIOContext>? {
         avio
+    }
+
+    var originalRepresentationMetadata: HTTPStream.OriginalRepresentation? {
+        stream?.originalRepresentationMetadata
     }
 
     func close() {

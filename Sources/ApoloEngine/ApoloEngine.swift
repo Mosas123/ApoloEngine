@@ -43,6 +43,7 @@ public final class ApoloEngine {
     private let session: AudioSessionController
     private let nowPlaying = NowPlayingController()
     private let managesSystemMediaControls: Bool
+    private let requiresFFmpeg: Bool
     private var libavHost: LibavcodecAudioHost?
     private var route: AudioRoute = .avPlayer
     private var metadata: NowPlayingMetadata?
@@ -56,7 +57,10 @@ public final class ApoloEngine {
     // playback uses the unchanged synchronous retirement by default.
     @ObservationIgnored var finiteAsyncReplacementEnabled = false
     @ObservationIgnored var finitePrefetchEnabled = false
+    private let expandedRemotePrefetch: Bool
     @ObservationIgnored var finiteBoundedReceiveEnabled = false
+    @ObservationIgnored var finiteCommittedPrefixEnabled = false
+    @ObservationIgnored var finiteSourceRenewal: ((ApoloTrack) -> FiniteSourceRenewal?)?
     @ObservationIgnored private var finiteRetirementCommandEpoch: UInt64?
     private var livePlaylistResolverTask: Task<URL, Error>?
     private var livePlaylistPausedInFlight = false
@@ -77,11 +81,22 @@ public final class ApoloEngine {
     /// `managesSystemMediaControls` registers the remote commands and the Now
     /// Playing card; `managesAudioSession` configures and observes
     /// `AVAudioSession`. Pass `false` for either when the host app owns it.
+    /// Set `requiresFFmpeg` to disable native AVPlayer routing.
+    /// `prefetchRemoteRanges` requests the next byte range in advance for finite HTTP sources.
+    /// `expandedRemotePrefetch` permits a bounded larger read after successful prefetches.
     public init(
         managesSystemMediaControls: Bool = true,
-        managesAudioSession: Bool = true
+        managesAudioSession: Bool = true,
+        requiresFFmpeg: Bool = false,
+        prefetchRemoteRanges: Bool = false,
+        expandedRemotePrefetch: Bool = false
     ) {
         self.managesSystemMediaControls = managesSystemMediaControls
+        self.requiresFFmpeg = requiresFFmpeg
+        finitePrefetchEnabled = prefetchRemoteRanges
+        let useExpandedPrefetch = prefetchRemoteRanges && expandedRemotePrefetch
+        self.expandedRemotePrefetch = useExpandedPrefetch
+        finiteBoundedReceiveEnabled = useExpandedPrefetch
         self.session = AudioSessionController(
             managesSession: managesAudioSession
         )
@@ -239,7 +254,8 @@ public final class ApoloEngine {
         metadata: NowPlayingMetadata? = nil,
         sourceMIMEType: String? = nil,
         isAtmos: Bool = false,
-        streamMode: StreamMode = .onDemand
+        streamMode: StreamMode = .onDemand,
+        renewSource: (@Sendable () async throws -> URL)? = nil
     ) async throws {
         let track = ApoloTrack(
             url: url,
@@ -257,7 +273,7 @@ public final class ApoloEngine {
         liveShouldPlay = true
         queue.start(track)
         loadEpoch &+= 1
-        try await startPlayback(track, epoch: loadEpoch)
+        try await startPlayback(track, epoch: loadEpoch, renewSource: renewSource)
     }
 
     /// Start a live broadcast through native HLS/MP3/AAC or FFmpeg Ogg/Opus,
@@ -278,7 +294,10 @@ public final class ApoloEngine {
         )
     }
 
-    private func startPlayback(_ track: ApoloTrack, epoch: UInt64) async throws {
+    private func startPlayback(
+        _ track: ApoloTrack, epoch: UInt64,
+        renewSource: (@Sendable () async throws -> URL)? = nil
+    ) async throws {
         guard epoch == loadEpoch else { return }
         // Retire the previous manually selected finite source before probing
         // or queueing any host teardown. Pause and seek do not retire it.
@@ -359,7 +378,7 @@ public final class ApoloEngine {
             } else {
                 liveTrack = track
             }
-            if Self.supportsNativeLive(liveTrack.url, hint: liveTrack.sourceMIMEType) {
+            if !requiresFFmpeg, Self.supportsNativeLive(liveTrack.url, hint: liveTrack.sourceMIMEType) {
                 guard epoch == loadEpoch else { return }
                 try? session.activateMultichannel()
                 metadataGainDB = nil
@@ -426,7 +445,8 @@ public final class ApoloEngine {
         //
         // Native and remote AVFoundation sources do not pass through FFmpeg's
         // network/probe transport; Spatial/Atmos audio remains untouched.
-        if Self.supportsNativeLocal(track.url, hint: track.sourceMIMEType)
+        if !requiresFFmpeg,
+           Self.supportsNativeLocal(track.url, hint: track.sourceMIMEType)
             || (isRemote(track.url)
                 && !isExoticRemote(track.url, hint: track.sourceMIMEType)) {
 
@@ -443,7 +463,7 @@ public final class ApoloEngine {
 
         // Native Apple and live branches returned above. Only finite HTTP
         // sources on the FFmpeg route receive a new one-shot token.
-        let finite = isRemote(track.url) ? FiniteReadCancellation(prefetchEnabled: finitePrefetchEnabled, boundedReceiveEnabled: finiteBoundedReceiveEnabled) : nil
+        let finite = isRemote(track.url) ? FiniteReadCancellation(prefetchEnabled: finitePrefetchEnabled, boundedReceiveEnabled: finiteBoundedReceiveEnabled, expandedPrefetch: expandedRemotePrefetch) : nil
         finiteCancellation = finite
         let configuration = finiteHTTPConfiguration
         if let cached = MediaProbe.cachedInfo(
@@ -457,7 +477,8 @@ public final class ApoloEngine {
                 source: nil,
                 epoch: epoch,
                 finiteCancellation: finite,
-                sessionConfiguration: configuration
+                sessionConfiguration: configuration,
+                renewSource: renewSource
             )
             return
         }
@@ -500,7 +521,8 @@ public final class ApoloEngine {
             source: source,
             epoch: epoch,
             finiteCancellation: finite,
-            sessionConfiguration: configuration
+            sessionConfiguration: configuration,
+            renewSource: renewSource
         )
     }
 
@@ -510,7 +532,8 @@ public final class ApoloEngine {
         source: OpenedSource?,
         epoch: UInt64,
         finiteCancellation: FiniteReadCancellation?,
-        sessionConfiguration: URLSessionConfiguration
+        sessionConfiguration: URLSessionConfiguration,
+        renewSource: (@Sendable () async throws -> URL)?
     ) async throws {
         guard epoch == loadEpoch, finiteCancellation?.isCancelled != true else {
             source?.close()
@@ -531,7 +554,7 @@ public final class ApoloEngine {
         metadataGainDB = info.trackGainDB
         applyProcessing()
 
-        let codecRoute: AudioRoute = isRemote(track.url)
+        let codecRoute: AudioRoute = requiresFFmpeg || isRemote(track.url)
             ? .libavcodec
             : CodecSupport.route(
                 forCodec: audioTrack.codec,
@@ -546,16 +569,33 @@ public final class ApoloEngine {
         case .libavcodec:
             route = .libavcodec
             host.stop()
+            let tracksCommittedPrefix = finiteCommittedPrefixEnabled && finiteCancellation != nil
+            let renewal: FiniteSourceRenewal?
+            if finiteCancellation == nil {
+                renewal = nil
+            } else if let renewSource {
+                let headers = track.httpHeaders
+                renewal = FiniteSourceRenewal {
+                    let url = try await renewSource()
+                    guard url.scheme?.lowercased() == "https" else { throw ApoloError.unsupportedFormat }
+                    return .init(url: url, headers: headers)
+                }
+            } else {
+                renewal = finiteSourceRenewal?(track)
+            }
             if let source {
                 libavHost?.load(source: source, epoch: epoch, finiteCancellation: finiteCancellation,
-                                 sessionConfiguration: sessionConfiguration)
+                                 sessionConfiguration: sessionConfiguration,
+                                 tracksCommittedPrefix: tracksCommittedPrefix, renewal: renewal)
             } else {
                 libavHost?.load(
                     url: track.url,
                     httpHeaders: track.httpHeaders,
                     epoch: epoch,
                     finiteCancellation: finiteCancellation,
-                    sessionConfiguration: sessionConfiguration
+                    sessionConfiguration: sessionConfiguration,
+                    tracksCommittedPrefix: tracksCommittedPrefix,
+                    renewal: renewal
                 )
             }
         }

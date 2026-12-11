@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, lab/s53d-reservation-fences-20261206]
+    branches: [main]
   # Run CI for stacked feature PRs too (e.g. diagnostics -> preroll -> seek).
   # They exercise decoder APIs long before their eventual merge into main.
   pull_request:
@@ -20,119 +20,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.2
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Verify isolated reservation fence delta and frozen dependency
-        run: |
-          set -euo pipefail
-          base=ce6d6c32a87435a9e0cfdf3ddddc84257685d86a
-          git merge-base --is-ancestor "$base" HEAD
-          test "$(git hash-object Package.swift)" = 66c31d9c1fad95ad6d3ec7b0055e82450dd0ebe1
-          python3 - <<'PY'
-          import subprocess
-          from pathlib import Path
-          base = "ce6d6c32a87435a9e0cfdf3ddddc84257685d86a"
-          changed = set(subprocess.check_output(["git","diff","--name-only",base,"HEAD","--","Sources","Tests"],text=True).splitlines())
-          assert changed == {"Sources/ApoloEngine/ApoloEngine.swift","Sources/ApoloEngine/AVPlayerHost.swift","Sources/ApoloEngine/HTTPStream.swift","Sources/ApoloEngine/OpenedSource.swift","Sources/ApoloEngine/AudioDecoder.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, changed
-          frozen = "9d488d53a5c315e341232aeff3cc4ca54194707f"
-          assert subprocess.check_output(["git","merge-base","--is-ancestor",frozen,"HEAD"]) == b""
-          delta = set(subprocess.check_output(["git","diff","--name-only",frozen,"HEAD"],text=True).splitlines())
-          assert delta == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Sources/ApoloEngine/ApoloEngine.swift","Sources/ApoloEngine/OpenedSource.swift","Sources/ApoloEngine/AudioDecoder.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, delta
-          prior = "0c8218f1f3e65d34d8f52e8531af53a3c4644213"
-          subprocess.check_call(["git","merge-base","--is-ancestor",prior,"HEAD"])
-          accepted_owner = "f1e6a67a372589d23428f51789ae6c028dc3252f"
-          subprocess.check_call(["git","merge-base","--is-ancestor",accepted_owner,"HEAD"])
-          increment = set(subprocess.check_output(["git","diff","--name-only",prior,accepted_owner],text=True).splitlines())
-          assert increment == {".github/workflows/ci.yml","Sources/ApoloEngine/ApoloEngine.swift","Sources/ApoloEngine/OpenedSource.swift","Sources/ApoloEngine/AudioDecoder.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, increment
-          assert subprocess.check_output(["git","rev-parse",accepted_owner+":Sources/ApoloEngine/HTTPStream.swift"],text=True).strip() == "3a8d89c930439567e76f2eb5ba89b1ff954b78c6"
-          print("G21B_SCOPE_PASS")
-          prior_c = "2ac0fec9e6a4776894b7744adbb2490dad68d0c6"
-          subprocess.check_call(["git","merge-base","--is-ancestor",prior_c,"HEAD"])
-          increment_c = set(subprocess.check_output(["git","diff","--name-only",prior_c,accepted_owner],text=True).splitlines())
-          assert increment_c == {".github/workflows/ci.yml","Sources/ApoloEngine/ApoloEngine.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, increment_c
-          print("G21C1_SCOPE_PASS")
-          prior_c2 = "420ea33dfa1a90b90e9569fbedb7555f7d866de9"
-          subprocess.check_call(["git","merge-base","--is-ancestor",prior_c2,"HEAD"])
-          increment_c2 = set(subprocess.check_output(["git","diff","--name-only",prior_c2,accepted_owner],text=True).splitlines())
-          assert increment_c2 == {".github/workflows/ci.yml","Sources/ApoloEngine/ApoloEngine.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, increment_c2
-          print("G21C2_SCOPE_PASS")
-          prior_c3 = "a7e490df85e85d84cf32bded28c18354ff1b79f1"
-          subprocess.check_call(["git","merge-base","--is-ancestor",prior_c3,"HEAD"])
-          increment_c3 = set(subprocess.check_output(["git","diff","--name-only",prior_c3,"c8b3524444d78c365005b23c30ca9faaf9e07004"],text=True).splitlines())
-          assert increment_c3 == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, increment_c3
-          print("G21C3_SCOPE_PASS")
-          prior_c4 = "c8b3524444d78c365005b23c30ca9faaf9e07004"
-          subprocess.check_call(["git","merge-base","--is-ancestor",prior_c4,"HEAD"])
-          prior_c5 = "f9ad00702a9968c1b37d2ed9654a2a80f7dbc3ec"
-          subprocess.check_call(["git","merge-base","--is-ancestor",prior_c5,"HEAD"])
-          increment_c4 = set(subprocess.check_output(["git","diff","--name-only",prior_c4,prior_c5],text=True).splitlines())
-          assert increment_c4 == {".github/workflows/ci.yml","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, increment_c4
-          assert subprocess.check_output(["git","rev-parse",prior_c5+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True).strip() == "d47c4604d71f17dea8eb3b0cb88c5af1f14d5cc1"
-          print("G21C4_EVIDENCE_ONLY_SCOPE_PASS")
-          increment_c5 = set(subprocess.check_output(["git","diff","--name-only",prior_c5,"858b1b7907505e72f64bb27db9818817af5450c0"],text=True).splitlines())
-          assert increment_c5 == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, increment_c5
-          print("G21C5_SCOPE_PASS")
-          prior_c6 = "858b1b7907505e72f64bb27db9818817af5450c0"
-          subprocess.check_call(["git","merge-base","--is-ancestor",prior_c6,"HEAD"])
-          prior_c7 = "153a1dca8b001687c850ed7f578dce426c9dd90e"
-          subprocess.check_call(["git","merge-base","--is-ancestor",prior_c7,"HEAD"])
-          increment_c6 = set(subprocess.check_output(["git","diff","--name-only",prior_c6,prior_c7],text=True).splitlines())
-          assert increment_c6 == {".github/workflows/ci.yml","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, increment_c6
-          assert subprocess.check_output(["git","rev-parse",prior_c7+":Sources/ApoloEngine/LibavcodecAudioHost.swift"],text=True).strip() == "7c2132206241a237fe4e030f1576be1aa2f1d1d9"
-          print("G21C6_MODEL_ONLY_SCOPE_PASS")
-          increment_c7 = set(subprocess.check_output(["git","diff","--name-only",prior_c7,"3252e0648b883d1ade25a9a09fab63ba5a32d63c"],text=True).splitlines())
-          assert increment_c7 == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, increment_c7
-          print("G21C7_SCOPE_PASS")
-          prior_c8 = "3252e0648b883d1ade25a9a09fab63ba5a32d63c"
-          subprocess.check_call(["git","merge-base","--is-ancestor",prior_c8,"HEAD"])
-          prior_d = "631e6d8a1cd8c862bc4c776d79b7698f420d516a"
-          subprocess.check_call(["git","merge-base","--is-ancestor",prior_d,"HEAD"])
-          increment_c8 = set(subprocess.check_output(["git","diff","--name-only",prior_c8,prior_d],text=True).splitlines())
-          assert increment_c8 == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, increment_c8
-          assert subprocess.check_output(["git","rev-parse",prior_d+":Sources/ApoloEngine/ApoloEngine.swift"],text=True).strip() == "04ed5b675d47435781094051246c59741e89ba5d"
-          print("G21C8_SCOPE_PASS")
-          accepted_d = "c268e3f60a9fd009fe8cb61baedf9ed2e536987d"
-          subprocess.check_call(["git","merge-base","--is-ancestor",accepted_d,"HEAD"])
-          increment_d = set(subprocess.check_output(["git","diff","--name-only",prior_d,accepted_d],text=True).splitlines())
-          assert increment_d == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Sources/ApoloEngine/ApoloEngine.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, increment_d
-          print("G21D_SCOPE_PASS")
-          increment_owner = set(subprocess.check_output(["git","diff","--name-only",accepted_d,accepted_owner],text=True).splitlines())
-          assert increment_owner == {".github/workflows/ci.yml","Sources/ApoloEngine/LibavcodecAudioHost.swift","Sources/ApoloEngine/ApoloEngine.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, increment_owner
-          print("G21D_OWNER_SCOPE_PASS")
-          integrated_prefetch = "309047ca7a27c155371d6e40d96488f29dfb5586"
-          subprocess.check_call(["git","merge-base","--is-ancestor",integrated_prefetch,"HEAD"])
-          prefetch = set(subprocess.check_output(["git","diff","--name-only",accepted_owner,integrated_prefetch],text=True).splitlines())
-          assert prefetch == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Sources/ApoloEngine/ApoloEngine.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, prefetch
-          print("G22_PREFETCH_INTEGRATION_SCOPE_PASS")
-          accepted_bounded = "33044c2e103c1e142a53b41f5f18672434f1b2f8"
-          subprocess.check_call(["git","merge-base","--is-ancestor",accepted_bounded,"HEAD"])
-          bounded = set(subprocess.check_output(["git","diff","--name-only",integrated_prefetch,accepted_bounded],text=True).splitlines())
-          assert bounded == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Sources/ApoloEngine/ApoloEngine.swift","Sources/ApoloEngine/LibavcodecAudioHost.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, bounded
-          print("G22_BOUNDED_RECEIVE_SCOPE_PASS")
-          accepted_verified = "0e38b2e2275dfd206be8cec3be40504c9f5b71dd"
-          subprocess.check_call(["git","merge-base","--is-ancestor",accepted_verified,"HEAD"])
-          verified = set(subprocess.check_output(["git","diff","--name-only",accepted_bounded,accepted_verified],text=True).splitlines())
-          assert verified == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, verified
-          print("G22_VERIFIED_SNAPSHOT_SCOPE_PASS")
-          handoff = set(subprocess.check_output(["git","diff","--name-only",accepted_verified,"HEAD"],text=True).splitlines())
-          assert handoff == {".github/workflows/ci.yml","Sources/ApoloEngine/HTTPStream.swift","Tests/ApoloEngineTests/HTTPStreamTests.swift"}, handoff
-          print("G22_VERIFIED_HANDOFF_SCOPE_PASS")
-          engine = Path("Sources/ApoloEngine/ApoloEngine.swift").read_text()
-          native = Path("Sources/ApoloEngine/AVPlayerHost.swift").read_text()
-          e = engine.split("public func enqueueNext(",1)[1].split("public func clearQueue()",1)[0]
-          assert e.index("let reservationEpoch = loadEpoch") < e.index("queue.enqueue(track)")
-          for term in ["reservationEpoch == loadEpoch","reservationGeneration == upcomingGeneration","reservationRoute == route","!Task.isCancelled"]:
-              assert term in e.split("}.value",1)[1].split("queue.replace",1)[0], term
-              assert term in e.split("queue.replace",1)[1].split("switch route",1)[0], term
-          assert "upcomingGeneration &+= 1" in engine.split("public func clearQueue()",1)[1].split("public func skipToNext",1)[0]
-          n = native.split("func enqueueNext(",1)[1].split("func play()",1)[0]
-          assert n.index("let reservationGeneration = upcomingGeneration") < n.index(".loadTracks")
-          assert n.index(".loadTracks") < n.index("reservationGeneration == upcomingGeneration") < n.index("player.insert")
-          assert "upcomingGeneration &+= 1" in native.split("func clearUpcoming()",1)[1].split("guard items.count",1)[0]
-          print("S53D_FENCE_SOURCE_SCOPE_PASS")
-          PY
 
       - name: Set up Xcode
         uses: maxim-lobanov/setup-xcode@v1.7.0
@@ -153,20 +40,9 @@ jobs:
 
       - name: Resolve dependencies
         run: |
-          set -euo pipefail
           xcodebuild -resolvePackageDependencies \
             -scheme ApoloEngine \
-            -destination 'generic/platform=iOS Simulator' \
-            -clonedSourcePackagesDirPath "$RUNNER_TEMP/a2-full-packages"
-          python3 - "$RUNNER_TEMP/a2-full-packages" <<'PY'
-          import pathlib, subprocess, sys
-          root = pathlib.Path(sys.argv[1]) / 'checkouts'
-          matches = [p for p in root.iterdir() if p.name.lower() in ('apoloffmpeg', 'ffmpegbuild')]
-          assert len(matches) == 1 and matches[0].name.lower() == 'apoloffmpeg', matches
-          got = subprocess.check_output(['git','-C',str(matches[0]),'rev-parse','HEAD'], text=True).strip()
-          assert got == '1888b40e32b236b471a87d82595c14e7a9c96287', got
-          print('A2_FULL_RESOLVED=' + got)
-          PY
+            -destination 'generic/platform=iOS Simulator'
 
       - name: Build
         run: |
@@ -175,8 +51,6 @@ jobs:
             -scheme ApoloEngine \
             -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath .build/DerivedData \
-            -clonedSourcePackagesDirPath "$RUNNER_TEMP/a2-full-packages" \
-            -disableAutomaticPackageResolution \
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=YES \
             CODE_SIGNING_ALLOWED=NO \
@@ -202,8 +76,6 @@ jobs:
             -scheme ApoloEngine \
             -destination "platform=iOS Simulator,name=${{ steps.sim.outputs.name }}" \
             -derivedDataPath .build/DerivedData \
-            -clonedSourcePackagesDirPath "$RUNNER_TEMP/a2-full-packages" \
-            -disableAutomaticPackageResolution \
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=YES \
             CODE_SIGNING_ALLOWED=NO \

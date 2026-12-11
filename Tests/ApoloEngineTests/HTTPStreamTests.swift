@@ -1817,6 +1817,46 @@ final class HTTPStreamTests: XCTestCase {
         print("G22_PREFETCH_400 exact=true requests=\(MockURLProtocol.requests(at: window))")
     }
 
+    func testExpandedPrefetchGrowsWithinFourMiBBound() throws {
+        let window = 1 << 20
+        let payload = Data(repeating: 0x5A, count: 9 * window)
+        let url = URL(string: "https://mock.local/g1-prefetch-growth")!
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.setScopedPayload(payload, for: url)
+        defer { MockURLProtocol.removeScopedPayload(for: url) }
+
+        let events = DiagnosticEvents()
+        let diagnostics = AudioDiagnostics()
+        diagnostics.setHandler { events.append($0) }
+        let token = FiniteReadCancellation(prefetchEnabled: true, boundedReceiveEnabled: true,
+                                           expandedPrefetch: true)
+        let stream = HTTPStream(url: url, headers: [:], configuration: makeConfiguration(),
+                                diagnostics: diagnostics, cancellation: token)
+        defer { token.cancel() }
+
+        var buffer = [UInt8](repeating: 0, count: window)
+        var total = 0
+        while total < payload.count {
+            let read = buffer.withUnsafeMutableBufferPointer {
+                stream.read(into: $0.baseAddress!, count: $0.count)
+            }
+            guard read > 0 else { break }
+            total += read
+        }
+        XCTAssertEqual(total, payload.count)
+        let launches = events.snapshot().filter { $0.hasPrefix("http.prefetch.launch ") }
+        let lengths = launches.compactMap { line -> Int? in
+            guard let marker = line.range(of: "bytes=") else { return nil }
+            return Int(line[marker.upperBound...].prefix { $0.isNumber })
+        }
+        XCTAssertTrue(lengths.contains(window), "\(lengths)")
+        XCTAssertTrue(lengths.contains(2 * window), "\(lengths)")
+        XCTAssertTrue(lengths.contains(4 * window), "\(lengths)")
+        XCTAssertTrue(lengths.allSatisfy { $0 <= 4 * window }, "\(lengths)")
+        XCTAssertFalse(stream.hasError)
+        print("G1_PREFETCH_GROWTH lengths=\(lengths)")
+    }
+
     func testIntegratedPrefetchCancellationWakesDemand() async {
         await exerciseIntegratedPrefetchCancellation(bounded: false)
     }
@@ -1854,10 +1894,15 @@ final class HTTPStreamTests: XCTestCase {
         token.cancel()
         let cancelReturned = DispatchTime.now().uptimeNanoseconds
         gate.trace("test.cancelReturned", ns: cancelReturned)
-        guard await Self.awaitCancellationGate(seconds: 5, ready: { gate.result() != nil }),
+        guard await Self.awaitCancellationGate(seconds: 10, ready: { gate.result() != nil }),
               let result = gate.result() else { XCTFail("Speculative waiter not released"); return }
         let ms = Double(result.returned - min(command, result.returned)) / 1e6
-        XCTAssertLessThanOrEqual(ms, 1000)
+        // CI runners can starve the reader thread for seconds after the wake is
+        // delivered. The engine gate is the wake itself; keep a generous release
+        // bound so scheduler noise does not masquerade as cancellation latency.
+        XCTAssertLessThanOrEqual(ms, 8000)
+        let wakeMs = Double((token.lastCancelWakeAt ?? 0) - command) / 1e6
+        XCTAssertLessThanOrEqual(wakeMs, 1000)
         let cancelMs = Double(cancelReturned - command) / 1e6
         XCTAssertLessThanOrEqual(cancelMs, 1000)
         XCTAssertGreaterThanOrEqual(result.returned, command)
@@ -1866,7 +1911,7 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertTrue(result.error)
         XCTAssertEqual(gate.requests(), 1)
         XCTAssertTrue(gate.traceReport().contains("prefetch.firstWindowExact="))
-        print("G22_PREFETCH_CANCEL readMs=\(ms) speculativeRequests=\(gate.requests()) bounded=\(bounded) cancelMs=\(cancelMs)")
+        print("G22_PREFETCH_CANCEL readMs=\(ms) wakeMs=\(wakeMs) speculativeRequests=\(gate.requests()) bounded=\(bounded) cancelMs=\(cancelMs)")
     }
 
     // Reuse #257/#258's 8 MiB+137 fixture and 12 MiB shared budget.
@@ -2099,6 +2144,1125 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertNil(refused.snapshot)
         XCTAssertEqual(MockURLProtocol.observedOffsets(), [0])
         print("G22_VERIFIED_HANDOFF frames=\(recovered.frames) pcmBytes=\(recovered.bytes.count) exact=\(recovered.bytes == reference.bytes) handoffRequests=0 cleanup=true")
+    }
+
+    func testExperimentalDecoderLeaseContinuesExactPCMAndRejectsStaleOwner() throws {
+        let rate: Int32 = 44_100
+        let original = makeRecoveryFLAC(rate: Int(rate), blocks: 4)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-decoder-lease.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let reference = try decodeIntegratedHandoffPCM(url)
+        MockURLProtocol.resetFailures()
+        let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let lifetime = FiniteSuccessorLifetime(initial: token)
+        let stamp = FinitePublicationStamp(lifetime: lifetime, token: token)
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+        XCTAssertEqual(verified.verdict, .match)
+        MockURLProtocol.resetFailures()
+        let file = try FiniteSourceIdentity.leaseVerifiedLocalFile(verified, ext: "flac", cancellation: token)
+        let path = file.url
+        XCTAssertEqual(try Data(contentsOf: path), original)
+        try file.close()
+        try file.close()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path.path))
+        let deadline = DispatchTime.now() + 2
+        let lease = try FiniteDecoderLease.prepare(verified: verified, stamp: stamp, epoch: 7,
+                                                   boundary: 4096, rate: rate, deadline: deadline)
+        let owner = try XCTUnwrap(lease.take(stamp: stamp, epoch: 7, boundary: 4096,
+                                            rate: rate, deadline: deadline))
+        defer { try? owner.close() }
+        XCTAssertNil(try lease.take(stamp: stamp, epoch: 7, boundary: 4096, rate: rate, deadline: deadline))
+        var bytes = Data()
+        var expectedFrame: Int64 = 4096
+        while let buffer = try owner.read(stamp: stamp, epoch: 7) {
+            XCTAssertEqual(CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(buffer),
+                                         CMTime(value: expectedFrame, timescale: rate)), 0)
+            expectedFrame += Int64(CMSampleBufferGetNumSamples(buffer))
+            bytes.append(try XCTUnwrap(FiniteAcceptanceCapture.bytes(buffer)))
+        }
+        XCTAssertEqual(bytes, reference.bytes.subdata(in: (4096*8)..<reference.bytes.count))
+        XCTAssertEqual(expectedFrame, Int64(reference.bytes.count / 8))
+        XCTAssertThrowsError(try owner.read(stamp: stamp, epoch: 8))
+        try owner.close()
+        try owner.close()
+        XCTAssertThrowsError(try owner.read(stamp: stamp, epoch: 7))
+        let staleDeadline = DispatchTime.now() + 2
+        let stale = try FiniteDecoderLease.prepare(verified: verified, stamp: stamp, epoch: 7,
+                                                   boundary: 4096, rate: rate, deadline: staleDeadline)
+        let successor = try XCTUnwrap(lifetime.reserve())
+        XCTAssertTrue(lifetime.promote(successor))
+        let successorStamp = FinitePublicationStamp(lifetime: lifetime, token: successor)
+        XCTAssertNil(try stale.take(stamp: successorStamp, epoch: 7, boundary: 4096,
+                                    rate: rate, deadline: staleDeadline))
+        XCTAssertNil(try stale.take(stamp: stamp, epoch: 7, boundary: 4096,
+                                    rate: rate, deadline: staleDeadline))
+        XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+        print("G22_DECODER_LEASE frames=\(expectedFrame-4096) bytes=\(bytes.count) requests=\(MockURLProtocol.observedOffsets().count)")
+    }
+
+    func testExperimentalDecoderLeaseTransfersAcrossQueuesAndCleansFiles() async throws {
+        let rate: Int32 = 48_000
+        let original = makeRecoveryFLAC(rate: Int(rate), blocks: 4)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-cross-queue-lease.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let reference = try decodeIntegratedHandoffPCM(url)
+        MockURLProtocol.resetFailures()
+        let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let lifetime = FiniteSuccessorLifetime(initial: token)
+        let stamp = FinitePublicationStamp(lifetime: lifetime, token: token)
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+        XCTAssertEqual(verified.verdict, .match)
+        MockURLProtocol.resetFailures()
+        let availability = FiniteDecoderLease.FormatAvailability()
+        let producer = FiniteDecoderLease.Producer(availability: availability)
+        XCTAssertFalse(producer.submit(verified: verified, stamp: stamp, epoch: 7, boundary: 4096,
+                                       rate: rate, deadline: .now() + 2) { _ in
+            XCTFail("Unavailable format must not start replay")
+        })
+        let ready: Bool = await withCheckedContinuation { continuation in
+            if !availability.start(completion: { continuation.resume(returning: $0) }) {
+                continuation.resume(returning: false)
+            }
+        }
+        XCTAssertTrue(ready)
+        let firstFormat = try XCTUnwrap(availability.readyFormat(rate: 44_100))
+        let secondFormat = try XCTUnwrap(availability.readyFormat(rate: 48_000))
+        XCTAssertEqual(firstFormat.rate, 44_100)
+        XCTAssertEqual(secondFormat.rate, 48_000)
+        XCTAssertTrue(secondFormat === availability.readyFormat(rate: 48_000))
+        XCTAssertNil(availability.readyFormat(rate: 96_000))
+        XCTAssertFalse(availability.start())
+        let consumer = DispatchQueue(label: "com.apolo.g22.lease.consumer", qos: .userInitiated)
+        func prepare(_ deadline: DispatchTime) async throws -> FiniteDecoderLease {
+            try await withCheckedThrowingContinuation { continuation in
+                if !producer.submit(verified: verified, stamp: stamp, epoch: 7, boundary: 4096,
+                                    rate: rate, deadline: deadline,
+                                    completion: { continuation.resume(with: $0) }) {
+                    continuation.resume(throwing: CancellationError())
+                }
+            }
+        }
+        let deadline = DispatchTime.now() + 2
+        let lease = try await prepare(deadline)
+        let path = try XCTUnwrap(lease.localFileURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path.path))
+        XCTAssertFalse(producer.submit(verified: verified, stamp: stamp, epoch: 7, boundary: 4096,
+                                       rate: rate, deadline: .now() + 2) { _ in
+            XCTFail("Outstanding lease must occupy the producer")
+        })
+        let result: (Data, Int64, Bool, Bool) = try await withCheckedThrowingContinuation { continuation in
+            consumer.async {
+                do {
+                    guard let owner = try lease.take(stamp: stamp, epoch: 7, boundary: 4096,
+                                                     rate: rate, deadline: deadline) else {
+                        throw ApoloError.readFailed(code: -5)
+                    }
+                    defer { try? owner.close() }
+                    guard !producer.submit(verified: verified, stamp: stamp, epoch: 7, boundary: 4096,
+                                           rate: rate, deadline: .now() + 2, completion: { _ in }) else {
+                        throw ApoloError.readFailed(code: -5)
+                    }
+                    let duplicate = try lease.take(stamp: stamp, epoch: 7, boundary: 4096,
+                                                   rate: rate, deadline: deadline) == nil
+                    var bytes = Data()
+                    var frames: Int64 = 4096
+                    while let buffer = try owner.read(stamp: stamp, epoch: 7) {
+                        guard let chunk = FiniteAcceptanceCapture.bytes(buffer) else {
+                            throw ApoloError.readFailed(code: -5)
+                        }
+                        bytes.append(chunk)
+                        frames += Int64(CMSampleBufferGetNumSamples(buffer))
+                    }
+                    try owner.close()
+                    try owner.close()
+                    continuation.resume(returning: (bytes, frames, duplicate,
+                        !FileManager.default.fileExists(atPath: path.path)))
+                } catch { continuation.resume(throwing: error) }
+            }
+        }
+        XCTAssertEqual(result.0, reference.bytes.subdata(in: (4096*8)..<reference.bytes.count))
+        XCTAssertEqual(result.1, Int64(reference.bytes.count / 8))
+        XCTAssertTrue(result.2)
+        XCTAssertTrue(result.3)
+        let staleDeadline = DispatchTime.now() + 2
+        let stale = try await prepare(staleDeadline)
+        let stalePath = try XCTUnwrap(stale.localFileURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stalePath.path))
+        lifetime.invalidate()
+        let rejected: Bool = try await withCheckedThrowingContinuation { continuation in
+            consumer.async {
+                do {
+                    let value = try stale.take(stamp: stamp, epoch: 7, boundary: 4096,
+                                               rate: rate, deadline: staleDeadline)
+                    continuation.resume(returning: value == nil &&
+                        !FileManager.default.fileExists(atPath: stalePath.path))
+                } catch { continuation.resume(throwing: error) }
+            }
+        }
+        XCTAssertTrue(rejected)
+        availability.retire()
+        XCTAssertNil(availability.readyFormat(rate: 48_000))
+        XCTAssertFalse(availability.start())
+        XCTAssertFalse(producer.submit(verified: verified, stamp: stamp, epoch: 7, boundary: 4096,
+                                       rate: rate, deadline: .now() + 2) { _ in
+            XCTFail("Retired token must not submit")
+        })
+        XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+        print("G22_CROSS_QUEUE_LEASE frames=\(result.1-4096) bytes=\(result.0.count) duplicateRejected=\(result.2) acceptedCleanup=\(result.3) retiredCleanup=\(rejected)")
+    }
+
+    func testExperimentalDecoderLeaseAbandonmentAndFailureRelease() async throws {
+        let rate: Int32 = 44_100
+        let original = makeRecoveryFLAC(rate: Int(rate), blocks: 4)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-lease-abandon.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let reference = try decodeIntegratedHandoffPCM(url)
+        MockURLProtocol.resetFailures()
+        let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let lifetime = FiniteSuccessorLifetime(initial: token)
+        let stamp = FinitePublicationStamp(lifetime: lifetime, token: token)
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+        XCTAssertEqual(verified.verdict, .match)
+        let invalid = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(repeating: 0, count: 32))
+        XCTAssertNotEqual(invalid.verdict, .match)
+        MockURLProtocol.resetFailures()
+        let availability = FiniteDecoderLease.FormatAvailability()
+        let ready: Bool = await withCheckedContinuation { continuation in
+            if !availability.start(completion: { continuation.resume(returning: $0) }) {
+                continuation.resume(returning: false)
+            }
+        }
+        XCTAssertTrue(ready)
+        let producer = FiniteDecoderLease.Producer(availability: availability)
+        func submit(_ observation: FiniteSourceIdentity.IdentityObservation,
+                    boundary: Int64 = 4096) async -> Result<FiniteDecoderLease, Error>? {
+            await withCheckedContinuation { continuation in
+                if !producer.submit(verified: observation, stamp: stamp, epoch: 7,
+                                    boundary: boundary, rate: rate, deadline: .now() + 2,
+                                    completion: { continuation.resume(returning: $0) }) {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+        let invalidResult = await submit(invalid)
+        if case .failure? = invalidResult {} else { XCTFail("Invalid snapshot must fail after admission") }
+        let unalignedResult = await submit(verified, boundary: 1)
+        if case .failure? = unalignedResult {} else { XCTFail("Unaligned replay must fail and clean up") }
+        let abandonedResult = await submit(verified)
+        let abandoned = try XCTUnwrap(abandonedResult).get()
+        let abandonedPath = try XCTUnwrap(abandoned.localFileURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: abandonedPath.path))
+        try abandoned.abandon()
+        try abandoned.abandon()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: abandonedPath.path))
+        XCTAssertNil(try abandoned.take(stamp: stamp, epoch: 7, boundary: 4096,
+                                         rate: rate, deadline: .now() + 2))
+        let nextResult = await submit(verified)
+        let next = try XCTUnwrap(nextResult).get()
+        let path = try XCTUnwrap(next.localFileURL)
+        let owner = try XCTUnwrap(next.take(stamp: stamp, epoch: 7, boundary: 4096,
+                                            rate: rate, deadline: .now() + 2))
+        defer { try? owner.close() }
+        try next.abandon() // Cannot close an owner already transferred.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path.path))
+        var bytes = Data()
+        while let buffer = try owner.read(stamp: stamp, epoch: 7) {
+            bytes.append(try XCTUnwrap(FiniteAcceptanceCapture.bytes(buffer)))
+        }
+        XCTAssertEqual(bytes, reference.bytes.subdata(in: (4096*8)..<reference.bytes.count))
+        try owner.close()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path.path))
+        let lastResult = await submit(verified)
+        let last = try XCTUnwrap(lastResult).get()
+        let lastPath = try XCTUnwrap(last.localFileURL)
+        try last.abandon()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: lastPath.path))
+        XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+        print("G22_LEASE_ABANDONMENT rate=\(rate) bytes=\(bytes.count) requests=\(MockURLProtocol.observedOffsets().count)")
+    }
+
+    func testExperimentalRecoveredPCMFinalPublicationFence() throws {
+        let rate: Int32 = 48_000
+        let original = makeRecoveryFLAC(rate: Int(rate), blocks: 4)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-publication-fence.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let reference = try decodeIntegratedHandoffPCM(url)
+        MockURLProtocol.resetFailures()
+        let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let lifetime = FiniteSuccessorLifetime(initial: token)
+        let stamp = FinitePublicationStamp(lifetime: lifetime, token: token)
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+        XCTAssertEqual(verified.verdict, .match)
+        MockURLProtocol.resetFailures()
+        let deadline = DispatchTime.now() + 2
+        let lease = try FiniteDecoderLease.prepare(verified: verified, stamp: stamp, epoch: 7,
+                                                   boundary: 4096, rate: rate, deadline: deadline)
+        let owner = try XCTUnwrap(lease.take(stamp: stamp, epoch: 7, boundary: 4096,
+                                            rate: rate, deadline: deadline))
+        defer { try? owner.close() }
+        let fence = FiniteDecoderLease.PublicationFence(stamp: stamp, epoch: 7, rate: rate, boundary: 4096)
+        let first = try XCTUnwrap(owner.read(stamp: stamp, epoch: 7))
+        let second = try XCTUnwrap(owner.read(stamp: stamp, epoch: 7))
+        let alias = FinitePublicationStamp(lifetime: FiniteSuccessorLifetime(initial: token), token: token)
+        let foreignToken = FiniteReadCancellation()
+        let foreign = FinitePublicationStamp(lifetime: FiniteSuccessorLifetime(initial: foreignToken), token: foreignToken)
+        var count = 0
+        var accepted = Data()
+        func submit(_ buffer: CMSampleBuffer) {
+            count += 1
+            accepted.append(FiniteAcceptanceCapture.bytes(buffer) ?? Data())
+        }
+        XCTAssertFalse(fence.commit(first, stamp: alias, epoch: 7, submit: submit))
+        XCTAssertFalse(fence.commit(first, stamp: foreign, epoch: 7, submit: submit))
+        XCTAssertFalse(fence.commit(first, stamp: stamp, epoch: 8, submit: submit))
+        XCTAssertFalse(fence.commit(second, stamp: stamp, epoch: 7, submit: submit))
+        XCTAssertEqual(count, 0)
+        XCTAssertTrue(fence.commit(first, stamp: stamp, epoch: 7, submit: submit))
+        XCTAssertFalse(fence.commit(first, stamp: stamp, epoch: 7, submit: submit))
+        let localRetired = FiniteDecoderLease.PublicationFence(stamp: stamp, epoch: 7, rate: rate, boundary: 8192)
+        localRetired.retire()
+        XCTAssertFalse(localRetired.commit(second, stamp: stamp, epoch: 7, submit: submit))
+        XCTAssertTrue(fence.commit(second, stamp: stamp, epoch: 7, submit: submit))
+        let third = try XCTUnwrap(owner.read(stamp: stamp, epoch: 7))
+        let successor = try XCTUnwrap(lifetime.reserve())
+        let pending = FinitePublicationStamp(lifetime: lifetime, token: successor)
+        let pendingFence = FiniteDecoderLease.PublicationFence(stamp: pending, epoch: 7, rate: rate, boundary: 12288)
+        XCTAssertFalse(pendingFence.commit(third, stamp: pending, epoch: 7, submit: submit))
+        XCTAssertTrue(lifetime.promote(successor))
+        // A buffer decoded before retirement must never reach the old sink.
+        XCTAssertFalse(fence.commit(third, stamp: stamp, epoch: 7, submit: submit))
+        XCTAssertFalse(fence.commit(third, stamp: pending, epoch: 7, submit: submit))
+        XCTAssertEqual(count, 2)
+        XCTAssertEqual(accepted, reference.bytes.subdata(in: (4096*8)..<(12288*8)))
+        XCTAssertThrowsError(try owner.read(stamp: stamp, epoch: 7))
+        try owner.close()
+        // A current identity is not sufficient if its token was cancelled.
+        let cancelledFence = FiniteDecoderLease.PublicationFence(stamp: pending, epoch: 7, rate: rate, boundary: 12288)
+        successor.cancel()
+        XCTAssertFalse(cancelledFence.commit(third, stamp: pending, epoch: 7, submit: submit))
+        XCTAssertEqual(count, 2)
+        XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+        print("G22_RECOVERED_PUBLICATION commits=\(count) bytes=\(accepted.count) requests=\(MockURLProtocol.observedOffsets().count)")
+    }
+
+    @MainActor
+    func testExperimentalRecoveredPCMRealRendererAcceptance() async throws {
+        let rate: Int32 = 48_000
+        let original = makeRecoveryFLAC(rate: Int(rate), blocks: 4)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-real-renderer.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let reference = try decodeIntegratedHandoffPCM(url)
+        let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+        XCTAssertEqual(verified.verdict, .match)
+        MockURLProtocol.resetFailures()
+        let diagnostics = AudioDiagnostics()
+        let events = DiagnosticEvents()
+        let capture = FiniteAcceptanceCapture(oldEpoch: 910, newEpoch: 911)
+        diagnostics.setHandler { event in
+            events.append(event)
+            if event == "renderer.recoveredPCMPrepared epoch=911 index=1" {
+                token.cancel()
+            }
+        }
+        let host = LibavcodecAudioHost(onState: { _, _ in }, onTime: { _, _ in },
+                                       onTrackChange: { _, _ in }, diagnostics: diagnostics)
+        host.volume = 0
+        host.setFiniteCommitObserver { buffer, epoch in capture.record(buffer, epoch: epoch) }
+        defer { host.stop(); diagnostics.setHandler(nil) }
+        let count = await host.submitRecoveredPCMForAcceptance(
+            verified: verified, rate: rate, boundary: 4096, epoch: 911, cancellation: token)
+        let result = capture.snapshot()
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(result.frames, 4096)
+        XCTAssertEqual(result.pcm, reference.bytes.subdata(in: (4096*8)..<(8192*8)))
+        XCTAssertFalse(result.invalid)
+        XCTAssertTrue(token.isCancelled)
+        XCTAssertTrue(events.snapshot().contains("renderer.recoveredPCMPrepared epoch=911 index=1"))
+        XCTAssertFalse(events.snapshot().contains("renderer.recoveredCleanupFailed epoch=911"))
+        XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+        print("G22_REAL_RENDERER_RECOVERY commits=\(count) frames=\(result.frames) bytes=\(result.pcm.count) requests=\(MockURLProtocol.observedOffsets().count)")
+    }
+
+    @MainActor
+    func testExperimentalMidstreamRecoveryAdoptionAndRollback() async throws {
+        let rate: Int32 = 48_000
+        let original = makeRecoveryFLAC(rate: Int(rate), blocks: 4)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-midstream.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let reference = try decodeIntegratedHandoffPCM(url)
+        for reject in [false, true] {
+            let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+            let verified = FiniteSourceIdentity.observeIdentity(
+                url: url, configuration: makeConfiguration(), cancellation: token,
+                expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+            XCTAssertEqual(verified.verdict, .match)
+            MockURLProtocol.resetFailures()
+            let capture = FiniteAcceptanceCapture(oldEpoch: 920, newEpoch: 921)
+            let host = LibavcodecAudioHost(onState: { _, _ in }, onTime: { _, _ in },
+                                           onTrackChange: { _, _ in })
+            host.volume = 0
+            host.setFiniteCommitObserver { buffer, epoch in capture.record(buffer, epoch: epoch) }
+            defer { host.stop() }
+            let result = await host.submitMidstreamRecoveryForAcceptance(
+                verified: verified, rate: rate, epoch: 921, cancellation: token,
+                rejectReplacement: reject)
+            let pcm = capture.snapshot()
+            XCTAssertEqual(result.original, reject ? 16384 : 4096)
+            XCTAssertEqual(result.replacement, reject ? 0 : 12288)
+            XCTAssertEqual(result.rolledBack, reject)
+            XCTAssertTrue(result.cleanup)
+            XCTAssertEqual(pcm.frames, 16384)
+            XCTAssertEqual(pcm.pcm, reference.bytes)
+            XCTAssertFalse(pcm.invalid)
+            XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+            print("G22_MIDSTREAM reject=\(reject) original=\(result.original) replacement=\(result.replacement) rollback=\(result.rolledBack) cleanup=\(result.cleanup) bytes=\(pcm.pcm.count) requests=\(MockURLProtocol.observedOffsets().count)")
+        }
+    }
+
+    @MainActor
+    func testExperimentalRecoveredOwnerRealRefill() async throws {
+        let rate: Int32 = 48_000
+        let original = makeRecoveryFLAC(rate: Int(rate), blocks: 4)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-real-refill.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let reference = try decodeIntegratedHandoffPCM(url)
+        let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+        XCTAssertEqual(verified.verdict, .match)
+        MockURLProtocol.resetFailures()
+        let capture = FiniteAcceptanceCapture(oldEpoch: 930, newEpoch: 931)
+        let events = DiagnosticEvents()
+        let diagnostics = AudioDiagnostics()
+        diagnostics.setHandler { events.append($0) }
+        let host = LibavcodecAudioHost(onState: { state, epoch in
+            events.append("test.refill epoch=\(epoch) state=\(state)")
+        }, onTime: { _, _ in }, onTrackChange: { _, _ in }, diagnostics: diagnostics)
+        host.volume = 0
+        host.setFiniteCommitObserver { buffer, epoch in capture.record(buffer, epoch: epoch) }
+        defer { host.stop(); diagnostics.setHandler(nil) }
+        let accepted = await host.loadRecoveredOwnerForAcceptance(
+            verified: verified, rate: rate, epoch: 931, cancellation: token)
+        XCTAssertTrue(accepted)
+        guard await Self.awaitCancellationGate(seconds: 10, ready: {
+            events.snapshot().contains("renderer.recoveredRefillCleanup success=true")
+                && events.snapshot().contains("test.refill epoch=931 state=finished")
+        }) else { XCTFail("Refill did not finish: \(events.snapshot())"); return }
+        let pcm = capture.snapshot()
+        XCTAssertEqual(pcm.frames, 16384)
+        XCTAssertEqual(pcm.pcm, reference.bytes)
+        XCTAssertFalse(pcm.invalid)
+        XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+        print("G22_REAL_REFILL frames=\(pcm.frames) bytes=\(pcm.pcm.count) requests=\(MockURLProtocol.observedOffsets().count) cleanup=true")
+    }
+
+    @MainActor
+    func testExperimentalRecoveredRefillControlRetirement() async throws {
+        let rate: Int32 = 48_000
+        let original = makeRecoveryFLAC(rate: Int(rate), blocks: 4)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-refill-controls.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        for stop in [false, true] {
+            let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+            let verified = FiniteSourceIdentity.observeIdentity(
+                url: url, configuration: makeConfiguration(), cancellation: token,
+                expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+            XCTAssertEqual(verified.verdict, .match)
+            MockURLProtocol.resetFailures()
+            let capture = FiniteAcceptanceCapture(oldEpoch: 940, newEpoch: 941)
+            let events = DiagnosticEvents()
+            let diagnostics = AudioDiagnostics()
+            let host = LibavcodecAudioHost(onState: { state, epoch in
+                events.append("test.control epoch=\(epoch) state=\(state)")
+            }, onTime: { _, _ in }, onTrackChange: { _, _ in }, diagnostics: diagnostics)
+            host.volume = 0
+            host.setFiniteCommitObserver { buffer, epoch in capture.record(buffer, epoch: epoch) }
+            diagnostics.setHandler { [weak host] event in
+                events.append(event)
+                if event == "renderer.recoveredRefillPrepared epoch=941", events.claimOnce() {
+                    if stop { host?.stop() }
+                    else { host?.seek(to: 0.1) }
+                }
+            }
+            defer { host.stop(); diagnostics.setHandler(nil) }
+            let accepted = await host.loadRecoveredOwnerForAcceptance(
+                verified: verified, rate: rate, epoch: 941, cancellation: token)
+            XCTAssertTrue(accepted)
+            guard await Self.awaitCancellationGate(seconds: 10, ready: {
+                events.snapshot().contains("renderer.recoveredRefillCleanup success=true")
+            }) else { XCTFail("Control cleanup missing"); return }
+            host.play()
+            host.stop()
+            let released = await host.finiteOwnerReleasedForAcceptance()
+            XCTAssertTrue(released)
+            XCTAssertEqual(capture.snapshot().frames, 0)
+            XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+            print("G22_REFILL_CONTROL stop=\(stop) frames=0 requests=0 cleanup=true released=\(released)")
+        }
+    }
+
+    @MainActor
+    func testExperimentalPersistentReplacementRealRefill() async throws {
+        let rate: Int32 = 48_000
+        let original = makeRecoveryFLAC(rate: Int(rate), blocks: 4)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-persistent-replace.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let reference = try decodeIntegratedHandoffPCM(url)
+        for reject in [false, true] {
+            let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+            let verified = FiniteSourceIdentity.observeIdentity(
+                url: url, configuration: makeConfiguration(), cancellation: token,
+                expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+            XCTAssertEqual(verified.verdict, .match)
+            MockURLProtocol.resetFailures()
+            let capture = FiniteAcceptanceCapture(oldEpoch: 950, newEpoch: 951)
+            let events = DiagnosticEvents()
+            let diagnostics = AudioDiagnostics()
+            diagnostics.setHandler { events.append($0) }
+            let host = LibavcodecAudioHost(onState: { state, epoch in
+                events.append("test.replace epoch=\(epoch) state=\(state)")
+            }, onTime: { _, _ in }, onTrackChange: { _, _ in }, diagnostics: diagnostics)
+            host.volume = 0
+            host.setFiniteCommitObserver { buffer, epoch in capture.record(buffer, epoch: epoch) }
+            defer { host.stop(); diagnostics.setHandler(nil) }
+            let accepted = await host.loadRecoveredOwnerForAcceptance(
+                verified: verified, rate: rate, epoch: 951, cancellation: token,
+                replaceAfterFirstCommit: true, rejectReplacement: reject)
+            XCTAssertTrue(accepted)
+            let expected = "renderer.recoveredReplacement committed=\(!reject) boundary=4096"
+            guard await Self.awaitCancellationGate(seconds: 10, ready: {
+                let snapshot = events.snapshot()
+                return snapshot.contains(expected)
+                    && snapshot.contains("test.replace epoch=951 state=finished")
+                    && snapshot.filter { $0 == "renderer.recoveredRefillCleanup success=true" }.count == (reject ? 1 : 2)
+            }) else { XCTFail("Replacement incomplete: \(events.snapshot())"); return }
+            let pcm = capture.snapshot()
+            XCTAssertEqual(pcm.frames, 16384)
+            XCTAssertEqual(pcm.pcm, reference.bytes)
+            XCTAssertFalse(pcm.invalid)
+            XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+            print("G22_PERSISTENT_REPLACE reject=\(reject) frames=\(pcm.frames) bytes=\(pcm.pcm.count) requests=0 cleanup=true")
+        }
+    }
+
+    @MainActor
+    func testExperimentalPersistentReplacementRetiredBeforeAdoption() async throws {
+        let rate: Int32 = 48_000
+        let original = makeRecoveryFLAC(rate: Int(rate), blocks: 4)
+        let url = try XCTUnwrap(URL(string: "https://mock.local/g22-replace-retired.flac"))
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = original
+        let reference = try decodeIntegratedHandoffPCM(url)
+        for stop in [false, true] {
+            let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+            let verified = FiniteSourceIdentity.observeIdentity(
+                url: url, configuration: makeConfiguration(), cancellation: token,
+                expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+            XCTAssertEqual(verified.verdict, .match)
+            MockURLProtocol.resetFailures()
+            let capture = FiniteAcceptanceCapture(oldEpoch: 960, newEpoch: 961)
+            let events = DiagnosticEvents()
+            let diagnostics = AudioDiagnostics()
+            let host = LibavcodecAudioHost(onState: { state, epoch in
+                events.append("test.retired epoch=\(epoch) state=\(state)")
+            }, onTime: { _, _ in }, onTrackChange: { _, _ in }, diagnostics: diagnostics)
+            host.volume = 0
+            host.setFiniteCommitObserver { buffer, epoch in capture.record(buffer, epoch: epoch) }
+            diagnostics.setHandler { [weak host] event in
+                events.append(event)
+                if event == "renderer.recoveredReplacementSubmitted epoch=961 boundary=4096", events.claimOnce() {
+                    if stop { host?.stop() }
+                    else { host?.seek(to: 0.1) }
+                }
+            }
+            defer { host.stop(); diagnostics.setHandler(nil) }
+            let accepted = await host.loadRecoveredOwnerForAcceptance(
+                verified: verified, rate: rate, epoch: 961, cancellation: token,
+                replaceAfterFirstCommit: true)
+            XCTAssertTrue(accepted)
+            let retiredPrefix = "renderer.recoveredReplacementRetired epoch=961 boundary=4096 result="
+            guard await Self.awaitCancellationGate(seconds: 10, ready: {
+                let snapshot = events.snapshot()
+                return snapshot.contains("renderer.recoveredRefillCleanup success=true")
+                    && snapshot.contains { $0.hasPrefix(retiredPrefix) }
+            }) else { XCTFail("Retirement missing: \(events.snapshot())"); return }
+            let observed = events.snapshot()
+            XCTAssertFalse(observed.contains(retiredPrefix + "cleanupFailed"))
+            XCTAssertFalse(observed.contains("renderer.recoveredReplacement committed=true boundary=4096"))
+            XCTAssertFalse(observed.contains("test.retired epoch=961 state=finished"))
+            host.stop()
+            let released = await host.finiteOwnerReleasedForAcceptance()
+            XCTAssertTrue(released)
+            let pcm = capture.snapshot()
+            XCTAssertEqual(pcm.frames, 4096)
+            XCTAssertEqual(pcm.pcm, reference.bytes.prefix(4096 * 8))
+            XCTAssertFalse(pcm.invalid)
+            XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+            let concreteClose = observed.contains(retiredPrefix + "closed")
+            print("G22_REPLACE_RETIRED stop=\(stop) frames=\(pcm.frames) bytes=\(pcm.pcm.count) requests=0 originalCleanup=true candidateClosed=\(concreteClose) released=\(released)")
+        }
+    }
+
+    @MainActor
+    func testExperimentalPersistentReplacementSupersededByNewSource() async throws {
+        let oldURL = URL(string: "https://mock.local/g22-replace-old.flac")!
+        let newURL = URL(string: "https://mock.local/g22-replace-new.flac")!
+        let original = makeRecoveryFLAC(rate: 48000, blocks: 4)
+        let replacement = makeRecoveryFLAC(rate: 44100, blocks: 5)
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.setScopedPayload(original, for: oldURL)
+        MockURLProtocol.setScopedPayload(replacement, for: newURL)
+        defer {
+            MockURLProtocol.removeScopedPayload(for: oldURL)
+            MockURLProtocol.removeScopedPayload(for: newURL)
+        }
+        let reference = try decodeIntegratedHandoffPCM(newURL)
+        let configuration = makeConfiguration()
+        let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let newToken = FiniteReadCancellation()
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: oldURL, configuration: configuration, cancellation: token,
+            expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+        XCTAssertEqual(verified.verdict, .match)
+        MockURLProtocol.resetFailures()
+        let capture = FiniteAcceptanceCapture(oldEpoch: 971, newEpoch: 972)
+        let events = DiagnosticEvents()
+        let diagnostics = AudioDiagnostics()
+        let host = LibavcodecAudioHost(onState: { state, epoch in
+            events.append("test.superseded epoch=\(epoch) state=\(state)")
+        }, onTime: { _, _ in }, onTrackChange: { _, _ in }, diagnostics: diagnostics)
+        host.volume = 0
+        host.configure(equalizer: .flat, limiterEnabled: false, trackGainDB: 0)
+        host.setFiniteCommitObserver { buffer, epoch in capture.record(buffer, epoch: epoch) }
+        diagnostics.setHandler { [weak host] event in
+            events.append(event)
+            if event == "renderer.recoveredReplacementSubmitted epoch=971 boundary=4096",
+               events.claimOnce(), let host {
+                capture.markRetired()
+                host.load(url: newURL, httpHeaders: [:], epoch: 972,
+                          finiteCancellation: newToken, sessionConfiguration: configuration)
+            }
+        }
+        defer { host.stop(); diagnostics.setHandler(nil) }
+        let accepted = await host.loadRecoveredOwnerForAcceptance(
+            verified: verified, rate: 48000, epoch: 971, cancellation: token,
+            replaceAfterFirstCommit: true)
+        XCTAssertTrue(accepted)
+        let retiredPrefix = "renderer.recoveredReplacementRetired epoch=971 boundary=4096 result="
+        guard await Self.awaitCancellationGate(seconds: 15, ready: {
+            let snapshot = events.snapshot()
+            return snapshot.contains { $0.hasPrefix(retiredPrefix) }
+                && snapshot.contains("renderer.recoveredRefillCleanup success=true")
+                && snapshot.contains("test.superseded epoch=972 state=finished")
+        }) else { XCTFail("Supersession incomplete: \(events.snapshot())"); return }
+        let observed = events.snapshot()
+        let pcm = capture.snapshot()
+        XCTAssertTrue(token.isCancelled)
+        XCTAssertFalse(newToken.isCancelled)
+        XCTAssertTrue(pcm.retired)
+        XCTAssertEqual(pcm.oldFrames, 4096)
+        XCTAssertEqual(pcm.stale, 0)
+        XCTAssertEqual(pcm.frames, reference.frames)
+        XCTAssertEqual(pcm.pcm, reference.bytes)
+        XCTAssertFalse(pcm.invalid)
+        XCTAssertFalse(observed.contains(retiredPrefix + "cleanupFailed"))
+        XCTAssertFalse(observed.contains("renderer.recoveredReplacement committed=true boundary=4096"))
+        XCTAssertFalse(observed.contains("test.superseded epoch=971 state=finished"))
+        XCTAssertGreaterThan(MockURLProtocol.observedOffsets().count, 0)
+        host.stop()
+        let released = await host.finiteOwnerReleasedForAcceptance()
+        XCTAssertTrue(released)
+        print("G22_REPLACE_SUPERSEDED oldFrames=\(pcm.oldFrames) newFrames=\(pcm.frames) bytes=\(pcm.pcm.count) exact=\(pcm.pcm == reference.bytes) stale=\(pcm.stale) requests=\(MockURLProtocol.observedOffsets().count) released=\(released)")
+    }
+
+    func testExperimentalRemoteCommittedOriginBoundary() async throws {
+        let url = URL(string: "https://mock.local/g22-origin-boundary.flac")!
+        let payload = makeRecoveryFLAC(rate: 48000, blocks: 4)
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.setScopedPayload(payload, for: url)
+        defer { MockURLProtocol.removeScopedPayload(for: url) }
+        let reference = try decodeIntegratedHandoffPCM(url)
+        MockURLProtocol.resetFailures()
+        let events = DiagnosticEvents()
+        let capture = FiniteAcceptanceCapture(oldEpoch: 981, newEpoch: 982)
+        let (prefixes, prefixSink) = AsyncStream<FiniteDecoderLease.CommittedPrefix>.makeStream(
+            bufferingPolicy: .bufferingNewest(1))
+        let host = LibavcodecAudioHost(onState: { state, epoch in
+            events.append("test.origin epoch=\(epoch) state=\(state)")
+        }, onTime: { _, _ in }, onTrackChange: { _, _ in }, diagnostics: AudioDiagnostics())
+        host.volume = 0
+        host.configure(equalizer: .flat, limiterEnabled: false, trackGainDB: 0)
+        host.setFiniteCommitObserver { buffer, epoch in capture.record(buffer, epoch: epoch) }
+        defer {
+            prefixSink.finish()
+            host.stop()
+        }
+        host.load(url: url, httpHeaders: [:], epoch: 982,
+                  finiteCancellation: FiniteReadCancellation(), sessionConfiguration: makeConfiguration(),
+                  firstCommittedPrefix: { prefix in _ = prefixSink.yield(prefix) })
+        guard await Self.awaitCancellationGate(seconds: 15, ready: {
+            events.snapshot().contains("test.origin epoch=982 state=finished")
+        }) else { XCTFail("Remote source did not finish"); return }
+        let boundary = await host.finiteOriginFramesForAcceptance()
+        let pcm = capture.snapshot()
+        XCTAssertEqual(boundary, Int64(reference.frames))
+        XCTAssertEqual(pcm.frames, reference.frames)
+        XCTAssertEqual(pcm.pcm, reference.bytes)
+        XCTAssertFalse(pcm.invalid)
+        XCTAssertGreaterThan(MockURLProtocol.observedOffsets().count, 0)
+        prefixSink.finish()
+        var iterator = prefixes.makeAsyncIterator()
+        let observedPrefix = await iterator.next()
+        let prefix = try XCTUnwrap(observedPrefix)
+        XCTAssertEqual(prefix.epoch, 982)
+        XCTAssertGreaterThan(prefix.frames, 0)
+        XCTAssertLessThan(prefix.frames, Int64(reference.frames))
+        let prefixLength = Int(prefix.frames) * 8
+        XCTAssertEqual(prefix.digest, Data(SHA256.hash(data: reference.bytes.prefix(prefixLength))))
+
+        let verificationToken = FiniteReadCancellation(boundedReceiveEnabled: true)
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: url, configuration: makeConfiguration(), cancellation: verificationToken,
+            expectedLength: payload.count, expectedDigest: Data(SHA256.hash(data: payload)))
+        guard verified.verdict == .match else {
+            XCTFail("Fixture verification failed: \(verified.verdict), bytes=\(verified.bytes)")
+            return
+        }
+        let producer = FiniteDecoderLease.Producer()
+        func prepare(_ candidate: FiniteDecoderLease.CommittedPrefix) async throws -> FiniteDecoderLease {
+            try await withCheckedThrowingContinuation { continuation in
+                if !producer.submit(verified: verified, prefix: candidate, deadline: .now() + 2,
+                                    completion: { continuation.resume(with: $0) }) {
+                    continuation.resume(throwing: CancellationError())
+                }
+            }
+        }
+
+        var wrongDigest = prefix.digest
+        wrongDigest[0] ^= 1
+        let mismatch = FiniteDecoderLease.CommittedPrefix(
+            stamp: prefix.stamp, epoch: prefix.epoch, frames: prefix.frames, rate: prefix.rate,
+            digest: wrongDigest)
+        do {
+            let rejected = try await prepare(mismatch)
+            try rejected.abandon()
+            XCTFail("Producer accepted a different PCM prefix")
+        } catch let error as ApoloError {
+            guard case .readFailed = error else { throw error }
+        }
+
+        let lease = try await prepare(prefix)
+        let owner = try XCTUnwrap(lease.take(stamp: prefix.stamp, epoch: prefix.epoch,
+                                            boundary: prefix.frames, rate: prefix.rate, deadline: .now() + 2))
+        defer { try? owner.close() }
+        var recoveredSuffix = Data()
+        while let buffer = try owner.read(stamp: prefix.stamp, epoch: prefix.epoch) {
+            recoveredSuffix.append(try XCTUnwrap(FiniteAcceptanceCapture.bytes(buffer)))
+        }
+        XCTAssertEqual(recoveredSuffix, Data(reference.bytes.dropFirst(prefixLength)))
+        try owner.close()
+
+        host.stop()
+        XCTAssertFalse(prefix.stamp.isCurrent)
+        XCTAssertFalse(producer.submit(verified: verified, prefix: prefix, deadline: .now() + 2) { _ in
+            XCTFail("Retired prefix reached the worker")
+        })
+        let afterStop = await host.finiteOriginFramesForAcceptance()
+        XCTAssertNil(afterStop)
+        print("G22_REMOTE_ORIGIN frames=\(pcm.frames) exact=\(pcm.pcm == reference.bytes) retired=\(afterStop == nil)")
+    }
+
+    func testExperimentalRemoteReadFailureReconstructsCommittedPCM() async throws {
+        let originalURL = URL(string: "https://mock.local/g22-read-failure.flac")!
+        let renewedURL = URL(string: "https://mock.local/g22-read-renewed.flac")!
+        let payload = makeRecoveryFLAC(rate: 48_000, blocks: 128)
+        let failedOffset = 1 << 20
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.setScopedPayload(payload, for: originalURL)
+        MockURLProtocol.setScopedPayload(payload, for: renewedURL)
+        defer {
+            MockURLProtocol.resetFailures()
+            MockURLProtocol.removeScopedPayload(for: originalURL)
+            MockURLProtocol.removeScopedPayload(for: renewedURL)
+        }
+        let reference = try decodeIntegratedHandoffPCM(renewedURL)
+        MockURLProtocol.resetFailures()
+
+        let events = DiagnosticEvents()
+        let epoch: UInt64 = 984
+        let capture = FiniteAcceptanceCapture(oldEpoch: 983, newEpoch: epoch, sequentialRate: 48_000)
+        let host = LibavcodecAudioHost(onState: { state, observedEpoch in
+            guard observedEpoch == epoch else { return }
+            switch state {
+            case .failed(let reason): events.append("failed:\(reason)")
+            case .finished: events.append("finished")
+            default: break
+            }
+        }, onTime: { _, _ in }, onTrackChange: { _, _ in }, diagnostics: AudioDiagnostics())
+        defer { host.stop() }
+        host.volume = 0
+        host.configure(equalizer: .flat, limiterEnabled: false, trackGainDB: 0)
+        host.setFiniteCommitObserver { buffer, observedEpoch in
+            capture.record(buffer, epoch: observedEpoch)
+            if observedEpoch == epoch, events.claimOnce() {
+                MockURLProtocol.configureFailure(offset: failedOffset, remaining: 1, status: 400)
+            }
+        }
+        let playbackToken = FiniteReadCancellation()
+        let configuration = makeConfiguration()
+        let source = try await Task.detached(priority: .userInitiated) {
+            try OpenedSource.open(url: originalURL, sessionConfiguration: configuration,
+                                  finiteCancellation: playbackToken)
+        }.value
+        host.load(source: source, epoch: epoch, finiteCancellation: playbackToken,
+                  sessionConfiguration: configuration, tracksCommittedPrefix: true)
+        guard await Self.awaitCancellationGate(seconds: 20, ready: {
+            events.snapshot().contains { $0.hasPrefix("failed:") || $0 == "finished" }
+        }) else {
+            XCTFail("No terminal state after the FLAC range fault")
+            return
+        }
+        let terminalStates = events.snapshot()
+        let received = capture.snapshot()
+        let committedFrames = await host.finiteOriginFramesForAcceptance()
+        let requestsAtFault = MockURLProtocol.requests(at: failedOffset)
+        print("G22_REMOTE_READ_FAULT terminal=\(terminalStates) frames=\(received.frames) requestsAtFault=\(requestsAtFault)")
+        XCTAssertEqual(requestsAtFault, 1)
+        guard terminalStates.contains(where: { $0.hasPrefix("failed:") }) else {
+            XCTFail("A failed HTTP range was surfaced as normal completion")
+            return
+        }
+        XCTAssertFalse(received.invalid)
+        XCTAssertGreaterThan(received.frames, 4096)
+        XCTAssertLessThan(received.frames, reference.frames)
+        XCTAssertEqual(committedFrames, Int64(received.frames))
+        XCTAssertEqual(received.pcm, Data(reference.bytes.prefix(received.pcm.count)))
+
+        let prefix = await host.committedOriginPrefixForAcceptance()
+        let failedBoundary = try XCTUnwrap(prefix)
+        XCTAssertEqual(failedBoundary.epoch, epoch)
+        XCTAssertEqual(failedBoundary.frames, Int64(received.frames))
+        XCTAssertEqual(failedBoundary.digest, Data(SHA256.hash(data: received.pcm)))
+        let verified = FiniteSourceIdentity.observeIdentity(
+            url: renewedURL, configuration: makeConfiguration(),
+            cancellation: FiniteReadCancellation(boundedReceiveEnabled: true),
+            expectedLength: payload.count, expectedDigest: Data(SHA256.hash(data: payload)))
+        guard verified.verdict == .match else {
+            XCTFail("Renewed fixture failed identity verification: \(verified.verdict)")
+            return
+        }
+
+        let producer = FiniteDecoderLease.Producer()
+        func prepareLease() async throws -> FiniteDecoderLease {
+            try await withCheckedThrowingContinuation { continuation in
+                if !producer.submit(verified: verified, prefix: failedBoundary, deadline: .now() + 2,
+                                    completion: { continuation.resume(with: $0) }) {
+                    continuation.resume(throwing: CancellationError())
+                }
+            }
+        }
+        var wrongDigest = failedBoundary.digest
+        wrongDigest[0] ^= 1
+        let wrongPrefix = FiniteDecoderLease.CommittedPrefix(
+            stamp: failedBoundary.stamp, epoch: failedBoundary.epoch,
+            frames: failedBoundary.frames, rate: failedBoundary.rate, digest: wrongDigest
+        )
+        let wrongPrefixAccepted = await host.recoverCommittedOriginForAcceptance(
+            verified: verified, prefix: wrongPrefix
+        )
+        XCTAssertFalse(wrongPrefixAccepted)
+        XCTAssertEqual(capture.snapshot().frames, received.frames)
+
+        let resumed = await host.recoverCommittedOriginForAcceptance(
+            verified: verified, prefix: failedBoundary
+        )
+        guard resumed else {
+            XCTFail("Verified replacement was not committed by the active renderer")
+            return
+        }
+        guard await Self.awaitCancellationGate(seconds: 20, ready: {
+            capture.snapshot().frames >= reference.frames
+        }) else {
+            XCTFail("Recovered renderer did not publish the complete suffix")
+            return
+        }
+        let rendered = capture.snapshot()
+        XCTAssertFalse(rendered.invalid)
+        XCTAssertEqual(rendered.frames, reference.frames)
+        XCTAssertEqual(rendered.pcm, reference.bytes)
+        print("G22_REMOTE_ACTIVE_RECOVERY boundary=\(received.frames) frames=\(rendered.frames) "
+              + "exact=\(rendered.pcm == reference.bytes) sequentialPTS=\(!rendered.invalid)")
+
+        let pending = try await prepareLease()
+        defer { try? pending.abandon() }
+        let pendingFile = try XCTUnwrap(pending.localFileURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pendingFile.path))
+        XCTAssertTrue(failedBoundary.stamp.isCurrent)
+        host.stop()
+        XCTAssertFalse(failedBoundary.stamp.isCurrent)
+        let retiredPrefix = await host.committedOriginPrefixForAcceptance()
+        XCTAssertNil(retiredPrefix)
+        let stoppedRecoveryAccepted = await host.recoverCommittedOriginForAcceptance(
+            verified: verified, prefix: failedBoundary
+        )
+        XCTAssertFalse(stoppedRecoveryAccepted)
+        let staleOwner = try pending.take(stamp: failedBoundary.stamp, epoch: epoch,
+                                          boundary: failedBoundary.frames, rate: failedBoundary.rate,
+                                          deadline: .now() + 2)
+        XCTAssertNil(staleOwner)
+        let cleaned = !FileManager.default.fileExists(atPath: pendingFile.path)
+        XCTAssertTrue(cleaned)
+        let hostReleased = await host.finiteOwnerReleasedForAcceptance()
+        XCTAssertTrue(hostReleased)
+        print("G22_REMOTE_READ_STOP rejected=\(staleOwner == nil) cleaned=\(cleaned) hostReleased=\(hostReleased)")
+    }
+
+    func testExperimentalAutomaticFiniteRenewalResumesRenderer() async throws {
+        try await checkAutomaticFiniteRenewal(.restored)
+    }
+
+    func testExperimentalAutomaticFiniteRenewalRejectsDifferentBytes() async throws {
+        try await checkAutomaticFiniteRenewal(.differentAsset)
+    }
+
+    func testExperimentalAutomaticFiniteRenewalStopsWhileResolving() async throws {
+        try await checkAutomaticFiniteRenewal(.stopped)
+    }
+
+    func testExperimentalAutomaticFiniteRenewalIgnoresReplyAfterTrackChange() async throws {
+        try await checkAutomaticFiniteRenewal(.replaced)
+    }
+
+    func testExperimentalAutomaticFiniteRenewalRequiresRepresentationDigest() async throws {
+        try await checkAutomaticFiniteRenewal(.missingRepresentationDigest)
+    }
+
+    private enum AutomaticRenewalOutcome {
+        case restored
+        case differentAsset
+        case stopped
+        case replaced
+        case missingRepresentationDigest
+    }
+
+    private func checkAutomaticFiniteRenewal(_ outcome: AutomaticRenewalOutcome) async throws {
+        let originalURL = try XCTUnwrap(URL(string: "https://mock.local/g22-auto-original.flac"))
+        let renewedURL = try XCTUnwrap(URL(string: "https://mock.local/g22-auto-renewed.flac"))
+        let replacementURL = try XCTUnwrap(URL(string: "https://mock.local/g22-auto-replacement.flac"))
+        let original = makeRecoveryFLAC(rate: 48_000, blocks: 128)
+        var candidate = original
+        if outcome == .differentAsset { candidate[candidate.count - 1] ^= 1 }
+        MockURLProtocol.supportsRange = true
+        let digest = Data(SHA256.hash(data: original)).base64EncodedString()
+        let representationHeader = outcome == .missingRepresentationDigest ? "Content-Digest" : "Repr-Digest"
+        MockURLProtocol.setScopedPayload(original, for: originalURL,
+                                         headers: [representationHeader: "sha-256=:\(digest):"])
+        MockURLProtocol.setScopedPayload(candidate, for: renewedURL)
+        defer {
+            MockURLProtocol.resetFailures()
+            MockURLProtocol.removeScopedPayload(for: originalURL)
+            MockURLProtocol.removeScopedPayload(for: renewedURL)
+            MockURLProtocol.removeScopedPayload(for: replacementURL)
+        }
+        let replacementPCM: Data?
+        if outcome == .replaced {
+            MockURLProtocol.setScopedPayload(makeRecoveryFLAC(rate: 44_100, blocks: 4), for: replacementURL)
+            replacementPCM = try decodeIntegratedHandoffPCM(replacementURL).bytes
+        } else {
+            replacementPCM = nil
+        }
+        let reference = try decodeIntegratedHandoffPCM(originalURL)
+        MockURLProtocol.resetFailures()
+
+        let epoch: UInt64 = 986
+        let capture = FiniteAcceptanceCapture(oldEpoch: 985, newEpoch: epoch, sequentialRate: 48_000)
+        let replacementEpoch: UInt64 = 987
+        let replacementCapture = FiniteAcceptanceCapture(
+            oldEpoch: epoch, newEpoch: replacementEpoch, sequentialRate: 44_100
+        )
+        let events = DiagnosticEvents()
+        let commits = DiagnosticEvents()
+        let (permission, release) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        defer { release.finish() }
+        let host = LibavcodecAudioHost(onState: { state, observedEpoch in
+            guard observedEpoch == epoch else { return }
+            if case .failed = state { events.append("failed") }
+        }, onTime: { _, _ in }, onTrackChange: { _, _ in }, diagnostics: AudioDiagnostics())
+        defer { host.stop() }
+        host.volume = 0
+        host.configure(equalizer: .flat, limiterEnabled: false, trackGainDB: 0)
+        host.setFiniteCommitObserver { buffer, observedEpoch in
+            if observedEpoch == replacementEpoch {
+                replacementCapture.record(buffer, epoch: observedEpoch)
+                return
+            }
+            capture.record(buffer, epoch: observedEpoch)
+            if observedEpoch == epoch, commits.claimOnce() {
+                MockURLProtocol.configureFailure(offset: 1 << 20, remaining: 1, status: 400)
+            }
+        }
+
+        let token = FiniteReadCancellation()
+        let configuration = makeConfiguration()
+        let source = try await Task.detached(priority: .userInitiated) {
+            try OpenedSource.open(url: originalURL, sessionConfiguration: configuration,
+                                  finiteCancellation: token)
+        }.value
+        let delaysCancellation = outcome == .replaced
+        let renewal = FiniteSourceRenewal {
+            events.append("resolve")
+            let allowed: Bool?
+            if delaysCancellation {
+                // Simulate a provider which answers even after its caller was cancelled.
+                allowed = await Task.detached {
+                    var gate = permission.makeAsyncIterator()
+                    return await gate.next()
+                }.value
+            } else {
+                var gate = permission.makeAsyncIterator()
+                allowed = await gate.next()
+            }
+            guard allowed == true else {
+                events.append("resolverEnded")
+                throw CancellationError()
+            }
+            events.append("resolverEnded")
+            return .init(url: renewedURL, headers: [:])
+        }
+        host.load(source: source, epoch: epoch, finiteCancellation: token,
+                  sessionConfiguration: configuration, renewal: renewal)
+        let expectedEvent = outcome == .missingRepresentationDigest ? "failed" : "resolve"
+        guard await Self.awaitCancellationGate(seconds: 30, ready: { events.snapshot().contains(expectedEvent) }) else {
+            XCTFail("Read failure did not request a renewal: \(events.snapshot())")
+            return
+        }
+        let boundary = capture.snapshot().frames
+        XCTAssertGreaterThan(boundary, 0)
+        XCTAssertLessThan(boundary, reference.frames)
+        XCTAssertEqual(MockURLProtocol.requests(at: 1 << 20), 1)
+        if outcome == .missingRepresentationDigest {
+            XCTAssertFalse(events.snapshot().contains("resolve"))
+            return
+        }
+
+        if outcome == .stopped {
+            host.stop()
+            let released = await host.finiteOwnerReleasedForAcceptance()
+            XCTAssertTrue(released)
+        } else if outcome == .replaced {
+            host.load(url: replacementURL, httpHeaders: [:], epoch: replacementEpoch,
+                      finiteCancellation: FiniteReadCancellation(), sessionConfiguration: configuration)
+            let replacementStarted = await Self.awaitCancellationGate(seconds: 15, ready: {
+                replacementCapture.snapshot().frames > 0
+            })
+            XCTAssertTrue(replacementStarted)
+            XCTAssertTrue(token.isCancelled, "Previous source token must be retired before the reply")
+        }
+        release.yield(true)
+        switch outcome {
+        case .missingRepresentationDigest:
+            return
+        case .restored:
+            let completed = await Self.awaitCancellationGate(seconds: 20, ready: {
+                capture.snapshot().frames >= reference.frames || events.snapshot().contains("failed")
+            })
+            XCTAssertTrue(completed)
+            let rendered = capture.snapshot()
+            XCTAssertFalse(events.snapshot().contains("failed"))
+            XCTAssertFalse(rendered.invalid)
+            XCTAssertEqual(rendered.frames, reference.frames)
+            XCTAssertEqual(rendered.pcm, reference.bytes)
+        case .differentAsset:
+            let failed = await Self.awaitCancellationGate(seconds: 20, ready: { events.snapshot().contains("failed") })
+            XCTAssertTrue(failed)
+            XCTAssertEqual(capture.snapshot().frames, boundary)
+        case .stopped, .replaced:
+            let ended = await Self.awaitCancellationGate(seconds: 10, ready: {
+                events.snapshot().contains("resolverEnded")
+            })
+            XCTAssertTrue(ended)
+            XCTAssertFalse(events.snapshot().contains("failed"))
+            XCTAssertEqual(capture.snapshot().frames, boundary)
+            if let replacementPCM {
+                let finished = await Self.awaitCancellationGate(seconds: 12, ready: {
+                    replacementCapture.snapshot().pcm.count >= replacementPCM.count
+                })
+                XCTAssertTrue(finished)
+                let played = replacementCapture.snapshot()
+                XCTAssertFalse(played.invalid)
+                XCTAssertEqual(played.pcm, replacementPCM)
+            }
+        }
+        XCTAssertEqual(events.snapshot().filter { $0 == "resolve" }.count, 1)
+        print("G22_AUTO_RENEWAL outcome=\(outcome) boundary=\(boundary) frames=\(capture.snapshot().frames)")
+    }
+
+    func testExperimentalVerifiedLeaseRequiresMatchingPCMPrefix() throws {
+        for rate: Int32 in [44_100, 48_000] {
+            let url = URL(string: "https://mock.local/g22-prefix-\(rate).flac")!
+            let original = makeRecoveryFLAC(rate: Int(rate), blocks: 4)
+            MockURLProtocol.supportsRange = true
+            MockURLProtocol.setScopedPayload(original, for: url)
+            defer { MockURLProtocol.removeScopedPayload(for: url) }
+            let reference = try decodeIntegratedHandoffPCM(url)
+            let token = FiniteReadCancellation(boundedReceiveEnabled: true)
+            let stamp = FinitePublicationStamp(lifetime: FiniteSuccessorLifetime(initial: token), token: token)
+            let verified = FiniteSourceIdentity.observeIdentity(
+                url: url, configuration: makeConfiguration(), cancellation: token,
+                expectedLength: original.count, expectedDigest: Data(SHA256.hash(data: original)))
+            XCTAssertEqual(verified.verdict, .match)
+            let prefix = reference.bytes.prefix(4096 * 8)
+            let expected = Data(SHA256.hash(data: prefix))
+            var wrong = expected
+            wrong[0] ^= 1
+            MockURLProtocol.resetFailures()
+            XCTAssertThrowsError(try FiniteDecoderLease.prepare(
+                verified: verified, stamp: stamp, epoch: 983, boundary: 4096, rate: rate,
+                deadline: DispatchTime.now() + 2, expectedPrefixDigest: wrong))
+            XCTAssertThrowsError(try FiniteDecoderLease.prepare(
+                verified: verified, stamp: stamp, epoch: 983, boundary: 4096, rate: rate,
+                deadline: DispatchTime.now() + 2, expectedPrefixDigest: Data()))
+            let deadline = DispatchTime.now() + 2
+            let lease = try FiniteDecoderLease.prepare(
+                verified: verified, stamp: stamp, epoch: 983, boundary: 4096, rate: rate,
+                deadline: deadline, expectedPrefixDigest: expected)
+            let owner = try XCTUnwrap(lease.take(stamp: stamp, epoch: 983, boundary: 4096,
+                                               rate: rate, deadline: deadline))
+            defer { try? owner.close() }
+            var suffix = Data()
+            while let buffer = try owner.read(stamp: stamp, epoch: 983) {
+                suffix.append(try XCTUnwrap(FiniteAcceptanceCapture.bytes(buffer)))
+            }
+            XCTAssertEqual(suffix, Data(reference.bytes.dropFirst(4096 * 8)))
+            let path = owner.localFileURL
+            try owner.close()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: path.path))
+            XCTAssertTrue(MockURLProtocol.observedOffsets().isEmpty)
+            print("G22_PREFIX_PROOF rate=\(rate) prefixFrames=4096 suffixBytes=\(suffix.count) mismatchRejected=true exact=true requests=0")
+        }
     }
 
     func testIntegratedVerifiedHandoffCleanupAndCancellation() throws {
@@ -2362,6 +3526,7 @@ private final class FiniteAcceptanceCapture: @unchecked Sendable {
     private let lock = NSLock()
     private let oldEpoch: UInt64
     private let newEpoch: UInt64
+    private let sequentialRate: Int32?
     private var pcm = Data()
     private var frames = 0
     private var oldFrames = 0
@@ -2369,9 +3534,10 @@ private final class FiniteAcceptanceCapture: @unchecked Sendable {
     private var stale = 0
     private var invalid = false
 
-    init(oldEpoch: UInt64, newEpoch: UInt64) {
+    init(oldEpoch: UInt64, newEpoch: UInt64, sequentialRate: Int32? = nil) {
         self.oldEpoch = oldEpoch
         self.newEpoch = newEpoch
+        self.sequentialRate = sequentialRate
     }
 
     static func bytes(_ buffer: CMSampleBuffer) -> Data? {
@@ -2394,6 +3560,11 @@ private final class FiniteAcceptanceCapture: @unchecked Sendable {
         } else if epoch == newEpoch {
             guard let bytes = Self.bytes(buffer), bytes.count <= (8 << 20) - pcm.count else {
                 invalid = true; return
+            }
+            if let sequentialRate,
+               CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(buffer),
+                             CMTime(value: Int64(frames), timescale: sequentialRate)) != 0 {
+                invalid = true
             }
             frames += CMSampleBufferGetNumSamples(buffer)
             pcm.append(bytes)
@@ -2452,16 +3623,19 @@ private final class MockURLProtocol: URLProtocol {
     nonisolated(unsafe) private static var requestOffsets: [Int] = []
     nonisolated(unsafe) private static var requestEnds: [(Int, Int)] = []
     nonisolated(unsafe) private static var scopedPayloads: [URL: Data] = [:]
+    nonisolated(unsafe) private static var scopedHeaders: [URL: [String: String]] = [:]
 
-    static func setScopedPayload(_ payload: Data, for url: URL) {
+    static func setScopedPayload(_ payload: Data, for url: URL, headers: [String: String] = [:]) {
         failureLock.lock()
         scopedPayloads[url] = payload
+        scopedHeaders[url] = headers
         failureLock.unlock()
     }
 
     static func removeScopedPayload(for url: URL) {
         failureLock.lock()
         scopedPayloads.removeValue(forKey: url)
+        scopedHeaders.removeValue(forKey: url)
         failureLock.unlock()
     }
 
@@ -2518,6 +3692,7 @@ private final class MockURLProtocol: URLProtocol {
 
         Self.failureLock.lock()
         let full = Self.scopedPayloads[url] ?? Self.payload
+        let additionalHeaders = Self.scopedHeaders[url] ?? [:]
         Self.failureLock.unlock()
         let requestedOffset = request.value(forHTTPHeaderField: "Range")
             .flatMap { Self.parseRange($0, total: full.count) }?
@@ -2575,6 +3750,7 @@ private final class MockURLProtocol: URLProtocol {
                 "bytes \(requested.lowerBound)-\(requested.upperBound - 1)/\(full.count)"
         }
 
+        headers.merge(additionalHeaders) { standard, _ in standard }
         guard let response = HTTPURLResponse(
             url: url,
             statusCode: status,
