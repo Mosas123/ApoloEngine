@@ -1832,7 +1832,7 @@ final class HTTPStreamTests: XCTestCase {
                                            expandedPrefetch: true)
         let stream = HTTPStream(url: url, headers: [:], configuration: makeConfiguration(),
                                 diagnostics: diagnostics, cancellation: token)
-        defer { stream.close(); token.cancel() }
+        defer { token.cancel() }
 
         var buffer = [UInt8](repeating: 0, count: window)
         var total = 0
