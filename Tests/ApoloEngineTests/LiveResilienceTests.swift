@@ -115,6 +115,7 @@ final class LiveResilienceTests: XCTestCase {
         wait(for: [started], timeout: 8)
         host.stop()
     }
+
     func testStopPublishesIdleAndSuppressesLatePlaying() throws {
         let url = try XCTUnwrap(Bundle.module.url(
             forResource: "tone", withExtension: "flac",
@@ -123,41 +124,14 @@ final class LiveResilienceTests: XCTestCase {
         let loading = expectation(description: "loading")
         let playing = expectation(description: "playing")
         let idle = expectation(description: "idle after stop")
-        let lock = NSLock()
-        var loadingFulfilled = false
-        var playingFulfilled = false
-        var idleFulfilled = false
-        var idleSeen = false
-        var latePlaying = false
+        let probe = LiveStateProbe()
 
         let host = LibavcodecAudioHost(
             onState: { state, _ in
-                lock.lock()
-                switch state {
-                case .loading:
-                    let first = !loadingFulfilled
-                    loadingFulfilled = true
-                    lock.unlock()
-                    if first { loading.fulfill() }
-                case .playing:
-                    if idleSeen {
-                        latePlaying = true
-                        lock.unlock()
-                    } else {
-                        let first = !playingFulfilled
-                        playingFulfilled = true
-                        lock.unlock()
-                        if first { playing.fulfill() }
-                    }
-                case .idle:
-                    let first = !idleFulfilled
-                    idleFulfilled = true
-                    idleSeen = true
-                    lock.unlock()
-                    if first { idle.fulfill() }
-                default:
-                    lock.unlock()
-                }
+                let event = probe.consume(state)
+                if event.loading { loading.fulfill() }
+                if event.playing { playing.fulfill() }
+                if event.idle { idle.fulfill() }
             },
             onTime: { _, _ in },
             onTrackChange: { _, _ in }
@@ -173,9 +147,53 @@ final class LiveResilienceTests: XCTestCase {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { settle.fulfill() }
         wait(for: [settle], timeout: 2)
 
+        XCTAssertFalse(probe.sawLatePlaying, "Stop must fence late playing publications")
+    }
+}
+
+private final class LiveStateProbe: @unchecked Sendable {
+    struct Event {
+        let loading: Bool
+        let playing: Bool
+        let idle: Bool
+    }
+
+    private let lock = NSLock()
+    private var loadingFulfilled = false
+    private var playingFulfilled = false
+    private var idleFulfilled = false
+    private var idleSeen = false
+    private var latePlaying = false
+
+    func consume(_ state: PlaybackState) -> Event {
         lock.lock()
-        let late = latePlaying
-        lock.unlock()
-        XCTAssertFalse(late, "Stop must fence late playing publications")
+        defer { lock.unlock() }
+        switch state {
+        case .loading:
+            let first = !loadingFulfilled
+            loadingFulfilled = true
+            return Event(loading: first, playing: false, idle: false)
+        case .playing:
+            if idleSeen {
+                latePlaying = true
+                return Event(loading: false, playing: false, idle: false)
+            }
+            let first = !playingFulfilled
+            playingFulfilled = true
+            return Event(loading: false, playing: first, idle: false)
+        case .idle:
+            let first = !idleFulfilled
+            idleFulfilled = true
+            idleSeen = true
+            return Event(loading: false, playing: false, idle: first)
+        default:
+            return Event(loading: false, playing: false, idle: false)
+        }
+    }
+
+    var sawLatePlaying: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return latePlaying
     }
 }
