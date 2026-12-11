@@ -1459,6 +1459,12 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         awaitingSuccessorPCM = false
         let committed = measured ? DispatchTime.now().uptimeNanoseconds : 0
         token.endActive()
+        if first, finiteCancellation === token, !token.isCancelled,
+           PlaybackLivenessPolicy.shouldPublishPlaying(
+               hasPCM: true, wantsPlay: wantsToPlay, started: started
+           ) {
+            publish(.playing)
+        }
         if measured {
             let released = DispatchTime.now().uptimeNanoseconds
             diagnostics.emit("renderer.finiteCommitWindow epoch=\(epoch) acquiredNs=\(acquired) committedNs=\(committed) releasedNs=\(released)")
