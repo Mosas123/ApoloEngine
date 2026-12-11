@@ -1469,7 +1469,15 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         // Synchronous observation of the actual submitted buffer, only
         // after releasing the cancellation lock. No acoustic claim.
         finiteCommitObserver?(buffer, epoch)
-        if let firstEvent { diagnostics.emit(firstEvent) }
+        if let firstEvent {
+            diagnostics.emit(firstEvent)
+            if let description = CMSampleBufferGetFormatDescription(buffer),
+               let audio = CMAudioFormatDescriptionGetStreamBasicDescription(description) {
+                let format = audio.pointee.mFormatID
+                let output = format == kAudioFormatEnhancedAC3 ? "eac3" : format == kAudioFormatLinearPCM ? "pcm" : "other"
+                diagnostics.emit("renderer.output epoch=\(epoch) format=\(output)")
+            }
+        }
         if successorFirst { diagnostics.emit("renderer.finiteSuccessorFirstPCM epoch=\(epoch)") }
     }
 

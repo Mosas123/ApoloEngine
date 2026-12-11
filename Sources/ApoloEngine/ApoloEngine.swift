@@ -81,13 +81,16 @@ public final class ApoloEngine {
     /// Playing card; `managesAudioSession` configures and observes
     /// `AVAudioSession`. Pass `false` for either when the host app owns it.
     /// Set `requiresFFmpeg` to disable native AVPlayer routing.
+    /// `prefetchRemoteRanges` requests the next byte range in advance for finite HTTP sources.
     public init(
         managesSystemMediaControls: Bool = true,
         managesAudioSession: Bool = true,
-        requiresFFmpeg: Bool = false
+        requiresFFmpeg: Bool = false,
+        prefetchRemoteRanges: Bool = false
     ) {
         self.managesSystemMediaControls = managesSystemMediaControls
         self.requiresFFmpeg = requiresFFmpeg
+        finitePrefetchEnabled = prefetchRemoteRanges
         self.session = AudioSessionController(
             managesSession: managesAudioSession
         )
