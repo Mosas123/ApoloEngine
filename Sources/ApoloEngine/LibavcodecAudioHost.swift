@@ -667,6 +667,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private var timelineEnd: TimeInterval = 0
     // Owned by the renderer queue. Nil means the timeline may run.
     private var finiteBufferThreshold: TimeInterval?
+    // Smoothed worst-case read cost for the active finite source. Buffering is
+    // expressed in seconds of decoded audio, not bytes, because compressed
+    // formats have very different seconds-per-range.
+    private var finiteObservedReadLatency: TimeInterval = 0
     /// Absolute synchronizer position where the current track starts. The
     /// public time is always relative to it, even after gapless switches.
     private var trackStart: TimeInterval = 0
@@ -1233,9 +1237,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         let beforeAhead = max(0, timelineEnd - beforeClock)
         if let finiteCancellation, finiteCancellation.expandedPrefetch,
            started, wantsToPlay, finiteBufferThreshold == nil,
-           beforeClock.isFinite, beforeAhead < 0.12,
+           beforeClock.isFinite,
+           beforeAhead < Self.refillTrigger(observedRead: finiteObservedReadLatency),
            finiteCancellation.beginActive() {
-            finiteBufferThreshold = 0.8
+            finiteBufferThreshold = Self.refillTarget(observedRead: finiteObservedReadLatency)
             let anchor = min(beforeClock, timelineEnd)
             synchronizer.setRate(0, time: CMTime(seconds: anchor, preferredTimescale: 600_000))
             finiteCancellation.endActive()
@@ -1277,6 +1282,12 @@ final class LibavcodecAudioHost: @unchecked Sendable {
 
         if stopCancelledFiniteRead() { return }
         let readMs = AudioDiagnostics.elapsedMs(since: readStarted)
+        if buffer != nil, !isLive, finiteCancellation?.expandedPrefetch == true {
+            let seconds = Double(readMs) / 1000
+            finiteObservedReadLatency = finiteObservedReadLatency == 0
+                ? seconds
+                : max(seconds, finiteObservedReadLatency * 0.82)
+        }
         if readMs >= 120, !isLive {
             let afterClock = synchronizer.currentTime().seconds
             diagnostics.emit(
@@ -1447,7 +1458,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             lastPCMRouteWasExternal = external
             let beforeRate = DispatchTime.now().uptimeNanoseconds
             if token.expandedPrefetch {
-                finiteBufferThreshold = 0.45
+                finiteBufferThreshold = Self.initialTarget(
+                    observedRead: finiteObservedReadLatency
+                )
             }
             synchronizer.setRate(wantsToPlay && finiteBufferThreshold == nil ? 1 : 0, time: start)
             rateNs = DispatchTime.now().uptimeNanoseconds - beforeRate
@@ -1516,8 +1529,20 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         finiteBufferThreshold = nil
         synchronizer.setRate(1, time: clock)
         finiteCancellation.endActive()
-        diagnostics.emit("renderer.buffer.resume epoch=\(currentPlaybackEpoch) ahead=\(ahead) threshold=\(threshold)")
+        diagnostics.emit("renderer.buffer.resume epoch=\(currentPlaybackEpoch) ahead=\(ahead) threshold=\(threshold) observedRead=\(finiteObservedReadLatency)")
         publish(.playing)
+    }
+
+    static func initialTarget(observedRead: TimeInterval) -> TimeInterval {
+        min(2.5, max(0.65, observedRead * 1.25 + 0.25))
+    }
+
+    static func refillTrigger(observedRead: TimeInterval) -> TimeInterval {
+        min(1.5, max(0.25, observedRead * 0.75))
+    }
+
+    static func refillTarget(observedRead: TimeInterval) -> TimeInterval {
+        min(8.0, max(1.5, observedRead * 2.2 + 0.35))
     }
 
     // Explicit experimental renderer acceptance path, not called by ApoloEngine.
@@ -2371,6 +2396,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         nextTrack = nil
         timelineEnd = 0
         finiteBufferThreshold = nil
+        finiteObservedReadLatency = 0
         setTrackStart(0)
         finishToken &+= 1
         if measured {
