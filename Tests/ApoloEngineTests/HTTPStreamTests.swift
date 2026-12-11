@@ -1817,6 +1817,46 @@ final class HTTPStreamTests: XCTestCase {
         print("G22_PREFETCH_400 exact=true requests=\(MockURLProtocol.requests(at: window))")
     }
 
+    func testExpandedPrefetchGrowsWithinFourMiBBound() throws {
+        let window = 1 << 20
+        let payload = Data(repeating: 0x5A, count: 5 * window)
+        let url = URL(string: "https://mock.local/g1-prefetch-growth")!
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.setScopedPayload(payload, for: url)
+        defer { MockURLProtocol.removeScopedPayload(for: url) }
+
+        let events = DiagnosticEvents()
+        let diagnostics = AudioDiagnostics()
+        diagnostics.setHandler { events.append($0) }
+        let token = FiniteReadCancellation(prefetchEnabled: true, boundedReceiveEnabled: true,
+                                           expandedPrefetch: true)
+        let stream = HTTPStream(url: url, headers: [:], configuration: makeConfiguration(),
+                                diagnostics: diagnostics, cancellation: token)
+        defer { stream.close(); token.cancel() }
+
+        var buffer = [UInt8](repeating: 0, count: window)
+        var total = 0
+        while total < payload.count {
+            let read = buffer.withUnsafeMutableBufferPointer {
+                stream.read(into: $0.baseAddress!, count: $0.count)
+            }
+            guard read > 0 else { break }
+            total += read
+        }
+        XCTAssertEqual(total, payload.count)
+        let launches = events.snapshot().filter { $0.hasPrefix("http.prefetch.launch ") }
+        let lengths = launches.compactMap { line -> Int? in
+            guard let marker = line.range(of: "bytes=") else { return nil }
+            return Int(line[marker.upperBound...].prefix { $0.isNumber })
+        }
+        XCTAssertTrue(lengths.contains(window), "\(lengths)")
+        XCTAssertTrue(lengths.contains(2 * window), "\(lengths)")
+        XCTAssertTrue(lengths.contains(4 * window), "\(lengths)")
+        XCTAssertTrue(lengths.allSatisfy { $0 <= 4 * window }, "\(lengths)")
+        XCTAssertFalse(stream.hasError)
+        print("G1_PREFETCH_GROWTH lengths=\(lengths)")
+    }
+
     func testIntegratedPrefetchCancellationWakesDemand() async {
         await exerciseIntegratedPrefetchCancellation(bounded: false)
     }
