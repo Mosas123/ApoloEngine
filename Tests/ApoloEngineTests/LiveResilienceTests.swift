@@ -256,13 +256,14 @@ private final class LiveStateProbe: @unchecked Sendable {
 }
 
 private final class B01DelayedHTTPServer: @unchecked Sendable {
-    let url: URL
+    private(set) var url: URL
     private let releaseGate = DispatchSemaphore(value: 0)
     private let listener: NWListener
     private let queue = DispatchQueue(label: "ApoloEngineTests.B01DelayedHTTP")
     private let connections = B01Connections()
 
     init(payload: Data) throws {
+        url = URL(string: "http://127.0.0.1")!
         listener = try NWListener(using: .tcp, on: .any)
         let ready = DispatchSemaphore(value: 0)
         listener.stateUpdateHandler = { state in
