@@ -55,7 +55,11 @@ final class G3FixtureMatrixTests: XCTestCase {
         try decoder.adopt(source)
         try decoder.seek(to: source.info.duration * 0.5)
         XCTExpectFailure("B03: TTA seek reports success but yields no PCM") {
-            XCTAssertNotNil(try decoder.readNextBuffer(), "TTA seek")
+            do {
+                XCTAssertNotNil(try decoder.readNextBuffer(), "TTA seek")
+            } catch {
+                XCTFail("TTA seek threw: \(error)")
+            }
         }
         decoder.close()
     }
