@@ -64,6 +64,38 @@ final class G3FixtureMatrixTests: XCTestCase {
         }
     }
 
+    func testGaplessTimelineContinuesAcrossDecoders() throws {
+        let gapless = fixtures.filter {
+            ["flac", "alac", "wav", "ape", "tta"].contains($0.ext)
+        }
+        for fixture in gapless {
+            let url = try fixtureURL(fixture.file, ext: fixture.ext)
+            let firstSource = try OpenedSource.open(url: url)
+            let firstTrack = try XCTUnwrap(firstSource.info.audioTracks.first)
+            let firstDecoder = AudioDecoder()
+            try firstDecoder.adopt(firstSource)
+            var firstSamples = 0
+            while let buffer = try firstDecoder.readNextBuffer() {
+                firstSamples += CMSampleBufferGetNumSamples(buffer)
+            }
+            firstDecoder.close()
+            XCTAssertGreaterThan(firstSamples, 0, "\(fixture.ext): no samples")
+            let end = Double(firstSamples) / Double(firstTrack.sampleRate)
+
+            let secondSource = try OpenedSource.open(url: url)
+            let secondDecoder = AudioDecoder()
+            secondDecoder.startOffsetSeconds = end
+            try secondDecoder.adopt(secondSource)
+            let first = try XCTUnwrap(
+                try secondDecoder.readNextBuffer(),
+                "\(fixture.ext): no buffer for gapless follow-up"
+            )
+            let pts = CMSampleBufferGetPresentationTimeStamp(first).seconds
+            XCTAssertEqual(pts, end, accuracy: 0.05, "\(fixture.ext): gapless PTS")
+            secondDecoder.close()
+        }
+    }
+
     func testTTASeek() throws {
         let url = try fixtureURL("tone", ext: "tta")
         let source = try OpenedSource.open(url: url)
