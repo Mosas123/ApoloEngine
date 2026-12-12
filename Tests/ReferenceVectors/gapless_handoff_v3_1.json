@@ -117,6 +117,24 @@
       "tolerance": 1e-12
     }
   ],
+  "invalidCorrelationVectors": [
+    {
+      "name": "progress-below-zero",
+      "u": -0.000001,
+      "correlation": 0.5
+    },
+    {
+      "name": "progress-above-one",
+      "u": 1.000001,
+      "correlation": 0.5
+    },
+    {
+      "name": "nonpositive-epsilon",
+      "u": 0.5,
+      "correlation": 0.5,
+      "epsilon": 0.0
+    }
+  ],
   "discontinuityVectors": [
     {
       "name": "continuous-ramp-accepted",
@@ -205,6 +223,32 @@
         "rejected": false
       },
       "tolerance": 1e-12
+    }
+  ],
+  "invalidDiscontinuityVectors": [
+    {
+      "name": "insufficient-outgoing-tail",
+      "outgoingTail": [0.0],
+      "incomingHead": [0.0, 0.0],
+      "policy": {
+        "numericFloor": 0.000001,
+        "valueJumpMultiplier": 8.0,
+        "slopeJumpMultiplier": 8.0,
+        "valueFloor": 0.0001,
+        "slopeFloor": 0.0001
+      }
+    },
+    {
+      "name": "negative-policy-floor",
+      "outgoingTail": [0.0, 0.0],
+      "incomingHead": [0.0, 0.0],
+      "policy": {
+        "numericFloor": -0.000001,
+        "valueJumpMultiplier": 8.0,
+        "slopeJumpMultiplier": 8.0,
+        "valueFloor": 0.0001,
+        "slopeFloor": 0.0001
+      }
     }
   ],
   "g4InvalidationVectors": [
