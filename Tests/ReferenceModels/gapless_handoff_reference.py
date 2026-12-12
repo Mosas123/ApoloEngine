@@ -79,6 +79,15 @@ def discontinuity_measurement(
     samples = outgoing_tail + incoming_head
     if not all(math.isfinite(sample) for sample in samples):
         raise ValueError("detector samples must be finite")
+    policy_values = (
+        policy["numericFloor"],
+        policy["valueJumpMultiplier"],
+        policy["slopeJumpMultiplier"],
+        policy["valueFloor"],
+        policy["slopeFloor"],
+    )
+    if not all(math.isfinite(value) and value >= 0.0 for value in policy_values):
+        raise ValueError("detector policy values must be finite and nonnegative")
 
     differences = first_differences(outgoing_tail) + first_differences(incoming_head)
     center = statistics.median(differences)
@@ -142,6 +151,16 @@ def validate_vectors(document: dict) -> int:
         assert_close(actual["gB"], vector["expectedGB"], tolerance, vector["name"] + ":gB")
         observations += 2
 
+    for vector in document["invalidCorrelationVectors"]:
+        try:
+            correlation_weights(
+                vector["u"], vector["correlation"], vector.get("epsilon", 1e-15)
+            )
+        except ValueError:
+            observations += 1
+        else:
+            raise AssertionError(f"{vector['name']}: expected rejection")
+
     for vector in document["discontinuityVectors"]:
         actual = discontinuity_measurement(
             vector["outgoingTail"], vector["incomingHead"], vector["policy"]
@@ -153,6 +172,16 @@ def validate_vectors(document: dict) -> int:
         if actual["rejected"] is not vector["expected"]["rejected"]:
             raise AssertionError(f"{vector['name']}:rejected")
         observations += 1
+
+    for vector in document["invalidDiscontinuityVectors"]:
+        try:
+            discontinuity_measurement(
+                vector["outgoingTail"], vector["incomingHead"], vector["policy"]
+            )
+        except ValueError:
+            observations += 1
+        else:
+            raise AssertionError(f"{vector['name']}: expected rejection")
 
     successor_guards = {
         "engineLoadEpoch",
