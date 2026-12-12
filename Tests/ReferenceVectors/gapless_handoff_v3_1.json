@@ -284,6 +284,48 @@
       "rejectionMechanisms": ["generationMismatch", "lifetimeMismatch", "tokenDiscarded", "decoderClosed"]
     }
   ],
+  "preparedOwnershipVectors": [
+    {
+      "state": "idle",
+      "concreteOwner": "none",
+      "expectedPreparedLedger": 0
+    },
+    {
+      "state": "preparing",
+      "concreteOwner": "DecoderPreload",
+      "expectedPreparedLedger": 1
+    },
+    {
+      "state": "ready",
+      "concreteOwner": "PreparedNext",
+      "expectedPreparedLedger": 1
+    },
+    {
+      "state": "promoted",
+      "concreteOwner": "boundedPromotionTransfer",
+      "expectedPreparedLedger": 1
+    },
+    {
+      "state": "consumed",
+      "concreteOwner": "activeHost",
+      "expectedPreparedLedger": 0
+    },
+    {
+      "state": "cancelled",
+      "concreteOwner": "none",
+      "expectedPreparedLedger": 0
+    },
+    {
+      "state": "failed",
+      "concreteOwner": "none",
+      "expectedPreparedLedger": 0
+    },
+    {
+      "state": "expired",
+      "concreteOwner": "none",
+      "expectedPreparedLedger": 0
+    }
+  ],
   "validLifecycleTransitions": [
     ["idle", "preparing"],
     ["preparing", "ready"],
