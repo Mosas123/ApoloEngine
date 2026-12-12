@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 1,
+  "sampleBoundaryVectors": [
+    {
+      "name": "exact-exclusive-boundary",
+      "outgoingEndExclusiveSample": 48000,
+      "incomingStartSample": 48000,
+      "expectedDeltaSamples": 0,
+      "expectedGapSamples": 0,
+      "expectedOverlapSamples": 0
+    },
+    {
+      "name": "ninety-six-sample-gap",
+      "outgoingEndExclusiveSample": 48000,
+      "incomingStartSample": 48096,
+      "expectedDeltaSamples": 96,
+      "expectedGapSamples": 96,
+      "expectedOverlapSamples": 0
+    },
+    {
+      "name": "two-hundred-forty-sample-overlap",
+      "outgoingEndExclusiveSample": 48000,
+      "incomingStartSample": 47760,
+      "expectedDeltaSamples": -240,
+      "expectedGapSamples": 0,
+      "expectedOverlapSamples": 240
+    }
+  ],
+  "correlationWeightVectors": [
+    {
+      "name": "midpoint-uncorrelated",
+      "u": 0.5,
+      "rho": 0.0,
+      "expectedGA": 0.7071067811865476,
+      "expectedGB": 0.7071067811865476,
+      "tolerance": 1e-12
+    },
+    {
+      "name": "midpoint-half-correlated",
+      "u": 0.5,
+      "rho": 0.5,
+      "expectedGA": 0.5773502691896258,
+      "expectedGB": 0.5773502691896258,
+      "tolerance": 1e-12
+    },
+    {
+      "name": "midpoint-identical",
+      "u": 0.5,
+      "rho": 1.0,
+      "expectedGA": 0.5,
+      "expectedGB": 0.5,
+      "tolerance": 1e-12
+    },
+    {
+      "name": "start-identical",
+      "u": 0.0,
+      "rho": 1.0,
+      "expectedGA": 1.0,
+      "expectedGB": 0.0,
+      "tolerance": 1e-12
+    },
+    {
+      "name": "end-identical",
+      "u": 1.0,
+      "rho": 1.0,
+      "expectedGA": 0.0,
+      "expectedGB": 1.0,
+      "tolerance": 1e-12
+    }
+  ],
+  "validLifecycleTransitions": [
+    ["idle", "preparing"],
+    ["preparing", "ready"],
+    ["ready", "promoted"],
+    ["promoted", "consumed"],
+    ["preparing", "cancelled"],
+    ["preparing", "failed"],
+    ["preparing", "expired"],
+    ["ready", "cancelled"],
+    ["ready", "expired"]
+  ],
+  "forbiddenLifecycleTransitions": [
+    ["cancelled", "promoted"],
+    ["failed", "ready"],
+    ["expired", "promoted"],
+    ["consumed", "ready"],
+    ["promoted", "ready"],
+    ["ready", "ready"]
+  ]
+}
