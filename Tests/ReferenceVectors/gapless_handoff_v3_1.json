@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "sampleBoundaryVectors": [
     {
       "name": "exact-exclusive-boundary",
@@ -24,13 +24,33 @@
       "expectedDeltaSamples": -240,
       "expectedGapSamples": 0,
       "expectedOverlapSamples": 240
+    },
+    {
+      "name": "negative-timeline-exact-boundary",
+      "outgoingEndExclusiveSample": -4096,
+      "incomingStartSample": -4096,
+      "expectedDeltaSamples": 0,
+      "expectedGapSamples": 0,
+      "expectedOverlapSamples": 0
+    }
+  ],
+  "invalidBoundaryVectors": [
+    {
+      "name": "positive-delta-overflow",
+      "outgoingEndExclusiveSample": -9223372036854775808,
+      "incomingStartSample": 9223372036854775807
+    },
+    {
+      "name": "negative-delta-overflow",
+      "outgoingEndExclusiveSample": 9223372036854775807,
+      "incomingStartSample": -9223372036854775808
     }
   ],
   "correlationWeightVectors": [
     {
       "name": "midpoint-uncorrelated",
       "u": 0.5,
-      "rho": 0.0,
+      "correlation": 0.0,
       "expectedGA": 0.7071067811865476,
       "expectedGB": 0.7071067811865476,
       "tolerance": 1e-12
@@ -38,7 +58,7 @@
     {
       "name": "midpoint-half-correlated",
       "u": 0.5,
-      "rho": 0.5,
+      "correlation": 0.5,
       "expectedGA": 0.5773502691896258,
       "expectedGB": 0.5773502691896258,
       "tolerance": 1e-12
@@ -46,7 +66,7 @@
     {
       "name": "midpoint-identical",
       "u": 0.5,
-      "rho": 1.0,
+      "correlation": 1.0,
       "expectedGA": 0.5,
       "expectedGB": 0.5,
       "tolerance": 1e-12
@@ -54,7 +74,7 @@
     {
       "name": "start-identical",
       "u": 0.0,
-      "rho": 1.0,
+      "correlation": 1.0,
       "expectedGA": 1.0,
       "expectedGB": 0.0,
       "tolerance": 1e-12
@@ -62,9 +82,123 @@
     {
       "name": "end-identical",
       "u": 1.0,
-      "rho": 1.0,
+      "correlation": 1.0,
       "expectedGA": 0.0,
       "expectedGB": 1.0,
+      "tolerance": 1e-12
+    },
+    {
+      "name": "quarter-uncorrelated",
+      "u": 0.25,
+      "correlation": 0.0,
+      "expectedGA": 0.9238795325112867,
+      "expectedGB": 0.3826834323650898,
+      "tolerance": 1e-12
+    },
+    {
+      "name": "quarter-identical",
+      "u": 0.25,
+      "correlation": 1.0,
+      "expectedGA": 0.7071067811865476,
+      "expectedGB": 0.2928932188134525,
+      "tolerance": 1e-12
+    },
+    {
+      "name": "verified-polarity-correction",
+      "u": 0.5,
+      "correlation": -1.0,
+      "expectedGA": 0.5,
+      "expectedGB": 0.5,
+      "tolerance": 1e-12
+    }
+  ],
+  "discontinuityVectors": [
+    {
+      "name": "continuous-ramp-accepted",
+      "outgoingTail": [0.0, 0.1, 0.2, 0.3],
+      "incomingHead": [0.4, 0.5, 0.6, 0.7],
+      "policy": {
+        "numericFloor": 0.000001,
+        "valueJumpMultiplier": 8.0,
+        "slopeJumpMultiplier": 8.0,
+        "valueFloor": 0.25,
+        "slopeFloor": 0.25
+      },
+      "expected": {
+        "j0": 0.1,
+        "j1": 0.0,
+        "mad": 0.0,
+        "sigmaD": 0.000001,
+        "valueThreshold": 0.25,
+        "slopeThreshold": 0.25,
+        "rejected": false
+      },
+      "tolerance": 1e-12
+    },
+    {
+      "name": "value-click-rejected",
+      "outgoingTail": [0.0, 0.1, 0.2, 0.3],
+      "incomingHead": [-0.8, -0.7, -0.6, -0.5],
+      "policy": {
+        "numericFloor": 0.000001,
+        "valueJumpMultiplier": 8.0,
+        "slopeJumpMultiplier": 8.0,
+        "valueFloor": 0.25,
+        "slopeFloor": 0.25
+      },
+      "expected": {
+        "j0": 1.1,
+        "j1": 0.0,
+        "mad": 0.0,
+        "sigmaD": 0.000001,
+        "valueThreshold": 0.25,
+        "slopeThreshold": 0.25,
+        "rejected": true
+      },
+      "tolerance": 1e-12
+    },
+    {
+      "name": "slope-break-rejected",
+      "outgoingTail": [0.0, 0.1, 0.2, 0.3],
+      "incomingHead": [0.3, -0.1, 0.0, 0.1],
+      "policy": {
+        "numericFloor": 0.000001,
+        "valueJumpMultiplier": 8.0,
+        "slopeJumpMultiplier": 8.0,
+        "valueFloor": 0.25,
+        "slopeFloor": 0.25
+      },
+      "expected": {
+        "j0": 0.0,
+        "j1": 0.5,
+        "mad": 0.0,
+        "sigmaD": 0.000001,
+        "valueThreshold": 0.25,
+        "slopeThreshold": 0.25,
+        "rejected": true
+      },
+      "tolerance": 1e-12
+    },
+    {
+      "name": "digital-silence-accepted",
+      "outgoingTail": [0.0, 0.0, 0.0, 0.0],
+      "incomingHead": [0.0, 0.0, 0.0, 0.0],
+      "policy": {
+        "numericFloor": 0.000001,
+        "valueJumpMultiplier": 8.0,
+        "slopeJumpMultiplier": 8.0,
+        "valueFloor": 0.0001,
+        "slopeFloor": 0.0001
+      },
+      "expected": {
+        "j0": 0.0,
+        "j1": 0.0,
+        "mad": 0.0,
+        "sigmaD": 0.000001,
+        "valueThreshold": 0.0001,
+        "slopeThreshold": 0.0001,
+        "rejected": false
+      },
       "tolerance": 1e-12
     }
   ],
@@ -85,6 +219,8 @@
     ["expired", "promoted"],
     ["consumed", "ready"],
     ["promoted", "ready"],
-    ["ready", "ready"]
+    ["ready", "ready"],
+    ["idle", "promoted"],
+    ["preparing", "consumed"]
   ]
 }
