@@ -30,4 +30,8 @@ Before that future compile, the vector directory must satisfy:
 sha256sum -c gapless_handoff_v3_1.sha256
 ```
 
+`run_isolated_reference.sh` implements this exact boundary and fails with exit 127 before compilation when `swiftc` is unavailable.
+
+`gapless_handoff_properties.py` adds deterministic property sweeps without replacing the sealed JSON oracle.
+
 No file in this directory may import `ApoloEngine`, access a renderer, open media, perform network I/O, or own a production decoder.
