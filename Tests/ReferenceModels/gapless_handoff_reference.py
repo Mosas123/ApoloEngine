@@ -43,6 +43,8 @@ def sample_boundary(outgoing_end_exclusive: int, incoming_start: int) -> dict[st
     incoming = checked_int64(incoming_start)
     delta = incoming - outgoing
     checked_int64(delta)
+    if delta == INT64_MIN:
+        raise OverflowError("overlap magnitude is outside signed Int64")
     return {
         "deltaSamples": delta,
         "gapSamples": max(delta, 0),
