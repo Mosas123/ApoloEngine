@@ -4,6 +4,38 @@ import CoreMedia
 import CryptoKit
 import Foundation
 
+/// Handoff box for a decoder opened off the host queue. The box is
+/// `@unchecked Sendable` because ownership moves: the preload queue finishes
+/// `open`, then the host queue is the only consumer (first read and playback).
+private final class DecoderPreload: @unchecked Sendable {
+    let decoder = AudioDecoder()
+    let track: ApoloTrack
+    let token: FiniteReadCancellation
+    let generation: UInt64
+    let diagnostics: AudioDiagnostics
+    let configuration: URLSessionConfiguration
+
+    init(
+        track: ApoloTrack,
+        token: FiniteReadCancellation,
+        generation: UInt64,
+        diagnostics: AudioDiagnostics,
+        configuration: URLSessionConfiguration,
+        equalizer: EqualizerSettings,
+        limiterEnabled: Bool,
+        gainDB: Double
+    ) {
+        self.track = track
+        self.token = token
+        self.generation = generation
+        self.diagnostics = diagnostics
+        self.configuration = configuration
+        decoder.processingSettings = equalizer
+        decoder.limiterEnabled = limiterEnabled
+        decoder.trackGainDB = gainDB
+    }
+}
+
 /// One finite host lifetime, with distinct active and reserved source tokens.
 /// Registry lock protects identity only; cancellation and all I/O happen outside.
 final class FiniteSuccessorLifetime: @unchecked Sendable {
@@ -686,7 +718,18 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private var equalizer = EqualizerSettings.flat
     private var limiterEnabled = true
     private var trackGainDB: Double = 0
-    private var nextTrack: (track: ApoloTrack, token: FiniteReadCancellation)?
+    private struct PreparedNext {
+        let track: ApoloTrack
+        let token: FiniteReadCancellation
+        let decoder: AudioDecoder
+        let generation: UInt64
+    }
+    private var nextTrack: PreparedNext?
+    private var nextTrackGeneration: UInt64 = 0
+    private let preloadQueue = DispatchQueue(
+        label: "com.apoloengine.decoder-preload",
+        qos: .userInitiated
+    )
     private var timelineEnd: TimeInterval = 0
     /// Absolute synchronizer position where the current track starts. The
     /// public time is always relative to it, even after gapless switches.
@@ -1337,14 +1380,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
 
         if stopCancelledFiniteRead() { return }
         if let next = nextTrack {
-            nextTrack = nil
             if start(next: next.track, reservation: next.token) {
-                guard !stopCancelledFiniteRead() else { return }
-                if let newDecoder = self.decoder,
-                   let first = try? newDecoder.readNextBuffer(),
-                   !stopCancelledFiniteRead() {
-                    enqueueDecoded(first)
-                }
                 return
             }
         }
@@ -2287,9 +2323,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         queue.async { [weak self] in self?.finiteCommitObserver = observer }
     }
 
-    /// True when a successor has been reserved on the decoder queue. The
-    /// decoder queue owns `nextTrack`; read it synchronously so the engine can
-    /// decide whether an EOF can advance without an app-level reload.
+    /// True when the successor decoder is already open and ready to promote.
+    /// A pending preload is intentionally not reported as prepared.
     var hasPreparedNext: Bool {
         queue.sync { nextTrack != nil }
     }
@@ -2303,14 +2338,66 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 lifetime.discard(reservation)
                 return
             }
-            self.nextTrack = (track, reservation)
-            self.finishToken &+= 1
-            // The host may have already reached `.finished`; restart the
-            // renderer so the queued track actually plays. Clearing `started`
-            // makes the first new buffer re-arm the synchronizer rate.
-            if !self.requesting {
-                self.started = false
-                self.startRequesting()
+            self.nextTrackGeneration &+= 1
+            let generation = self.nextTrackGeneration
+            self.closePreparedNext()
+
+            let box = DecoderPreload(
+                track: track,
+                token: reservation,
+                generation: generation,
+                diagnostics: self.diagnostics,
+                configuration: self.finiteConfiguration,
+                equalizer: self.equalizer,
+                limiterEnabled: self.limiterEnabled,
+                gainDB: track.effectiveGainDB
+            )
+            self.preloadQueue.async { [weak self] in
+                guard let self else {
+                    box.decoder.close()
+                    return
+                }
+                do {
+                    try box.decoder.open(
+                        url: box.track.url,
+                        httpHeaders: box.track.httpHeaders,
+                        diagnostics: box.diagnostics,
+                        finiteCancellation: box.token,
+                        sessionConfiguration: box.configuration
+                    )
+                } catch {
+                    self.queue.async {
+                        box.decoder.close()
+                        lifetime.discard(box.token)
+                    }
+                    return
+                }
+                self.queue.async { [weak self] in
+                    guard let self else {
+                        box.decoder.close()
+                        return
+                    }
+                    guard self.nextTrackGeneration == box.generation,
+                          self.finiteLifetime === lifetime,
+                          lifetime.isPending(box.token),
+                          !self.isLive,
+                          !self.recoveredSession else {
+                        box.decoder.close()
+                        lifetime.discard(box.token)
+                        return
+                    }
+                    self.nextTrack = PreparedNext(
+                        track: box.track,
+                        token: box.token,
+                        decoder: box.decoder,
+                        generation: box.generation
+                    )
+                    self.finishToken &+= 1
+                    if !self.requesting {
+                        self.started = false
+                        self.startRequesting()
+                    }
+                }
             }
         }
     }
@@ -2318,55 +2405,102 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     func clearNext() {
         submittedSnapshot()?.clearPending()
         queue.async { [weak self] in
-            self?.nextTrack = nil
+            guard let self else { return }
+            self.nextTrackGeneration &+= 1
+            self.closePreparedNext()
         }
+    }
+
+    /// Closes and drops a pre-opened successor. Must run on `queue`; a late
+    /// preload that is not yet published is invalidated by generation instead.
+    private func closePreparedNext() {
+        guard let prepared = nextTrack else { return }
+        nextTrack = nil
+        prepared.decoder.close()
     }
 
     /// Opens the next source on the running synchronizer and hands it the
     /// timeline position the previous track ended at. Returns false when the
     /// source cannot be opened.
     private func start(next track: ApoloTrack, reservation: FiniteReadCancellation) -> Bool {
-        guard let lifetime = finiteLifetime, lifetime.isPending(reservation) else { return false }
+        guard let lifetime = finiteLifetime, lifetime.isPending(reservation) else {
+            closePreparedNext()
+            return false
+        }
         var promoted = false
         defer { if !promoted { lifetime.discard(reservation) } }
-        do {
-            let decoder = AudioDecoder()
+
+        let prepared: PreparedNext?
+        if let candidate = nextTrack, candidate.token === reservation {
+            prepared = candidate
+            nextTrack = nil
+        } else {
+            prepared = nil
+            closePreparedNext()
+        }
+
+        let decoder: AudioDecoder
+        if let prepared {
+            decoder = prepared.decoder
+        } else {
+            decoder = AudioDecoder()
             decoder.processingSettings = equalizer
             decoder.limiterEnabled = limiterEnabled
             decoder.trackGainDB = track.effectiveGainDB
-            decoder.startOffsetSeconds = max(
-                timelineEnd,
-                synchronizer.currentTime().seconds
-            )
-            try decoder.open(
-                url: track.url,
-                httpHeaders: track.httpHeaders,
-                diagnostics: diagnostics,
-                finiteCancellation: reservation,
-                sessionConfiguration: finiteConfiguration
-            )
-            guard lifetime.promote(reservation) else {
+            do {
+                try decoder.open(
+                    url: track.url,
+                    httpHeaders: track.httpHeaders,
+                    diagnostics: diagnostics,
+                    finiteCancellation: reservation,
+                    sessionConfiguration: finiteConfiguration
+                )
+            } catch {
                 decoder.close()
                 return false
             }
-            promoted = true
-            self.decoder?.close()
-            self.decoder = decoder
-            self.finiteCommittedOriginFrames = nil
-            self.finiteCancellation = reservation
-            self.trackGainDB = track.effectiveGainDB
-            self.setTrackStart(decoder.startOffsetSeconds)
-            self.finishToken &+= 1
-            let stamp = FinitePublicationStamp(lifetime: lifetime, token: reservation)
-            self.setPublicationStamp(stamp)
-            self.awaitingSuccessorPCM = true
-            guard stamp.isCurrent else { return false }
-            diagnostics.emit("renderer.finiteSuccessorCommitted epoch=\(currentPlaybackEpoch)")
-            if stamp.isCurrent { onTrackChange(track, currentPlaybackEpoch, stamp) }
-            return true
+        }
+        decoder.startOffsetSeconds = max(
+            timelineEnd,
+            synchronizer.currentTime().seconds
+        )
+
+        // Validate the first buffer before touching the active decoder or
+        // promoting the token. A failed pre-opened successor must leave the
+        // old decoder and publication state untouched.
+        let first: CMSampleBuffer
+        do {
+            guard let buffer = try decoder.readNextBuffer(),
+                  !stopCancelledFiniteRead() else {
+                decoder.close()
+                return false
+            }
+            first = buffer
         } catch {
+            decoder.close()
             return false
         }
+
+        guard lifetime.promote(reservation) else {
+            decoder.close()
+            return false
+        }
+        promoted = true
+        self.decoder?.close()
+        self.decoder = decoder
+        self.finiteCommittedOriginFrames = nil
+        self.finiteCancellation = reservation
+        self.trackGainDB = track.effectiveGainDB
+        self.setTrackStart(decoder.startOffsetSeconds)
+        self.finishToken &+= 1
+        let stamp = FinitePublicationStamp(lifetime: lifetime, token: reservation)
+        self.setPublicationStamp(stamp)
+        self.awaitingSuccessorPCM = true
+        guard stamp.isCurrent else { return false }
+        enqueueDecoded(first)
+        diagnostics.emit("renderer.finiteSuccessorCommitted epoch=\(currentPlaybackEpoch)")
+        if stamp.isCurrent { onTrackChange(track, currentPlaybackEpoch, stamp) }
+        return true
     }
 
     private func reset() {
@@ -2398,7 +2532,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         wantsToPlay = false
         lastPCMRouteWasExternal = false
         awaitingManualRouteRecovery = false
-        nextTrack = nil
+        nextTrackGeneration &+= 1
+        closePreparedNext()
         timelineEnd = 0
         setTrackStart(0)
         finishToken &+= 1
