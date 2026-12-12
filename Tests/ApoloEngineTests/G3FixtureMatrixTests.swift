@@ -48,19 +48,16 @@ final class G3FixtureMatrixTests: XCTestCase {
         }
     }
 
-    func testTTASeekKnownGap() throws {
+    func testTTASeek() throws {
         let url = try fixtureURL("tta")
         let source = try OpenedSource.open(url: url)
         let decoder = AudioDecoder()
         try decoder.adopt(source)
-        try decoder.seek(to: source.info.duration * 0.5)
-        XCTExpectFailure("B03: TTA seek reports success but yields no PCM") {
-            do {
-                XCTAssertNotNil(try decoder.readNextBuffer(), "TTA seek")
-            } catch {
-                XCTFail("TTA seek threw: \(error)")
-            }
-        }
+        let target = source.info.duration * 0.5
+        try decoder.seek(to: target)
+        let first = try XCTUnwrap(try decoder.readNextBuffer(), "TTA seek")
+        let pts = CMSampleBufferGetPresentationTimeStamp(first).seconds
+        XCTAssertEqual(pts, target, accuracy: 0.5, "TTA seek PTS")
         decoder.close()
     }
 

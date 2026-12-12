@@ -285,10 +285,17 @@ final class AudioDecoder {
             }
 
             if let target = seekTargetTicks, packet.pointee.pts != Int64.min {
-                if packet.pointee.pts < target {
+                let packetEnd = packet.pointee.duration > 0
+                    ? packet.pointee.pts + packet.pointee.duration
+                    : packet.pointee.pts
+                if packetEnd <= target {
                     av_packet_unref(packet)
                     continue
                 }
+                // The target can fall inside a large packet (TTA emits one
+                // packet for short files). Decode it and accept the backward
+                // pre-roll instead of dropping the only packet and reporting
+                // EOF.
                 seekTargetTicks = nil
             }
 
@@ -507,7 +514,11 @@ final class AudioDecoder {
 
     private func append(_ frame: UnsafeMutablePointer<AVFrame>) {
         if let target = seekTargetTicks, frame.pointee.pts != Int64.min {
-            if frame.pointee.pts < target { return }
+            let rate = Double(timeBase.num) / Double(timeBase.den)
+            let start = Double(frame.pointee.pts) * rate
+            let duration = Double(max(0, frame.pointee.nb_samples)) / Double(max(1, sampleRate))
+            let targetSeconds = Double(target) * rate
+            if start + duration <= targetSeconds { return }
             seekTargetTicks = nil
         }
         guard let resampler else { return }
