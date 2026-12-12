@@ -3,14 +3,29 @@ import XCTest
 @testable import ApoloEngine
 
 final class G3FixtureMatrixTests: XCTestCase {
-    private let fixtures = ["flac", "ape", "tta"]
+    private struct Fixture {
+        let file: String
+        let ext: String
+        let codec: String
+    }
+
+    private let fixtures = [
+        Fixture(file: "tone", ext: "flac", codec: "flac"),
+        Fixture(file: "tone", ext: "ape", codec: "ape"),
+        Fixture(file: "tone", ext: "tta", codec: "tta"),
+        Fixture(file: "tone_alac", ext: "m4a", codec: "alac"),
+        Fixture(file: "tone_aac", ext: "m4a", codec: "aac"),
+        Fixture(file: "tone_opus", ext: "opus", codec: "opus"),
+        Fixture(file: "tone_wav", ext: "wav", codec: "pcm_s16le")
+    ]
 
     func testFixtureMatrixDecodesPTS() throws {
-        for ext in fixtures {
-            let url = try fixtureURL(ext)
+        for fixture in fixtures {
+            let ext = fixture.ext
+            let url = try fixtureURL(fixture.file, ext: ext)
             let source = try OpenedSource.open(url: url)
             let track = try XCTUnwrap(source.info.audioTracks.first, "\(ext): no track")
-            XCTAssertEqual(track.codec, ext)
+            XCTAssertEqual(track.codec, fixture.codec)
             XCTAssertGreaterThan(track.channels, 0)
             XCTAssertGreaterThan(track.sampleRate, 0)
             XCTAssertGreaterThan(source.info.duration, 0)
@@ -33,9 +48,10 @@ final class G3FixtureMatrixTests: XCTestCase {
         }
     }
 
-    func testFLACAndAPESeek() throws {
-        for ext in ["flac", "ape"] {
-            let url = try fixtureURL(ext)
+    func testCommonFormatsSeek() throws {
+        for fixture in fixtures where fixture.ext != "tta" {
+            let ext = fixture.ext
+            let url = try fixtureURL(fixture.file, ext: ext)
             let source = try OpenedSource.open(url: url)
             let decoder = AudioDecoder()
             try decoder.adopt(source)
@@ -49,7 +65,7 @@ final class G3FixtureMatrixTests: XCTestCase {
     }
 
     func testTTASeek() throws {
-        let url = try fixtureURL("tta")
+        let url = try fixtureURL("tone", ext: "tta")
         let source = try OpenedSource.open(url: url)
         let decoder = AudioDecoder()
         try decoder.adopt(source)
@@ -61,10 +77,10 @@ final class G3FixtureMatrixTests: XCTestCase {
         decoder.close()
     }
 
-    private func fixtureURL(_ ext: String) throws -> URL {
+    private func fixtureURL(_ file: String, ext: String) throws -> URL {
         try XCTUnwrap(
-            Bundle.module.url(forResource: "tone", withExtension: ext, subdirectory: "Fixtures"),
-            "missing tone.\(ext)"
+            Bundle.module.url(forResource: file, withExtension: ext, subdirectory: "Fixtures"),
+            "missing \(file).\(ext)"
         )
     }
 }
