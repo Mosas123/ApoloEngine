@@ -1,0 +1,765 @@
+{
+  "schema": 1,
+  "contract": "3.1",
+  "planner": "R4",
+  "cases": [
+    {
+      "name": "albumExact",
+      "input": {
+        "mode": "smooth",
+        "continuity": "album",
+        "route": "pcm",
+        "same_recording": false,
+        "is_upgrade": false,
+        "outgoing": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "channels": 2,
+          "layout": "stereo"
+        },
+        "incoming": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "channels": 2,
+          "layout": "stereo"
+        },
+        "delta_samples": 0,
+        "detector_rejected": false,
+        "next_ready": true,
+        "same_physical_route": true,
+        "frame_aligned": true,
+        "ncc": null,
+        "channel_map_available": true
+      },
+      "expected": {
+        "policy": "albumExact",
+        "fallback_reason": "none",
+        "overlap_samples": 0,
+        "gap_samples": 0,
+        "micro_fade_ms": 0.0,
+        "crossfade_ms": 0.0,
+        "target_sample_rate": 48000,
+        "use_ncc": false,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": false,
+        "reload_required": false
+      },
+      "telemetry": {
+        "policy": "albumExact",
+        "fallback_reason": "none",
+        "outgoing_codec": "flac",
+        "incoming_codec": "flac",
+        "outgoing_rate": 48000,
+        "incoming_rate": 48000,
+        "delta_samples": 0,
+        "c0": 0,
+        "c1": 2,
+        "overlap_samples": 0,
+        "gap_samples": 0,
+        "ncc_confidence": null,
+        "ncc_rho": null,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": false,
+        "reload_required": false
+      }
+    },
+    {
+      "name": "albumEmergency",
+      "input": {
+        "mode": "smooth",
+        "continuity": "album",
+        "route": "pcm",
+        "same_recording": false,
+        "is_upgrade": false,
+        "outgoing": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "channels": 2,
+          "layout": "stereo"
+        },
+        "incoming": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "channels": 2,
+          "layout": "stereo"
+        },
+        "delta_samples": 0,
+        "detector_rejected": true,
+        "next_ready": true,
+        "same_physical_route": true,
+        "frame_aligned": true,
+        "ncc": null,
+        "channel_map_available": true
+      },
+      "expected": {
+        "policy": "emergencyMicrofade",
+        "fallback_reason": "discontinuity",
+        "overlap_samples": 0,
+        "gap_samples": 0,
+        "micro_fade_ms": 8.0,
+        "crossfade_ms": 0.0,
+        "target_sample_rate": 48000,
+        "use_ncc": false,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": true,
+        "reload_required": false
+      },
+      "telemetry": {
+        "policy": "emergencyMicrofade",
+        "fallback_reason": "discontinuity",
+        "outgoing_codec": "flac",
+        "incoming_codec": "flac",
+        "outgoing_rate": 48000,
+        "incoming_rate": 48000,
+        "delta_samples": 0,
+        "c0": 0,
+        "c1": 2,
+        "overlap_samples": 0,
+        "gap_samples": 0,
+        "ncc_confidence": null,
+        "ncc_rho": null,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": true,
+        "reload_required": false
+      }
+    },
+    {
+      "name": "albumNonZero",
+      "input": {
+        "mode": "smooth",
+        "continuity": "album",
+        "route": "pcm",
+        "same_recording": false,
+        "is_upgrade": false,
+        "outgoing": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "channels": 2,
+          "layout": "stereo"
+        },
+        "incoming": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "channels": 2,
+          "layout": "stereo"
+        },
+        "delta_samples": 480,
+        "detector_rejected": false,
+        "next_ready": true,
+        "same_physical_route": true,
+        "frame_aligned": true,
+        "ncc": null,
+        "channel_map_available": true
+      },
+      "expected": {
+        "policy": "emergencyMicrofade",
+        "fallback_reason": "discontinuity",
+        "overlap_samples": 0,
+        "gap_samples": 480,
+        "micro_fade_ms": 8.0,
+        "crossfade_ms": 0.0,
+        "target_sample_rate": 48000,
+        "use_ncc": false,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": true,
+        "reload_required": false
+      },
+      "telemetry": {
+        "policy": "emergencyMicrofade",
+        "fallback_reason": "discontinuity",
+        "outgoing_codec": "flac",
+        "incoming_codec": "flac",
+        "outgoing_rate": 48000,
+        "incoming_rate": 48000,
+        "delta_samples": 480,
+        "c0": 0,
+        "c1": 2,
+        "overlap_samples": 0,
+        "gap_samples": 480,
+        "ncc_confidence": null,
+        "ncc_rho": null,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": true,
+        "reload_required": false
+      }
+    },
+    {
+      "name": "correlatedUpgrade",
+      "input": {
+        "mode": "smooth",
+        "continuity": "album",
+        "route": "pcm",
+        "same_recording": true,
+        "is_upgrade": true,
+        "outgoing": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "channels": 2,
+          "layout": "stereo"
+        },
+        "incoming": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "channels": 2,
+          "layout": "stereo"
+        },
+        "delta_samples": 0,
+        "detector_rejected": false,
+        "next_ready": true,
+        "same_physical_route": true,
+        "frame_aligned": true,
+        "ncc": {
+          "confidence": 0.95,
+          "rho": 0.98,
+          "sign": 1,
+          "tau_samples": 0,
+          "expected_tau_samples": 0,
+          "window_samples": 64
+        },
+        "channel_map_available": true
+      },
+      "expected": {
+        "policy": "correlatedUpgrade",
+        "fallback_reason": "none",
+        "overlap_samples": 0,
+        "gap_samples": 0,
+        "micro_fade_ms": 0.0,
+        "crossfade_ms": 50.0,
+        "target_sample_rate": 48000,
+        "use_ncc": true,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": true,
+        "reload_required": false
+      },
+      "telemetry": {
+        "policy": "correlatedUpgrade",
+        "fallback_reason": "none",
+        "outgoing_codec": "flac",
+        "incoming_codec": "flac",
+        "outgoing_rate": 48000,
+        "incoming_rate": 48000,
+        "delta_samples": 0,
+        "c0": 0,
+        "c1": 2,
+        "overlap_samples": 0,
+        "gap_samples": 0,
+        "ncc_confidence": 0.95,
+        "ncc_rho": 0.98,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": true,
+        "reload_required": false
+      }
+    },
+    {
+      "name": "lowCorrelation",
+      "input": {
+        "mode": "smooth",
+        "continuity": "album",
+        "route": "pcm",
+        "same_recording": true,
+        "is_upgrade": true,
+        "outgoing": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "channels": 2,
+          "layout": "stereo"
+        },
+        "incoming": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "channels": 2,
+          "layout": "stereo"
+        },
+        "delta_samples": 0,
+        "detector_rejected": false,
+        "next_ready": true,
+        "same_physical_route": true,
+        "frame_aligned": true,
+        "ncc": {
+          "confidence": 0.4,
+          "rho": 0.98,
+          "sign": 1,
+          "tau_samples": 0,
+          "expected_tau_samples": 0,
+          "window_samples": 64
+        },
+        "channel_map_available": true
+      },
+      "expected": {
+        "policy": "smartCrossfade",
+        "fallback_reason": "lowCorrelation",
+        "overlap_samples": 0,
+        "gap_samples": 0,
+        "micro_fade_ms": 0.0,
+        "crossfade_ms": 200.0,
+        "target_sample_rate": 48000,
+        "use_ncc": false,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": true,
+        "reload_required": false
+      },
+      "telemetry": {
+        "policy": "smartCrossfade",
+        "fallback_reason": "lowCorrelation",
+        "outgoing_codec": "flac",
+        "incoming_codec": "flac",
+        "outgoing_rate": 48000,
+        "incoming_rate": 48000,
+        "delta_samples": 0,
+        "c0": 0,
+        "c1": 2,
+        "overlap_samples": 0,
+        "gap_samples": 0,
+        "ncc_confidence": 0.4,
+        "ncc_rho": 0.98,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": true,
+        "reload_required": false
+      }
+    },
+    {
+      "name": "bitPerfectSwitch",
+      "input": {
+        "mode": "bitPerfect",
+        "continuity": "album",
+        "route": "pcm",
+        "same_recording": false,
+        "is_upgrade": false,
+        "outgoing": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "channels": 2,
+          "layout": "stereo"
+        },
+        "incoming": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "channels": 2,
+          "layout": "stereo"
+        },
+        "delta_samples": 0,
+        "detector_rejected": false,
+        "next_ready": true,
+        "same_physical_route": true,
+        "frame_aligned": true,
+        "ncc": null,
+        "channel_map_available": true
+      },
+      "expected": {
+        "policy": "bitPerfectSwitch",
+        "fallback_reason": "none",
+        "overlap_samples": 0,
+        "gap_samples": 0,
+        "micro_fade_ms": 0.0,
+        "crossfade_ms": 0.0,
+        "target_sample_rate": 48000,
+        "use_ncc": false,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": false,
+        "reload_required": false
+      },
+      "telemetry": {
+        "policy": "bitPerfectSwitch",
+        "fallback_reason": "none",
+        "outgoing_codec": "flac",
+        "incoming_codec": "flac",
+        "outgoing_rate": 48000,
+        "incoming_rate": 48000,
+        "delta_samples": 0,
+        "c0": 0,
+        "c1": 2,
+        "overlap_samples": 0,
+        "gap_samples": 0,
+        "ncc_confidence": null,
+        "ncc_rho": null,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": false,
+        "reload_required": false
+      }
+    },
+    {
+      "name": "bitPerfectRateSwitch",
+      "input": {
+        "mode": "bitPerfect",
+        "continuity": "album",
+        "route": "pcm",
+        "same_recording": false,
+        "is_upgrade": false,
+        "outgoing": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "channels": 2,
+          "layout": "stereo"
+        },
+        "incoming": {
+          "codec": "m4a",
+          "sample_rate": 44100,
+          "channels": 2,
+          "layout": "stereo"
+        },
+        "delta_samples": 0,
+        "detector_rejected": false,
+        "next_ready": true,
+        "same_physical_route": true,
+        "frame_aligned": true,
+        "ncc": null,
+        "channel_map_available": true
+      },
+      "expected": {
+        "policy": "fallbackReload",
+        "fallback_reason": "sampleRateSwitch",
+        "overlap_samples": 0,
+        "gap_samples": 0,
+        "micro_fade_ms": 0.0,
+        "crossfade_ms": 0.0,
+        "target_sample_rate": 0,
+        "use_ncc": false,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": false,
+        "reload_required": true
+      },
+      "telemetry": {
+        "policy": "fallbackReload",
+        "fallback_reason": "sampleRateSwitch",
+        "outgoing_codec": "flac",
+        "incoming_codec": "m4a",
+        "outgoing_rate": 48000,
+        "incoming_rate": 44100,
+        "delta_samples": 0,
+        "c0": 0,
+        "c1": 2,
+        "overlap_samples": 0,
+        "gap_samples": 0,
+        "ncc_confidence": null,
+        "ncc_rho": null,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": false,
+        "reload_required": true
+      }
+    },
+    {
+      "name": "atmosFrameSwitch",
+      "input": {
+        "mode": "smooth",
+        "continuity": "album",
+        "route": "passthrough",
+        "same_recording": false,
+        "is_upgrade": false,
+        "outgoing": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "channels": 2,
+          "layout": "stereo"
+        },
+        "incoming": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "channels": 2,
+          "layout": "stereo"
+        },
+        "delta_samples": 0,
+        "detector_rejected": false,
+        "next_ready": true,
+        "same_physical_route": true,
+        "frame_aligned": true,
+        "ncc": null,
+        "channel_map_available": true
+      },
+      "expected": {
+        "policy": "atmosFrameSwitch",
+        "fallback_reason": "none",
+        "overlap_samples": 0,
+        "gap_samples": 0,
+        "micro_fade_ms": 0.0,
+        "crossfade_ms": 0.0,
+        "target_sample_rate": 48000,
+        "use_ncc": false,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": false,
+        "reload_required": false
+      },
+      "telemetry": {
+        "policy": "atmosFrameSwitch",
+        "fallback_reason": "none",
+        "outgoing_codec": "flac",
+        "incoming_codec": "flac",
+        "outgoing_rate": 48000,
+        "incoming_rate": 48000,
+        "delta_samples": 0,
+        "c0": 0,
+        "c1": 2,
+        "overlap_samples": 0,
+        "gap_samples": 0,
+        "ncc_confidence": null,
+        "ncc_rho": null,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": false,
+        "reload_required": false
+      }
+    },
+    {
+      "name": "atmosFallback",
+      "input": {
+        "mode": "smooth",
+        "continuity": "album",
+        "route": "passthrough",
+        "same_recording": false,
+        "is_upgrade": false,
+        "outgoing": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "channels": 2,
+          "layout": "stereo"
+        },
+        "incoming": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "channels": 2,
+          "layout": "stereo"
+        },
+        "delta_samples": 0,
+        "detector_rejected": false,
+        "next_ready": true,
+        "same_physical_route": true,
+        "frame_aligned": false,
+        "ncc": null,
+        "channel_map_available": true
+      },
+      "expected": {
+        "policy": "fallbackReload",
+        "fallback_reason": "atmosPassthrough",
+        "overlap_samples": 0,
+        "gap_samples": 0,
+        "micro_fade_ms": 0.0,
+        "crossfade_ms": 0.0,
+        "target_sample_rate": 0,
+        "use_ncc": false,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": false,
+        "reload_required": true
+      },
+      "telemetry": {
+        "policy": "fallbackReload",
+        "fallback_reason": "atmosPassthrough",
+        "outgoing_codec": "flac",
+        "incoming_codec": "flac",
+        "outgoing_rate": 48000,
+        "incoming_rate": 48000,
+        "delta_samples": 0,
+        "c0": 0,
+        "c1": 2,
+        "overlap_samples": 0,
+        "gap_samples": 0,
+        "ncc_confidence": null,
+        "ncc_rho": null,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": false,
+        "reload_required": true
+      }
+    },
+    {
+      "name": "nextNotReady",
+      "input": {
+        "mode": "smooth",
+        "continuity": "album",
+        "route": "pcm",
+        "same_recording": false,
+        "is_upgrade": false,
+        "outgoing": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "channels": 2,
+          "layout": "stereo"
+        },
+        "incoming": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "channels": 2,
+          "layout": "stereo"
+        },
+        "delta_samples": 0,
+        "detector_rejected": false,
+        "next_ready": false,
+        "same_physical_route": true,
+        "frame_aligned": true,
+        "ncc": null,
+        "channel_map_available": true
+      },
+      "expected": {
+        "policy": "fallbackReload",
+        "fallback_reason": "nextNotReady",
+        "overlap_samples": 0,
+        "gap_samples": 0,
+        "micro_fade_ms": 0.0,
+        "crossfade_ms": 0.0,
+        "target_sample_rate": 0,
+        "use_ncc": false,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": false,
+        "reload_required": true
+      },
+      "telemetry": {
+        "policy": "fallbackReload",
+        "fallback_reason": "nextNotReady",
+        "outgoing_codec": "flac",
+        "incoming_codec": "flac",
+        "outgoing_rate": 48000,
+        "incoming_rate": 48000,
+        "delta_samples": 0,
+        "c0": 0,
+        "c1": 2,
+        "overlap_samples": 0,
+        "gap_samples": 0,
+        "ncc_confidence": null,
+        "ncc_rho": null,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": false,
+        "reload_required": true
+      }
+    },
+    {
+      "name": "standardSmart",
+      "input": {
+        "mode": "smooth",
+        "continuity": "standard",
+        "route": "pcm",
+        "same_recording": false,
+        "is_upgrade": false,
+        "outgoing": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "channels": 2,
+          "layout": "stereo"
+        },
+        "incoming": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "channels": 2,
+          "layout": "stereo"
+        },
+        "delta_samples": 480,
+        "detector_rejected": false,
+        "next_ready": true,
+        "same_physical_route": true,
+        "frame_aligned": true,
+        "ncc": null,
+        "channel_map_available": true
+      },
+      "expected": {
+        "policy": "smartCrossfade",
+        "fallback_reason": "none",
+        "overlap_samples": 0,
+        "gap_samples": 480,
+        "micro_fade_ms": 0.0,
+        "crossfade_ms": 200.0,
+        "target_sample_rate": 48000,
+        "use_ncc": false,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": true,
+        "reload_required": false
+      },
+      "telemetry": {
+        "policy": "smartCrossfade",
+        "fallback_reason": "none",
+        "outgoing_codec": "flac",
+        "incoming_codec": "flac",
+        "outgoing_rate": 48000,
+        "incoming_rate": 48000,
+        "delta_samples": 480,
+        "c0": 0,
+        "c1": 2,
+        "overlap_samples": 0,
+        "gap_samples": 480,
+        "ncc_confidence": null,
+        "ncc_rho": null,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": true,
+        "reload_required": false
+      }
+    },
+    {
+      "name": "channelLayoutFallback",
+      "input": {
+        "mode": "smooth",
+        "continuity": "album",
+        "route": "pcm",
+        "same_recording": false,
+        "is_upgrade": false,
+        "outgoing": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "channels": 2,
+          "layout": "stereo"
+        },
+        "incoming": {
+          "codec": "flac",
+          "sample_rate": 48000,
+          "channels": 6,
+          "layout": "5.1"
+        },
+        "delta_samples": 0,
+        "detector_rejected": false,
+        "next_ready": true,
+        "same_physical_route": true,
+        "frame_aligned": true,
+        "ncc": null,
+        "channel_map_available": false
+      },
+      "expected": {
+        "policy": "fallbackReload",
+        "fallback_reason": "channelLayout",
+        "overlap_samples": 0,
+        "gap_samples": 0,
+        "micro_fade_ms": 0.0,
+        "crossfade_ms": 0.0,
+        "target_sample_rate": 0,
+        "use_ncc": false,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": false,
+        "reload_required": true
+      },
+      "telemetry": {
+        "policy": "fallbackReload",
+        "fallback_reason": "channelLayout",
+        "outgoing_codec": "flac",
+        "incoming_codec": "flac",
+        "outgoing_rate": 48000,
+        "incoming_rate": 48000,
+        "delta_samples": 0,
+        "c0": 0,
+        "c1": 6,
+        "overlap_samples": 0,
+        "gap_samples": 0,
+        "ncc_confidence": null,
+        "ncc_rho": null,
+        "ncc_sign": 1,
+        "ncc_tau_samples": 0,
+        "true_peak_required": false,
+        "reload_required": true
+      }
+    }
+  ]
+}

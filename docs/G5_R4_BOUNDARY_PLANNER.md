@@ -21,8 +21,13 @@ Status: draft reference; no renderer integration, no production edit, no CI.
 Current result:
 `G5 R4 boundary planner reference: PASS (12 cases)`
 
+## Added in this draft
+- Swift mirror: `Tests/ReferenceModels/G5BoundaryPlannerReference.swift`.
+- Golden vectors: `Tests/ReferenceVectors/gapless_boundary_plan_v1.json` (12 cases, policy + plan + telemetry).
+- Runner: `Tests/ReferenceModels/g5_boundary_plan_vector_runner.py`.
+  Current result: `G5 R4 golden plan vectors: PASS (12 cases)`.
+
 ## Open R4 items
-- Port the same table to Swift reference for parity with `G5GaplessReference`.
-- Add golden JSON cases (policy + plan + telemetry) for later R1-style parity.
+- Execute the Swift mirror for parity; it is authored but not compiled (CI is not authorized before R6).
 - Decide whether `albumExact` may accept a signed overlap when the detector passes; current reference only accepts `delta == 0`.
 - True-peak limiter parameters stay in R5; R4 only marks `truePeakRequired`.
