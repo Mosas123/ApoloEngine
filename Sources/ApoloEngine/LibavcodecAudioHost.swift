@@ -2287,6 +2287,13 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         queue.async { [weak self] in self?.finiteCommitObserver = observer }
     }
 
+    /// True when a successor has been reserved on the decoder queue. The
+    /// decoder queue owns `nextTrack`; read it synchronously so the engine can
+    /// decide whether an EOF can advance without an app-level reload.
+    var hasPreparedNext: Bool {
+        queue.sync { nextTrack != nil }
+    }
+
     func enqueueNext(_ track: ApoloTrack) {
         guard let lifetime = submittedSnapshot(), let reservation = lifetime.reserve() else { return }
         queue.async { [weak self] in
