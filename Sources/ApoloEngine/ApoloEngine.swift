@@ -70,6 +70,9 @@ public final class ApoloEngine {
     private var livePlayingSince: Date?
     private var liveShouldPlay = true
 
+    /// App-level callback when the host advances to the next queued track.
+    public var onTrackChange: ((ApoloTrack) -> Void)?
+
     private var queue = PlayQueue()
     private var upcomingGeneration: UInt64 = 0
 
@@ -842,6 +845,7 @@ public final class ApoloEngine {
     private func advanceFromQueue() {
         guard let next = queue.advance() else { return }
         applyAdvanced(next)
+        onTrackChange?(next)
     }
 
     private func advance(to track: ApoloTrack) {
@@ -849,6 +853,7 @@ public final class ApoloEngine {
             queue.start(track)
         }
         applyAdvanced(track)
+        onTrackChange?(track)
     }
 
     private func applyAdvanced(_ track: ApoloTrack) {
