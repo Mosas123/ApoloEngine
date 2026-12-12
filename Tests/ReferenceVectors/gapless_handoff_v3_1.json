@@ -202,6 +202,88 @@
       "tolerance": 1e-12
     }
   ],
+  "g4InvalidationVectors": [
+    {
+      "name": "clear-queue",
+      "invalidatesPreparedSuccessor": true,
+      "invalidatesBoundaryPlan": true,
+      "preservesPreparedSuccessor": false,
+      "changedGuards": ["engineUpcomingGeneration", "avUpcomingGeneration", "libavNextTrackGeneration"],
+      "rejectionMechanisms": ["queueCleared", "pendingTokenCleared", "lateGenerationRejected"]
+    },
+    {
+      "name": "stop",
+      "invalidatesPreparedSuccessor": true,
+      "invalidatesBoundaryPlan": true,
+      "preservesPreparedSuccessor": false,
+      "changedGuards": ["engineLoadEpoch", "avLoadGeneration", "libavNextTrackGeneration", "libavLifetime"],
+      "rejectionMechanisms": ["queueCleared", "hostsStopped", "publicationStampCleared"]
+    },
+    {
+      "name": "new-manual-load-different-identity",
+      "invalidatesPreparedSuccessor": true,
+      "invalidatesBoundaryPlan": true,
+      "preservesPreparedSuccessor": false,
+      "changedGuards": ["engineLoadEpoch", "selectedHostGeneration", "routeReservation"],
+      "rejectionMechanisms": ["oldEpochRejected", "oppositeHostStopped"]
+    },
+    {
+      "name": "output-route-replacement",
+      "invalidatesPreparedSuccessor": true,
+      "invalidatesBoundaryPlan": true,
+      "preservesPreparedSuccessor": false,
+      "changedGuards": ["routeReservation", "selectedHostGeneration", "oppositeHostGeneration"],
+      "rejectionMechanisms": ["routeMismatchRejected", "oppositeHostStopped"]
+    },
+    {
+      "name": "seek-same-current-item",
+      "invalidatesPreparedSuccessor": false,
+      "invalidatesBoundaryPlan": true,
+      "preservesPreparedSuccessor": true,
+      "changedGuards": ["boundaryPlanGeneration"],
+      "rejectionMechanisms": ["oldBoundaryPlanRejected"]
+    },
+    {
+      "name": "same-identity-metadata-replacement",
+      "invalidatesPreparedSuccessor": false,
+      "invalidatesBoundaryPlan": false,
+      "preservesPreparedSuccessor": true,
+      "changedGuards": [],
+      "rejectionMechanisms": []
+    },
+    {
+      "name": "pause-resume",
+      "invalidatesPreparedSuccessor": false,
+      "invalidatesBoundaryPlan": false,
+      "preservesPreparedSuccessor": true,
+      "changedGuards": [],
+      "rejectionMechanisms": []
+    },
+    {
+      "name": "late-engine-probe-after-epoch-change",
+      "invalidatesPreparedSuccessor": true,
+      "invalidatesBoundaryPlan": true,
+      "preservesPreparedSuccessor": false,
+      "changedGuards": ["engineLoadEpoch"],
+      "rejectionMechanisms": ["reservationEpochMismatch"]
+    },
+    {
+      "name": "late-av-preparation-after-clear",
+      "invalidatesPreparedSuccessor": true,
+      "invalidatesBoundaryPlan": true,
+      "preservesPreparedSuccessor": false,
+      "changedGuards": ["avUpcomingGeneration"],
+      "rejectionMechanisms": ["reservationGenerationMismatch"]
+    },
+    {
+      "name": "late-libav-preload-after-clear",
+      "invalidatesPreparedSuccessor": true,
+      "invalidatesBoundaryPlan": true,
+      "preservesPreparedSuccessor": false,
+      "changedGuards": ["libavNextTrackGeneration", "libavLifetime"],
+      "rejectionMechanisms": ["generationMismatch", "lifetimeMismatch", "tokenDiscarded", "decoderClosed"]
+    }
+  ],
   "validLifecycleTransitions": [
     ["idle", "preparing"],
     ["preparing", "ready"],
