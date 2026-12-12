@@ -1,0 +1,172 @@
+import Foundation
+
+/// R6.0 scaffold. Fixed-width boundary telemetry: no strings, no heap use
+/// after the ring is created. It is not wired to the renderer yet.
+public struct BoundaryRecord: Sendable, Equatable {
+    public var schema: UInt16 = 2
+    public var epoch: UInt64
+    public var queueEntryID: UInt64
+    public var outgoingID: UInt64
+    public var incomingID: UInt64
+    public var outgoingEndSample: Int64
+    public var incomingStartSample: Int64
+    public var gapSamples: Int64
+    public var overlapSamples: Int64
+    public var policy: BoundaryPolicy
+    public var fallback: BoundaryFallback
+    public var outgoingRate: UInt32
+    public var incomingRate: UInt32
+    public var outgoingChannels: UInt8
+    public var incomingChannels: UInt8
+    public var nccConfidence: Float
+    public var nccRho: Float
+    public var nccSign: Int8
+    public var nccTauSamples: Int32
+    public var gainReductionDB: Float
+    public var truePeakBeforeDB: Float
+    public var truePeakAfterDB: Float
+    public var flags: BoundaryFlags
+
+    public init(
+        epoch: UInt64,
+        queueEntryID: UInt64,
+        outgoingID: UInt64,
+        incomingID: UInt64,
+        outgoingEndSample: Int64,
+        incomingStartSample: Int64,
+        policy: BoundaryPolicy,
+        fallback: BoundaryFallback,
+        outgoingRate: UInt32 = 0,
+        incomingRate: UInt32 = 0,
+        outgoingChannels: UInt8 = 0,
+        incomingChannels: UInt8 = 0,
+        nccConfidence: Float = 0,
+        nccRho: Float = 0,
+        nccSign: Int8 = 1,
+        nccTauSamples: Int32 = 0,
+        gainReductionDB: Float = 0,
+        truePeakBeforeDB: Float = 0,
+        truePeakAfterDB: Float = 0,
+        flags: BoundaryFlags = []
+    ) {
+        self.epoch = epoch
+        self.queueEntryID = queueEntryID
+        self.outgoingID = outgoingID
+        self.incomingID = incomingID
+        self.outgoingEndSample = outgoingEndSample
+        self.incomingStartSample = incomingStartSample
+        self.gapSamples = incomingStartSample - outgoingEndSample
+        self.overlapSamples = max(outgoingEndSample - incomingStartSample, 0)
+        self.policy = policy
+        self.fallback = fallback
+        self.outgoingRate = outgoingRate
+        self.incomingRate = incomingRate
+        self.outgoingChannels = outgoingChannels
+        self.incomingChannels = incomingChannels
+        self.nccConfidence = nccConfidence
+        self.nccRho = nccRho
+        self.nccSign = nccSign
+        self.nccTauSamples = nccTauSamples
+        self.gainReductionDB = gainReductionDB
+        self.truePeakBeforeDB = truePeakBeforeDB
+        self.truePeakAfterDB = truePeakAfterDB
+        self.flags = flags
+    }
+}
+
+public enum BoundaryPolicy: UInt8, Sendable {
+    case albumExact = 0
+    case emergencyMicrofade = 1
+    case smartCrossfade = 2
+    case correlatedUpgrade = 3
+    case bitPerfectSwitch = 4
+    case atmosFrameSwitch = 5
+    case fallbackReload = 6
+}
+
+public enum BoundaryFallback: UInt8, Sendable {
+    case none = 0
+    case discontinuity = 1
+    case nextNotReady = 2
+    case sampleRateSwitch = 3
+    case codecSwitch = 4
+    case channelLayout = 5
+    case lowCorrelation = 6
+    case atmosPassthrough = 7
+}
+
+public struct BoundaryFlags: OptionSet, Sendable {
+    public let rawValue: UInt32
+    public init(rawValue: UInt32) { self.rawValue = rawValue }
+
+    public static let reloadRequired = BoundaryFlags(rawValue: 1 << 0)
+    public static let truePeakRequired = BoundaryFlags(rawValue: 1 << 1)
+    public static let preparedNextSurvivedUpgrade = BoundaryFlags(rawValue: 1 << 2)
+    public static let useNCC = BoundaryFlags(rawValue: 1 << 3)
+}
+
+/// R6.0 scaffold: fixed-capacity, single-producer/single-consumer-ready shape.
+/// It is NOT yet thread-safe and must not be used from the audio callback.
+/// R6.1 replaces indices with atomics before any realtime use.
+public struct BoundaryRecordRing: Sendable {
+    private var storage: [BoundaryRecord?]
+    private var head = 0
+    private var tail = 0
+    public private(set) var count = 0
+    public private(set) var dropped: UInt64 = 0
+
+    public init(capacity: Int) {
+        storage = Array(repeating: nil, count: max(1, capacity))
+    }
+
+    public var capacity: Int { storage.count }
+    public var isEmpty: Bool { count == 0 }
+
+    @discardableResult
+    public mutating func tryPush(_ record: BoundaryRecord) -> Bool {
+        guard count < storage.count else {
+            dropped &+= 1
+            return false
+        }
+        storage[tail] = record
+        tail = (tail + 1) % storage.count
+        count += 1
+        return true
+    }
+
+    public mutating func tryPop() -> BoundaryRecord? {
+        guard count > 0 else { return nil }
+        let record = storage[head]
+        storage[head] = nil
+        head = (head + 1) % storage.count
+        count -= 1
+        return record
+    }
+}
+
+public protocol BoundaryRecordSink: Sendable {
+    func record(_ record: BoundaryRecord)
+}
+
+/// Default sink: discards records and preserves G4 behavior.
+public struct InertBoundaryRecordSink: BoundaryRecordSink {
+    public init() {}
+    public func record(_ record: BoundaryRecord) {}
+}
+
+/// R6.0 feature configuration. The default is inert: no production path reads
+/// these values yet.
+public struct GaplessTransitionConfiguration: Sendable, Equatable {
+    public var pcmTransitionEnabled: Bool
+    public var boundaryTelemetryEnabled: Bool
+
+    public init(
+        pcmTransitionEnabled: Bool = false,
+        boundaryTelemetryEnabled: Bool = false
+    ) {
+        self.pcmTransitionEnabled = pcmTransitionEnabled
+        self.boundaryTelemetryEnabled = boundaryTelemetryEnabled
+    }
+
+    public static let inert = GaplessTransitionConfiguration()
+}
