@@ -122,6 +122,8 @@ def assert_close(actual: float, expected: float, tolerance: float, label: str) -
 
 
 def validate_vectors(document: dict) -> int:
+    if document.get("schemaVersion") != 2 or document.get("contractVersion") != "3.1":
+        raise AssertionError("unsupported vector schema or contract version")
     observations = 0
     for vector in document["sampleBoundaryVectors"]:
         actual = sample_boundary(
@@ -244,6 +246,10 @@ def validate_vectors(document: dict) -> int:
         if (source, destination) in VALID_LIFECYCLE_TRANSITIONS:
             raise AssertionError(f"forbidden lifecycle vector accepted: {source}->{destination}")
         observations += 1
+    if observations != document.get("expectedObservationCount"):
+        raise AssertionError(
+            f"expected {document.get('expectedObservationCount')} observations, got {observations}"
+        )
     return observations
 
 
