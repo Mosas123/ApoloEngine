@@ -68,6 +68,7 @@ final class AudioDecoder {
 
     private var runningSamples: Int64 = 0
     private var lastValidPTSTicks: Int64?
+    private var lastEmittedPTSTicks: Int64?
     private var decoderDrained = false
     private var resamplerFlushed = false
     /// Only a discontinuous user seek gets a short 3 ms PCM de-click ramp.
@@ -395,6 +396,7 @@ final class AudioDecoder {
         resamplerFlushed = false
         runningSamples = 0
         lastValidPTSTicks = nil
+        lastEmittedPTSTicks = nil
         seekTargetTicks = target
         readyBuffers.removeAll()
         seekRampFrames = SeekTransientRamp.frameCount(sampleRate: sampleRate)
@@ -429,6 +431,7 @@ final class AudioDecoder {
         seekRampConsumedFrames = 0
         passthroughMode = .decode
         lastValidPTSTicks = nil
+        lastEmittedPTSTicks = nil
         decoderDrained = false
         resamplerFlushed = false
     }
@@ -585,12 +588,14 @@ final class AudioDecoder {
             )
         }
         runningSamples += Int64(converted)
+        let emitted = max(ticks, lastEmittedPTSTicks ?? ticks)
+        lastEmittedPTSTicks = emitted
 
         if let buffer = makeSampleBuffer(
             memory: memory,
             byteCount: Int(converted) * bytesPerFrame,
             samples: Int(converted),
-            startTicks: ticks
+            startTicks: emitted
         ) {
             readyBuffers.append(buffer)
         }
@@ -636,12 +641,14 @@ final class AudioDecoder {
         let continued = lastValidPTSTicks.map { $0 + durationTicks } ?? runningSamples
         let ticks = max(runningSamples, continued)
         runningSamples += Int64(converted)
+        let emitted = max(ticks, lastEmittedPTSTicks ?? ticks)
+        lastEmittedPTSTicks = emitted
 
         if let buffer = makeSampleBuffer(
             memory: memory,
             byteCount: Int(converted) * bytesPerFrame,
             samples: Int(converted),
-            startTicks: ticks
+            startTicks: emitted
         ) {
             readyBuffers.append(buffer)
         }
