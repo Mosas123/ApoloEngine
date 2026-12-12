@@ -36,13 +36,16 @@ final class G3FixtureMatrixTests: XCTestCase {
             try decoder.adopt(source)
             var lastPTS = -Double.infinity
             var samples = 0
+            var ptsValues: [Double] = []
             while let buffer = try decoder.readNextBuffer() {
                 let pts = CMSampleBufferGetPresentationTimeStamp(buffer).seconds
+                ptsValues.append(pts)
                 XCTAssertTrue(pts.isFinite, "\(ext): non-finite PTS")
                 XCTAssertGreaterThanOrEqual(pts, lastPTS - 0.001, "\(ext): PTS backwards")
                 lastPTS = pts
                 samples += CMSampleBufferGetNumSamples(buffer)
             }
+            if ext == "wma" { print("G3_WMA_PTS \(ptsValues)") }
             decoder.close()
             XCTAssertGreaterThan(samples, 0, "\(ext): no samples")
             let seconds = Double(samples) / Double(track.sampleRate)
