@@ -1,0 +1,100 @@
+name: G5 Reference Lab (Manual Only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_commit:
+        description: Exact 40-character HEAD SHA of g5/transition-contract-v31-draft
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: g5-reference-lab-${{ inputs.target_commit }}
+  cancel-in-progress: false
+
+jobs:
+  isolated-reference:
+    name: Isolated Swift reference only
+    runs-on: macos-15
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout fixed G5 branch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: g5/transition-contract-v31-draft
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      - name: Verify exact branch HEAD
+        shell: bash
+        env:
+          EXPECTED_COMMIT: ${{ inputs.target_commit }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${EXPECTED_COMMIT}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "target_commit must be one lowercase 40-character SHA" >&2
+            exit 2
+          fi
+          actual_commit="$(git rev-parse HEAD)"
+          if [[ "${actual_commit}" != "${EXPECTED_COMMIT}" ]]; then
+            echo "G5 HEAD mismatch: expected ${EXPECTED_COMMIT}, got ${actual_commit}" >&2
+            exit 3
+          fi
+
+      - name: Enforce isolated source scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          readonly model="Tests/ReferenceModels/GaplessHandoffReference.swift"
+          readonly harness="Tests/ReferenceModels/GaplessHandoffVectorHarness.swift"
+          readonly runner="Tests/ReferenceModels/GaplessHandoffVectorRunner.swift"
+          readonly script="Tests/ReferenceModels/run_isolated_reference.sh"
+          readonly vectors="Tests/ReferenceVectors/gapless_handoff_v3_1.json"
+          readonly digest="Tests/ReferenceVectors/gapless_handoff_v3_1.sha256"
+          for required in "${model}" "${harness}" "${runner}" "${script}" "${vectors}" "${digest}"; do
+            test -f "${required}"
+          done
+          if grep -nE '^import (ApoloEngine|AVFoundation|CoreMedia|AudioToolbox)|URLSession|AVPlayer|CMSampleBuffer|AudioDecoder' "${model}" "${harness}" "${runner}"; then
+            echo "Forbidden production/media dependency in isolated Swift source" >&2
+            exit 4
+          fi
+          if grep -nE 'swift[[:space:]]+(build|test)|xcodebuild|Package\.swift' "${script}"; then
+            echo "Forbidden package or Xcode build command in isolated runner" >&2
+            exit 5
+          fi
+
+      - name: Verify sealed vector bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd Tests/ReferenceVectors
+          shasum -a 256 -c gapless_handoff_v3_1.sha256
+          actual_sha="$(shasum -a 256 gapless_handoff_v3_1.json | awk '{print $1}')"
+          expected_sha="43307ea015eb67cd2ee9b8ad323f10157b86a9aaef4df98fbda56deef5f7f514"
+          test "${actual_sha}" = "${expected_sha}"
+
+      - name: Record Swift frontend
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun --find swiftc
+          xcrun swiftc --version
+
+      - name: Run isolated reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash Tests/ReferenceModels/run_isolated_reference.sh
+
+      - name: Prove repository remained unchanged
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code
+          test -z "$(git status --porcelain)"
