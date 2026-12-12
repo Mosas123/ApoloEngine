@@ -44,6 +44,11 @@
       "name": "negative-delta-overflow",
       "outgoingEndExclusiveSample": 9223372036854775807,
       "incomingStartSample": -9223372036854775808
+    },
+    {
+      "name": "minimum-delta-has-unrepresentable-overlap",
+      "outgoingEndExclusiveSample": 0,
+      "incomingStartSample": -9223372036854775808
     }
   ],
   "correlationWeightVectors": [
