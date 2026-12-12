@@ -24,7 +24,9 @@ The only valid forward path is:
 
 `idle -> preparing -> ready -> promoted -> consumed`
 
-Terminal alternatives are `cancelled(reason)`, `failed(reason)`, and `expired(reason)`. Terminal states cannot be promoted. A segment may be promoted once. Cleanup is idempotent and the ownership ledger must reach zero.
+`consumed` means that the prepared payload has been transferred out of the prepared-resource ledger into the active host. It does not mean that the promoted track has finished playback. The `promoted` state is the bounded ownership-transfer transaction between successful final validation and installation by the active host.
+
+Terminal alternatives are `cancelled(reason)`, `failed(reason)`, and `expired(reason)`. Terminal states cannot be promoted. A segment may be promoted once. Cleanup is idempotent and the prepared-resource ownership ledger must reach zero on `consumed` or any terminal state. Active-host ownership is accounted separately.
 
 Every segment carries an immutable `queueEntryID`, `epoch`, `generation`, `lifetimeToken`, negotiated destination format, resource byte count, and frozen prepared payload. State is owned by one serialized controller or changed with an equivalent single-writer primitive.
 
