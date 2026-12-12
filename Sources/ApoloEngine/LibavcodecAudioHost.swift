@@ -589,6 +589,19 @@ enum PlaybackLivenessPolicy {
     }
 }
 
+/// B19 terminal guard: an automatic renderer flush at or after the final
+/// scheduled sample is end-of-stream, not a route loss. Repriming there can
+/// fail during an interruption and turn a normal EOF into `.failed`.
+enum RendererFlushPolicy {
+    static let endMargin: TimeInterval = 0.5
+
+    static func shouldReprime(clock: TimeInterval, timelineEnd: TimeInterval, didFinish: Bool) -> Bool {
+        guard !didFinish else { return false }
+        guard timelineEnd.isFinite, timelineEnd > 0, clock.isFinite else { return true }
+        return clock < timelineEnd - endMargin
+    }
+}
+
 final class LibavcodecAudioHost: @unchecked Sendable {
     private let renderer = AVSampleBufferAudioRenderer()
     private let synchronizer = AVSampleBufferRenderSynchronizer()
@@ -668,6 +681,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private var requesting = false
     private var started = false
     private var isLive = false
+    private var didFinish = false
     private var wantsToPlay = false
     private var equalizer = EqualizerSettings.flat
     private var limiterEnabled = true
@@ -769,6 +783,20 @@ final class LibavcodecAudioHost: @unchecked Sendable {
               finiteCancellation?.isCancelled != true,
               publicationSnapshot().stamp?.isCurrent != false,
               !isLive, decoder != nil, started else { return }
+
+        let clock = synchronizer.currentTime().seconds
+        guard RendererFlushPolicy.shouldReprime(
+            clock: clock,
+            timelineEnd: timelineEnd,
+            didFinish: didFinish
+        ) else {
+            diagnostics.emit(
+                "renderer.autoFlush ignoredAtEnd epoch=\(currentPlaybackEpoch) "
+                    + "clock=\(String(format: "%.3f", clock)) "
+                    + "end=\(String(format: "%.3f", timelineEnd))"
+            )
+            return
+        }
 
         let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
         let nowBuiltIn = outputs.isEmpty || outputs.allSatisfy {
@@ -1366,6 +1394,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             } else {
                 self.synchronizer.setRate(0, time: self.synchronizer.currentTime())
             }
+            self.didFinish = true
             self.publish(.finished)
         }
     }
@@ -2358,6 +2387,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         awaitingSuccessorPCM = false
         setPublicationStamp(nil)
         started = false
+        didFinish = false
         wantsToPlay = false
         lastPCMRouteWasExternal = false
         awaitingManualRouteRecovery = false
