@@ -165,6 +165,104 @@ def sine(frequency: float, amplitude: float, seconds: float = 1.0, phase: float 
     ]
 
 
+def channel_map(
+    samples: Sequence[float],
+    from_layout: str,
+    to_layout: str,
+) -> list[float]:
+    """Explicit, bounded layout map. No implicit down/up-mix."""
+    if from_layout == to_layout:
+        return list(samples)
+    if from_layout == "mono" and to_layout == "stereo":
+        gain = 1.0 / math.sqrt(2.0)
+        out = [0.0] * (len(samples) * 2)
+        for index, value in enumerate(samples):
+            out[2 * index] = value * gain
+            out[2 * index + 1] = value * gain
+        return out
+    if from_layout == "stereo" and to_layout == "mono":
+        if len(samples) % 2 != 0:
+            raise ValueError("stereo sample count must be even")
+        return [
+            (samples[index] + samples[index + 1]) * 0.5
+            for index in range(0, len(samples), 2)
+        ]
+    raise ValueError(f"no explicit channel map {from_layout}->{to_layout}")
+
+
+def _block_true_peak(samples: Sequence[float], start: int, end: int) -> float:
+    return true_peak(samples[start:end])
+
+
+def envelope_limiter(
+    samples: Sequence[float],
+    target_db: float = TARGET_TRUE_PEAK_DBTP,
+    attack_ms: float = 5.0,
+    release_ms: float = 50.0,
+    block: int = 64,
+    lookahead_blocks: int = 1,
+) -> tuple[list[float], float]:
+    """True-peak-aware block limiter with attack/release and lookahead.
+
+    Reference-only. It is block-based (not a sample limiter), delays by
+    `lookahead_blocks`, smooths gain with attack/release, then applies a final
+    static trim if the measured true peak still exceeds the target.
+    """
+    if block <= 0:
+        raise ValueError("block must be positive")
+    n = len(samples)
+    if n == 0:
+        return [], 0.0
+    blocks = (n + block - 1) // block
+    desired = [1.0] * blocks
+    target = 10.0 ** (target_db / 20.0)
+    for b in range(blocks):
+        start = b * block
+        end = min(n, start + block)
+        peak = _block_true_peak(samples, start, end)
+        if peak > target:
+            desired[b] = target / peak
+
+    attack = math.exp(-1.0 / max(1.0, attack_ms * SAMPLE_RATE / 1000.0))
+    release = math.exp(-1.0 / max(1.0, release_ms * SAMPLE_RATE / 1000.0))
+    gain_by_sample = [1.0] * n
+    gain = 1.0
+    max_reduction = 0.0
+    for index in range(n):
+        # Look ahead by one block so gain starts before the hot block.
+        look = min(blocks - 1, index // block + lookahead_blocks)
+        target_gain = desired[look]
+        coefficient = attack if target_gain < gain else release
+        gain = coefficient * gain + (1.0 - coefficient) * target_gain
+        gain_by_sample[index] = gain
+        max_reduction = max(max_reduction, 1.0 - gain)
+
+    limited = [samples[i] * gain_by_sample[i] for i in range(n)]
+    final_tp = true_peak_db(limited)
+    if final_tp > target_db + 0.1:
+        limited, trim = safety_gain_to_target(limited, target_db)
+        max_reduction = 1.0 - (1.0 - max_reduction) * (10.0 ** (trim / 20.0))
+    return limited, -_db(1.0 - max_reduction) if max_reduction > 0 else 0.0
+
+
+def process_transition(
+    a: Sequence[float],
+    b: Sequence[float],
+    u: float,
+    rho: float,
+    per_track_gain_a_db: float = 0.0,
+    per_track_gain_b_db: float = 0.0,
+    polarity_b: int = 1,
+) -> tuple[list[float], float]:
+    """Per-track gain -> normalized mix -> true-peak envelope limiter."""
+    gain_a = 10.0 ** (per_track_gain_a_db / 20.0)
+    gain_b = 10.0 ** (per_track_gain_b_db / 20.0)
+    a_scaled = [value * gain_a for value in a]
+    b_scaled = [value * gain_b for value in b]
+    mixed, _ = mix(a_scaled, b_scaled, u, rho, polarity_b=polarity_b)
+    return envelope_limiter(mixed)
+
+
 def _check(name: str, condition: bool, detail: str = "") -> None:
     if not condition:
         raise AssertionError(f"{name}: {detail}")
@@ -236,11 +334,57 @@ def self_test() -> None:
     else:
         raise AssertionError("layout mismatch was not rejected")
 
-    print("G5 R5 normalized mixer + true peak: PASS (8 checks)")
+    # 9. Dynamic envelope limiter.
+    hot_mix, _ = mix([4.0 * x for x in a], [4.0 * x for x in a], 0.5, 1.0)
+    limited_mix, reduction_db = envelope_limiter(hot_mix)
+    _check("envelope reduces", reduction_db > 0.0, f"{reduction_db:.3f}")
+    _check(
+        "envelope target",
+        true_peak_db(limited_mix) <= TARGET_TRUE_PEAK_DBTP + 0.1,
+        f"{true_peak_db(limited_mix):.3f}",
+    )
+
+    # 10. Explicit channel maps only.
+    mono = [0.25, -0.25]
+    stereo = channel_map(mono, "mono", "stereo")
+    _check("mono stereo length", len(stereo) == 4, str(len(stereo)))
+    _check("mono stereo power", abs(stereo[0] ** 2 + stereo[2] ** 2 - 0.0625) < 1e-9)
+    back = channel_map([0.5, 0.5], "stereo", "mono")
+    _check("stereo mono", back == [0.5], str(back))
+    try:
+        channel_map([0.0] * 6, "5.1", "stereo")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("5.1->stereo was not rejected")
+
+    # 11. DSP ordering: per-track gain before mix, limiter after.
+    ordered, ordered_reduction = process_transition(
+        a, a, 0.5, 1.0, per_track_gain_a_db=-6.0, per_track_gain_b_db=0.0
+    )
+    _check("ordered bounded", true_peak_db(ordered) <= TARGET_TRUE_PEAK_DBTP + 0.1)
+    _check("ordered reduction finite", math.isfinite(ordered_reduction))
+
+    # 12. BS.1770/EBU matrix against ffmpeg.
+    max_error = 0.0
+    if subprocess.run(["which", "ffmpeg"], capture_output=True).returncode == 0:
+        with tempfile.TemporaryDirectory() as directory:
+            for frequency in (997.0, 12_000.0, 15_000.0):
+                for amplitude in (0.2, 0.9):
+                    signal = sine(frequency, amplitude, seconds=0.5, phase=0.37)
+                    path = os.path.join(directory, f"{int(frequency)}_{int(amplitude*100)}.wav")
+                    write_wav(path, signal)
+                    external = ffmpeg_true_peak_db(path)
+                    ours = true_peak_db(signal)
+                    max_error = max(max_error, abs(external - ours))
+        _check("bs1770 matrix error", max_error < 0.6, f"{max_error:.3f} dB")
+
+    print("G5 R5 normalized mixer + true peak: PASS (12 checks)")
     print(
         f"G5 R5 metrics: tp997={tp997:.2f} dBTP, "
         f"intersample={sample_peak:.2f}->{true_nyquist:.2f} dBTP, "
-        f"mixTime={elapsed * 1000:.1f} ms, mixAlloc={current / 1024:.1f} KiB"
+        f"mixTime={elapsed * 1000:.1f} ms, mixAlloc={current / 1024:.1f} KiB, "
+        f"limiterReduction={reduction_db:.2f} dB, bs1770MaxError={max_error:.3f} dB"
     )
 
 

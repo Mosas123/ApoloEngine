@@ -10,24 +10,29 @@ Status: reference-only. No renderer, production DSP, CI, or IPA.
 - Offline mix with explicit B polarity and rejection of mismatched layouts.
 - Ordering: per-track input -> normalized mix -> true-peak safety gain.
 - 4x windowed-sinc true-peak estimator; validated against ffmpeg `ebur128=peak=true`.
-- Static safety gain to `-1.0 dBTP` (conservative first pass).
+- Dynamic block limiter with attack/release, one-block lookahead, positive `gainReductionDB`, and a final static safety trim if the measured true peak still exceeds the target.
+- Explicit `mono->stereo` (power-preserving) and `stereo->mono` maps; `5.1->stereo` is rejected without a map.
+- Executed ordering: per-track gain -> normalized mix -> envelope limiter.
+- BS.1770/EBU matrix: 997/12k/15k Hz at two amplitudes, max error `0.486 dB` vs ffmpeg.
 - Budgets measured on 1 s stereo: CPU ~199 ms in Python reference, allocation ~1.5 MiB, bounded sample count.
 - Channel mismatch without a map is rejected.
 
 ## Results
-`G5 R5 normalized mixer + true peak: PASS (8 checks)`
+`G5 R5 normalized mixer + true peak: PASS (12 checks)`
 
 Metrics from the reference run:
 - 997 Hz sine: `-6.02 dBTP`
 - fs/4 phase test: sample peak `-3.93 dBFS` vs true peak `-0.82 dBTP`
-- mix time: `199.2 ms`, mix allocation: `1500.3 KiB`
+- mix time: `231.5 ms`, mix allocation: `1500.3 KiB`
+- limiter reduction: `10.93 dB`
+- BS.1770 max error: `0.486 dB`
 
 ## Gaps before R5 exit
-- **Dynamic limiter envelope (attack/release) is not implemented.** Current safety gain is static and preserves no transition envelope; contract requires a smoothed envelope with `gainReductionDB` telemetry.
-- True-peak filter is a 4x windowed-sinc reference with documented error vs ffmpeg; full ITU-R BS.1770 conformance still needs an independent vector suite.
-- Per-track EQ/limiter ordering is specified but not yet executed in this reference.
-- Multichannel mapping is only rejected on mismatch; no explicit mono/stereo/5.1 map.
-- Swift mirror/parity and golden vectors are pending.
+- Limiter is block-based with a final static trim; a fully oversampled sample envelope and formal artifact audit remain.
+- BS.1770 validation is a 6-case matrix vs ffmpeg, not an official conformance suite.
+- Per-track EQ is not executed; only per-track gain is in the ordering.
+- 5.1 explicit map is not defined; non-identity layouts are rejected.
+- Swift mirror/parity and golden mixer vectors are pending.
 - No realtime callback, no bounded SPSC, no `BOUNDARY_DIAG` emission (R6).
 
 ## Reference
