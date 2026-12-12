@@ -179,6 +179,32 @@ def validate_vectors(document: dict) -> int:
                 raise AssertionError("seek must invalidate only the boundary plan")
         observations += 4
 
+    prepared_owners = {
+        "idle": ("none", 0),
+        "preparing": ("DecoderPreload", 1),
+        "ready": ("PreparedNext", 1),
+        "promoted": ("boundedPromotionTransfer", 1),
+        "consumed": ("activeHost", 0),
+        "cancelled": ("none", 0),
+        "failed": ("none", 0),
+        "expired": ("none", 0),
+    }
+    seen_ownership_states = set()
+    for vector in document["preparedOwnershipVectors"]:
+        state = vector["state"]
+        if state in seen_ownership_states:
+            raise AssertionError(f"duplicate ownership state: {state}")
+        seen_ownership_states.add(state)
+        expected_owner, expected_ledger = prepared_owners[state]
+        if vector["concreteOwner"] != expected_owner:
+            raise AssertionError(f"{state}: unexpected owner")
+        if vector["expectedPreparedLedger"] != expected_ledger:
+            raise AssertionError(f"{state}: unexpected prepared ledger")
+        observations += 3
+    if seen_ownership_states != set(prepared_owners):
+        raise AssertionError("ownership vectors do not cover every lifecycle state")
+    observations += 1
+
     for source, destination in document["validLifecycleTransitions"]:
         if (source, destination) not in VALID_LIFECYCLE_TRANSITIONS:
             raise AssertionError(f"valid lifecycle vector rejected: {source}->{destination}")
