@@ -43,7 +43,7 @@ struct G5DiscontinuityMeasurement: Equatable {
     let rejected: Bool
 }
 
-enum G5PreparedState: String, CaseIterable {
+enum G5PreparedState: String, CaseIterable, Hashable {
     case idle
     case preparing
     case ready
