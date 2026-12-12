@@ -289,6 +289,7 @@ public final class ApoloEngine {
         sourceMIMEType: String? = nil,
         isAtmos: Bool = false,
         streamMode: StreamMode = .onDemand,
+        externalID: String? = nil,
         renewSource: (@Sendable () async throws -> URL)? = nil
     ) async throws {
         let track = ApoloTrack(
@@ -297,7 +298,8 @@ public final class ApoloEngine {
             metadata: metadata,
             sourceMIMEType: sourceMIMEType,
             isAtmos: isAtmos,
-            streamMode: streamMode
+            streamMode: streamMode,
+            externalID: externalID
         )
         cancelLiveReconnect()
         livePlaylistPausedInFlight = false
