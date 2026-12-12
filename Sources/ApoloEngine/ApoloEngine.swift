@@ -289,6 +289,7 @@ public final class ApoloEngine {
         sourceMIMEType: String? = nil,
         isAtmos: Bool = false,
         streamMode: StreamMode = .onDemand,
+        externalID: String? = nil,
         renewSource: (@Sendable () async throws -> URL)? = nil
     ) async throws {
         let track = ApoloTrack(
@@ -297,7 +298,8 @@ public final class ApoloEngine {
             metadata: metadata,
             sourceMIMEType: sourceMIMEType,
             isAtmos: isAtmos,
-            streamMode: streamMode
+            streamMode: streamMode,
+            externalID: externalID
         )
         cancelLiveReconnect()
         livePlaylistPausedInFlight = false
@@ -764,9 +766,49 @@ public final class ApoloEngine {
         libavHost?.clearNext()
     }
 
-    /// Manual skip. Reloads the source through the normal route decision, so a
-    /// codec change between tracks is handled.
+    /// Identity of the current queued track, used by the app to reject stale
+    /// EOF events after the engine has already advanced on its own.
+    public var currentExternalID: String? {
+        queue.current?.externalID
+    }
+
+    /// True when the active route already holds a successor that can advance
+    /// without the app resolving or reloading the source.
+    public var hasPreparedNext: Bool {
+        PreparedGaplessPolicy.hasPreparedNext(
+            route: route,
+            isLive: queue.current?.streamMode == .live,
+            hasUpcoming: !queue.upcoming.isEmpty,
+            avPlayerPrepared: host.hasPreparedNext,
+            libavPrepared: libavHost?.hasPreparedNext == true
+        )
+    }
+
+    /// Identity of the prepared successor, when the app supplied one.
+    public var preparedNextExternalID: String? {
+        hasPreparedNext ? queue.upcoming.first?.externalID : nil
+    }
+
+    /// Advances to the prepared native item. No fallback load: the caller must
+    /// handle `false` with its normal resolve/load path. FFmpeg successors are
+    /// committed at decoder EOF, so manual skips keep the reload path there.
+    @discardableResult
+    public func skipToPreparedNext() -> Bool {
+        guard route == .avPlayer,
+              hasPreparedNext,
+              let next = queue.upcoming.first,
+              host.skipToPreparedNext() else { return false }
+        guard queue.advance() != nil else { return false }
+        applyAdvanced(next)
+        onTrackChange?(next)
+        return true
+    }
+
+    /// Manual skip. Use a prepared native item when possible; otherwise
+    /// reload through the normal route decision, so a codec change between
+    /// tracks is handled.
     public func skipToNext() async throws {
+        if skipToPreparedNext() { return }
         guard let next = queue.advance() else { return }
         cancelLiveReconnect()
         liveRetryAttempts = 0
