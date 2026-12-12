@@ -16,7 +16,9 @@ final class G3FixtureMatrixTests: XCTestCase {
         Fixture(file: "tone_alac", ext: "m4a", codec: "alac"),
         Fixture(file: "tone_aac", ext: "m4a", codec: "aac"),
         Fixture(file: "tone_opus", ext: "opus", codec: "opus"),
-        Fixture(file: "tone_wav", ext: "wav", codec: "pcm_s16le")
+        Fixture(file: "tone_wav", ext: "wav", codec: "pcm_s16le"),
+        Fixture(file: "tone_mp3", ext: "mp3", codec: "mp3"),
+        Fixture(file: "tone_wma", ext: "wma", codec: "wmav2")
     ]
 
     func testFixtureMatrixDecodesPTS() throws {
@@ -59,7 +61,7 @@ final class G3FixtureMatrixTests: XCTestCase {
             try decoder.seek(to: target)
             let first = try XCTUnwrap(try decoder.readNextBuffer(), "\(ext): no buffer after seek")
             let pts = CMSampleBufferGetPresentationTimeStamp(first).seconds
-            XCTAssertEqual(pts, target, accuracy: 1.0, "\(ext): seek PTS")
+            XCTAssertEqual(pts, target, accuracy: 0.5, "\(ext): seek PTS")
             decoder.close()
         }
     }

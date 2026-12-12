@@ -67,6 +67,8 @@ final class AudioDecoder {
     var startOffsetSeconds: Double = 0
 
     private var runningSamples: Int64 = 0
+    private var lastValidPTSTicks: Int64?
+    private var lastEmittedPTSTicks: Int64?
     private var decoderDrained = false
     private var resamplerFlushed = false
     /// Only a discontinuous user seek gets a short 3 ms PCM de-click ramp.
@@ -393,6 +395,8 @@ final class AudioDecoder {
         decoderDrained = false
         resamplerFlushed = false
         runningSamples = 0
+        lastValidPTSTicks = nil
+        lastEmittedPTSTicks = nil
         seekTargetTicks = target
         readyBuffers.removeAll()
         seekRampFrames = SeekTransientRamp.frameCount(sampleRate: sampleRate)
@@ -426,6 +430,8 @@ final class AudioDecoder {
         seekRampFrames = 0
         seekRampConsumedFrames = 0
         passthroughMode = .decode
+        lastValidPTSTicks = nil
+        lastEmittedPTSTicks = nil
         decoderDrained = false
         resamplerFlushed = false
     }
@@ -564,20 +570,32 @@ final class AudioDecoder {
             )
         }
 
-        let ticks = frame.pointee.pts == Int64.min
-            ? runningSamples
-            : av_rescale_q(
+        let ticks: Int64
+        if frame.pointee.pts == Int64.min {
+            let durationTicks = av_rescale_q(
+                Int64(samples),
+                AVRational(num: 1, den: Int32(sampleRate)),
+                timeBase
+            )
+            let continued = lastValidPTSTicks.map { $0 + durationTicks } ?? runningSamples
+            ticks = max(runningSamples, continued)
+        } else {
+            lastValidPTSTicks = frame.pointee.pts
+            ticks = av_rescale_q(
                 frame.pointee.pts,
                 timeBase,
-                AVRational(num: 1, den: sampleRate)
+                AVRational(num: 1, den: Int32(sampleRate))
             )
+        }
         runningSamples += Int64(converted)
+        let emitted = max(ticks, lastEmittedPTSTicks ?? ticks)
+        lastEmittedPTSTicks = emitted
 
         if let buffer = makeSampleBuffer(
             memory: memory,
             byteCount: Int(converted) * bytesPerFrame,
             samples: Int(converted),
-            startTicks: ticks
+            startTicks: emitted
         ) {
             readyBuffers.append(buffer)
         }
@@ -615,14 +633,22 @@ final class AudioDecoder {
 
         processIfNeeded(memory, frames: Int(converted))
 
-        let ticks = runningSamples
+        let durationTicks = av_rescale_q(
+            Int64(converted),
+            AVRational(num: 1, den: Int32(sampleRate)),
+            timeBase
+        )
+        let continued = lastValidPTSTicks.map { $0 + durationTicks } ?? runningSamples
+        let ticks = max(runningSamples, continued)
         runningSamples += Int64(converted)
+        let emitted = max(ticks, lastEmittedPTSTicks ?? ticks)
+        lastEmittedPTSTicks = emitted
 
         if let buffer = makeSampleBuffer(
             memory: memory,
             byteCount: Int(converted) * bytesPerFrame,
             samples: Int(converted),
-            startTicks: ticks
+            startTicks: emitted
         ) {
             readyBuffers.append(buffer)
         }
