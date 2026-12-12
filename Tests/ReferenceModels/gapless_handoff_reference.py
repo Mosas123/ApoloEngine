@@ -152,6 +152,33 @@ def validate_vectors(document: dict) -> int:
             raise AssertionError(f"{vector['name']}:rejected")
         observations += 1
 
+    successor_guards = {
+        "engineLoadEpoch",
+        "engineUpcomingGeneration",
+        "avLoadGeneration",
+        "avUpcomingGeneration",
+        "libavNextTrackGeneration",
+        "libavLifetime",
+        "selectedHostGeneration",
+        "oppositeHostGeneration",
+        "routeReservation",
+    }
+    for vector in document["g4InvalidationVectors"]:
+        invalidates = vector["invalidatesPreparedSuccessor"]
+        preserves = vector["preservesPreparedSuccessor"]
+        changed = set(vector["changedGuards"])
+        mechanisms = set(vector["rejectionMechanisms"])
+        if invalidates == preserves:
+            raise AssertionError(f"{vector['name']}: contradictory successor result")
+        if invalidates and not (changed & successor_guards or mechanisms):
+            raise AssertionError(f"{vector['name']}: invalidation has no guard")
+        if preserves and changed & successor_guards:
+            raise AssertionError(f"{vector['name']}: preservation changes successor guard")
+        if vector["name"] == "seek-same-current-item":
+            if not vector["invalidatesBoundaryPlan"] or not preserves:
+                raise AssertionError("seek must invalidate only the boundary plan")
+        observations += 4
+
     for source, destination in document["validLifecycleTransitions"]:
         if (source, destination) not in VALID_LIFECYCLE_TRANSITIONS:
             raise AssertionError(f"valid lifecycle vector rejected: {source}->{destination}")
