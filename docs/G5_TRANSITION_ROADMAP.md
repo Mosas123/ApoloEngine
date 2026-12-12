@@ -27,14 +27,17 @@ Exit: all vectors exact within declared floating-point tolerance. Still no rende
 
 Exit: exhaustive state-transition table reviewed and deterministic.
 
-## R3 — G4 prepared payload
+## R3 — Characterize and reuse the completed G4 payload
 
-- Prepare a frozen PCM prefix or validated encoded-frame payload outside the audio queue.
-- Add byte budgeting and active-track priority/preemption.
-- Preserve prepared successor across High-to-Lossless current-track upgrades.
-- Add non-real-time preparation diagnostics.
+Canonical completed baseline: `g4/gapless-preload-draft@c5dd088af873360940cd688786742384c463a652`.
 
-Exit: synthetic hostile-network tests show no active-track regression and no stale promotion.
+- Do not rewrite or repeat G4 preload, epoch, ownership, cancellation, or successor-preparation work.
+- First add characterization/reference tests around the behavior already present at the canonical commit.
+- Reuse its prepared payload and existing diagnostics as the input to G5.
+- Change G4 code only when a deterministic test proves a specific contract delta; record that delta and preserve every established regression.
+- Confirm, rather than reimplement, byte budgeting, active-track priority, and successor survival across High-to-Lossless upgrades.
+
+Exit: the existing G4 behavior is mapped to the v3.1 contract, with no duplicate implementation and no regression of the canonical baseline.
 
 ## R4 — Offline G5 boundary planner
 
