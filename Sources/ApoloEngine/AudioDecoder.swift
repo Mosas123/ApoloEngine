@@ -628,7 +628,13 @@ final class AudioDecoder {
 
         processIfNeeded(memory, frames: Int(converted))
 
-        let ticks = runningSamples
+        let durationTicks = av_rescale_q(
+            Int64(converted),
+            AVRational(num: 1, den: Int32(sampleRate)),
+            timeBase
+        )
+        let continued = lastValidPTSTicks.map { $0 + durationTicks } ?? runningSamples
+        let ticks = max(runningSamples, continued)
         runningSamples += Int64(converted)
 
         if let buffer = makeSampleBuffer(
