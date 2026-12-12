@@ -28,7 +28,7 @@ Terminal alternatives are `cancelled(reason)`, `failed(reason)`, and `expired(re
 
 Every segment carries an immutable `queueEntryID`, `epoch`, `generation`, `lifetimeToken`, negotiated destination format, resource byte count, and frozen prepared payload. State is owned by one serialized controller or changed with an equivalent single-writer primitive.
 
-Immediately before promotion, G5 must revalidate identity, epoch, generation, lifetime, route, and destination format. Stop, Replace, Clear Queue, discontinuous seek, or output-route replacement invalidates affected segments. A late callback from an invalid generation cannot publish PCM or UI state.
+Immediately before promotion, G5 must revalidate identity, epoch, generation, lifetime, route, and destination format. Stop, replacement with a different identity, Clear Queue, or output-route replacement invalidates affected prepared successors. A discontinuous seek within the same current item invalidates the boundary plan and any current-track alignment, but preserves a ready successor when queue identity, successor identity, route, lifetime, and destination format remain valid. Metadata/gain replacement for the same identity also preserves the successor. A late callback from an invalid generation cannot publish PCM or UI state.
 
 An upgrade of the current track must not invalidate a ready successor. This invariant is reported as `preparedNextSurvivedUpgrade`.
 
