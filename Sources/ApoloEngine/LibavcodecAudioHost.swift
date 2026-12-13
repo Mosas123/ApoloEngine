@@ -632,6 +632,19 @@ enum RendererFlushPolicy {
         guard timelineEnd.isFinite, timelineEnd > 0, clock.isFinite else { return true }
         return clock < timelineEnd - endMargin
     }
+
+    /// A flush at/after the final scheduled sample is end-of-stream. The host
+    /// must publish `.finished` instead of leaving the clock running with no
+    /// PCM, which makes the UI timer run past the track duration.
+    static func shouldFinishAtEnd(
+        clock: TimeInterval,
+        timelineEnd: TimeInterval,
+        didFinish: Bool
+    ) -> Bool {
+        guard !didFinish else { return false }
+        guard timelineEnd.isFinite, timelineEnd > 0, clock.isFinite else { return false }
+        return clock >= timelineEnd - endMargin
+    }
 }
 
 final class LibavcodecAudioHost: @unchecked Sendable {
@@ -833,11 +846,29 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             timelineEnd: timelineEnd,
             didFinish: didFinish
         ) else {
-            diagnostics.emit(
-                "renderer.autoFlush ignoredAtEnd epoch=\(currentPlaybackEpoch) "
-                    + "clock=\(String(format: "%.3f", clock)) "
-                    + "end=\(String(format: "%.3f", timelineEnd))"
-            )
+            if nextTrack != nil {
+                diagnostics.emit(
+                    "renderer.autoFlushFinishDeferred epoch=\(currentPlaybackEpoch) "
+                        + "reason=successorPending"
+                )
+            } else if RendererFlushPolicy.shouldFinishAtEnd(
+                clock: clock,
+                timelineEnd: timelineEnd,
+                didFinish: didFinish
+            ) {
+                diagnostics.emit(
+                    "renderer.autoFlushFinishScheduled epoch=\(currentPlaybackEpoch) "
+                        + "clock=\(String(format: "%.3f", clock)) "
+                        + "end=\(String(format: "%.3f", timelineEnd))"
+                )
+                finishFiniteAtEnd(reason: "autoFlush")
+            } else {
+                diagnostics.emit(
+                    "renderer.autoFlush ignoredAtEnd epoch=\(currentPlaybackEpoch) "
+                        + "clock=\(String(format: "%.3f", clock)) "
+                        + "end=\(String(format: "%.3f", timelineEnd))"
+                )
+            }
             return
         }
 
@@ -1393,11 +1424,14 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 + "remaining=\(String(format: "%.3f", max(0, timelineEnd - synchronizer.currentTime().seconds))) "
                 + "wantsPlay=\(wantsToPlay)"
         )
+        finishFiniteAtEnd(reason: "decoderEOF")
+    }
+
+    /// Publishes `.finished` after the queued tail has had time to play.
+    /// Used by decoder EOF and by an automatic flush at the final boundary.
+    private func finishFiniteAtEnd(reason: String) {
         requesting = false
         renderer.stopRequestingMediaData()
-        // The renderer still holds enqueued audio. Do not stop the clock now
-        // or the tail of every track is cut. Finish once the last queued
-        // buffer should have played.
         let remaining = max(
             0,
             timelineEnd - synchronizer.currentTime().seconds
@@ -1408,7 +1442,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         let epochAtEOF = currentPlaybackEpoch
         diagnostics.emit(
             "renderer.finishScheduled epoch=\(currentPlaybackEpoch) "
-                + "remaining=\(String(format: "%.3f", remaining)) token=\(token)"
+                + "remaining=\(String(format: "%.3f", remaining)) "
+                + "token=\(token) reason=\(reason)"
         )
         queue.asyncAfter(deadline: .now() + remaining + 0.3) { [weak self] in
             guard let self, self.finishToken == token,
@@ -1420,7 +1455,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                     + "clock=\(String(format: "%.3f", self.synchronizer.currentTime().seconds)) "
                     + "timelineEnd=\(String(format: "%.3f", self.timelineEnd)) "
                     + "ahead=\(String(format: "%.3f", max(0, self.timelineEnd - self.synchronizer.currentTime().seconds))) "
-                    + "wantsPlay=\(self.wantsToPlay)"
+                    + "wantsPlay=\(self.wantsToPlay) reason=\(reason)"
             )
             if let finiteAtEOF {
                 let clock = self.synchronizer.currentTime()
