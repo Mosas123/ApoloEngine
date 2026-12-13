@@ -44,6 +44,8 @@ public final class ApoloEngine {
     private let nowPlaying = NowPlayingController()
     private let managesSystemMediaControls: Bool
     private let requiresFFmpeg: Bool
+    public let gaplessConfiguration: GaplessTransitionConfiguration
+    public let boundaryRecordSink: BoundaryRecordSink
     private var libavHost: LibavcodecAudioHost?
     private var route: AudioRoute = .avPlayer
     private var metadata: NowPlayingMetadata?
@@ -92,10 +94,14 @@ public final class ApoloEngine {
         managesAudioSession: Bool = true,
         requiresFFmpeg: Bool = false,
         prefetchRemoteRanges: Bool = false,
-        expandedRemotePrefetch: Bool = false
+        expandedRemotePrefetch: Bool = false,
+        gaplessConfiguration: GaplessTransitionConfiguration = .inert,
+        boundaryRecordSink: BoundaryRecordSink = InertBoundaryRecordSink()
     ) {
         self.managesSystemMediaControls = managesSystemMediaControls
         self.requiresFFmpeg = requiresFFmpeg
+        self.gaplessConfiguration = gaplessConfiguration
+        self.boundaryRecordSink = boundaryRecordSink
         finitePrefetchEnabled = prefetchRemoteRanges
         let useExpandedPrefetch = prefetchRemoteRanges && expandedRemotePrefetch
         self.expandedRemotePrefetch = useExpandedPrefetch
@@ -214,7 +220,9 @@ public final class ApoloEngine {
                     self.advance(to: track)
                 }
             },
-            diagnostics: diagnosticEvents
+            diagnostics: diagnosticEvents,
+            gaplessConfiguration: gaplessConfiguration,
+            boundarySink: boundaryRecordSink
         )
     }
 

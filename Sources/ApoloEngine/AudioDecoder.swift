@@ -44,6 +44,12 @@ final class AudioDecoder {
     }
 
     var replayPCMFormat: ReplayPCMFormat?
+
+    /// Immutable view of the decoder's current PCM format, used only by the
+    /// inert R6 telemetry/planner path.
+    var pcmFormat: PCMTransitionFormat {
+        PCMTransitionFormat(sampleRate: Int(sampleRate), channels: Int(channels))
+    }
     private var reachedEnd = false
     /// Stream-time position requested by the last seek. Frames that arrive
     /// before it (demuxers seek to the previous keyframe) are dropped.

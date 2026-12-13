@@ -648,6 +648,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private let onTime: @Sendable (TimeInterval, UInt64, FinitePublicationStamp?) -> Void
     private let onTrackChange: @Sendable (ApoloTrack, UInt64, FinitePublicationStamp?) -> Void
     private let diagnostics: AudioDiagnostics
+    private let gaplessConfiguration: GaplessTransitionConfiguration
+    private let boundarySink: BoundaryRecordSink
     private let epochLock = NSLock()
     private var playbackEpoch: UInt64 = 0
     private var publicationStamp: FinitePublicationStamp?
@@ -731,6 +733,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         qos: .userInitiated
     )
     private var timelineEnd: TimeInterval = 0
+    private var activeSourceIdentity: UInt64 = 0
     /// Absolute synchronizer position where the current track starts. The
     /// public time is always relative to it, even after gapless switches.
     private var trackStart: TimeInterval = 0
@@ -753,12 +756,16 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         onState: @escaping @Sendable (PlaybackState, UInt64, FinitePublicationStamp?) -> Void,
         onTime: @escaping @Sendable (TimeInterval, UInt64, FinitePublicationStamp?) -> Void,
         onTrackChange: @escaping @Sendable (ApoloTrack, UInt64, FinitePublicationStamp?) -> Void,
-        diagnostics: AudioDiagnostics = AudioDiagnostics()
+        diagnostics: AudioDiagnostics = AudioDiagnostics(),
+        gaplessConfiguration: GaplessTransitionConfiguration = .inert,
+        boundarySink: BoundaryRecordSink = InertBoundaryRecordSink()
     ) {
         self.onState = onState
         self.onTime = onTime
         self.onTrackChange = onTrackChange
         self.diagnostics = diagnostics
+        self.gaplessConfiguration = gaplessConfiguration
+        self.boundarySink = boundarySink
         synchronizer.addRenderer(renderer)
         // Delay the initial rate change until AVFoundation has buffered enough
         // audio for a reliable start. Without this, the media clock can run
@@ -1079,6 +1086,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                     return
                 }
                 self.decoder = decoder
+                self.activeSourceIdentity = BoundaryIdentity.id(url.absoluteString)
                 self.finiteCommittedOriginFrames = 0
                 if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
                     self.tracksCommittedPrefix = tracksCommittedPrefix || renewal != nil
@@ -2481,6 +2489,37 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             return false
         }
 
+        if gaplessConfiguration.pcmTransitionEnabled {
+            let outgoingFormat = self.decoder?.pcmFormat ?? .stereo48k
+            let incomingFormat = decoder.pcmFormat
+            let rate = Int32(max(1, min(outgoingFormat.sampleRate, incomingFormat.sampleRate)))
+            let outgoingEnd = Int64((timelineEnd * Double(rate)).rounded())
+            let incomingStart = Int64((decoder.startOffsetSeconds * Double(rate)).rounded())
+            let decision = PCMBoundaryPlanner.decide(
+                outgoing: outgoingFormat,
+                incoming: incomingFormat,
+                deltaSamples: Int(incomingStart - outgoingEnd),
+                detectorRejected: false,
+                nextReady: true
+            )
+            let record = BoundaryRecord(
+                epoch: currentPlaybackEpoch,
+                queueEntryID: 0,
+                outgoingID: activeSourceIdentity,
+                incomingID: BoundaryIdentity.id(track.externalID ?? track.url.absoluteString),
+                outgoingEndSample: outgoingEnd,
+                incomingStartSample: incomingStart,
+                policy: decision.policy,
+                fallback: decision.fallback,
+                outgoingRate: UInt32(outgoingFormat.sampleRate),
+                incomingRate: UInt32(incomingFormat.sampleRate),
+                outgoingChannels: UInt8(clamping: outgoingFormat.channels),
+                incomingChannels: UInt8(clamping: incomingFormat.channels),
+                flags: decision.reloadRequired ? .reloadRequired : []
+            )
+            boundarySink.record(record)
+        }
+
         guard lifetime.promote(reservation) else {
             decoder.close()
             return false
@@ -2488,6 +2527,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         promoted = true
         self.decoder?.close()
         self.decoder = decoder
+        self.activeSourceIdentity = BoundaryIdentity.id(track.externalID ?? track.url.absoluteString)
         self.finiteCommittedOriginFrames = nil
         self.finiteCancellation = reservation
         self.trackGainDB = track.effectiveGainDB
