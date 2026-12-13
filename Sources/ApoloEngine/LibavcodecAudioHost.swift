@@ -814,6 +814,13 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 if let observed, observed.stamp?.isCurrent != false {
                     self.handleAutomaticFlush(observedEpoch: observed.epoch)
                 }
+                // The renderer discarded its queued PCM. Nothing may publish
+                // `.playing` again until a fresh buffer is enqueued, even if
+                // the stamp was stale and the re-prime path did not run.
+                self.started = false
+                self.diagnostics.emit(
+                    "renderer.autoFlushPCMInvalidated epoch=\(self.currentPlaybackEpoch)"
+                )
             }
         }
         timeObserver = synchronizer.addPeriodicTimeObserver(
@@ -2630,6 +2637,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         // The engine also validates the epoch on MainActor delivery. Do not
         // invoke external callbacks while the cancellation lock is held.
         guard finiteCancellation?.isCancelled != true else { return }
+        // A flushed/empty renderer must not claim acoustic playback. The
+        // first freshly enqueued PCM sets `started` and publishes playing.
+        if state == .playing, !started { return }
         let snapshot = publicationSnapshot()
         guard snapshot.stamp?.isCurrent != false else { return }
         onState(state, snapshot.epoch, snapshot.stamp)
