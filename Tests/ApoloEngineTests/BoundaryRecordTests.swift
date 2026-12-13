@@ -49,6 +49,40 @@ final class BoundaryRecordTests: XCTestCase {
         sink.record(makeRecord(end: 10, start: 20))
     }
 
+    func testSPSCConcurrentPushPop() {
+        let ring = BoundaryRecordRing(capacity: 64)
+        let total = 2_000
+        let popped = Counter()
+        let group = DispatchGroup()
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            for _ in 0 ..< total {
+                while !ring.tryPush(self.makeRecord(end: 1, start: 1)) {}
+            }
+            group.leave()
+        }
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            while popped.value < total {
+                if ring.tryPop() != nil {
+                    popped.value += 1
+                }
+            }
+            group.leave()
+        }
+
+        XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(popped.value, total)
+        XCTAssertTrue(ring.isEmpty)
+        XCTAssertEqual(ring.dropped, 0)
+    }
+
+    private final class Counter: @unchecked Sendable {
+        var value = 0
+    }
+
     private func makeRecord(end: Int64, start: Int64) -> BoundaryRecord {
         BoundaryRecord(
             epoch: 3,
