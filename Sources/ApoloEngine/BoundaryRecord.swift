@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// R6.0 scaffold. Fixed-width boundary telemetry: no strings, no heap use
 /// after the ring is created. It is not wired to the renderer yet.
@@ -74,6 +75,19 @@ public struct BoundaryRecord: Sendable, Equatable {
     }
 }
 
+extension BoundaryRecord {
+    static let empty = BoundaryRecord(
+        epoch: 0,
+        queueEntryID: 0,
+        outgoingID: 0,
+        incomingID: 0,
+        outgoingEndSample: 0,
+        incomingStartSample: 0,
+        policy: .fallbackReload,
+        fallback: .none
+    )
+}
+
 public enum BoundaryPolicy: UInt8, Sendable {
     case albumExact = 0
     case emergencyMicrofade = 1
@@ -105,41 +119,59 @@ public struct BoundaryFlags: OptionSet, Sendable {
     public static let useNCC = BoundaryFlags(rawValue: 1 << 3)
 }
 
-/// R6.0 scaffold: fixed-capacity, single-producer/single-consumer-ready shape.
-/// It is NOT yet thread-safe and must not be used from the audio callback.
-/// R6.1 replaces indices with atomics before any realtime use.
-public struct BoundaryRecordRing: Sendable {
-    private var storage: [BoundaryRecord?]
-    private var head = 0
-    private var tail = 0
-    public private(set) var count = 0
-    public private(set) var dropped: UInt64 = 0
+/// R6.1 SPSC ring: one producer and one consumer, fixed capacity, no locks
+/// and no allocation after `init`. Both sides must use `tryPush`/`tryPop`
+/// from their own thread only.
+public final class BoundaryRecordRing: @unchecked Sendable {
+    private let storage: UnsafeMutableBufferPointer<BoundaryRecord>
+    private let head = Atomic<UInt64>(0)
+    private let tail = Atomic<UInt64>(0)
+    private let droppedCount = Atomic<UInt64>(0)
 
     public init(capacity: Int) {
-        storage = Array(repeating: nil, count: max(1, capacity))
+        let actual = max(1, capacity)
+        storage = UnsafeMutableBufferPointer<BoundaryRecord>.allocate(capacity: actual)
+        storage.initialize(repeating: .empty)
+    }
+
+    deinit {
+        storage.deinitialize()
+        storage.deallocate()
     }
 
     public var capacity: Int { storage.count }
+
+    public var count: Int {
+        let headValue = head.load(ordering: .acquiring)
+        let tailValue = tail.load(ordering: .acquiring)
+        return Int(tailValue &- headValue)
+    }
+
+    public var dropped: UInt64 {
+        droppedCount.load(ordering: .acquiring)
+    }
+
     public var isEmpty: Bool { count == 0 }
 
     @discardableResult
-    public mutating func tryPush(_ record: BoundaryRecord) -> Bool {
-        guard count < storage.count else {
-            dropped &+= 1
+    public func tryPush(_ record: BoundaryRecord) -> Bool {
+        let tailValue = tail.load(ordering: .relaxed)
+        let headValue = head.load(ordering: .acquiring)
+        guard Int(tailValue &- headValue) < storage.count else {
+            droppedCount.store(droppedCount.load(ordering: .relaxed) &+ 1, ordering: .relaxed)
             return false
         }
-        storage[tail] = record
-        tail = (tail + 1) % storage.count
-        count += 1
+        storage[Int(tailValue % UInt64(storage.count))] = record
+        tail.store(tailValue &+ 1, ordering: .releasing)
         return true
     }
 
-    public mutating func tryPop() -> BoundaryRecord? {
-        guard count > 0 else { return nil }
-        let record = storage[head]
-        storage[head] = nil
-        head = (head + 1) % storage.count
-        count -= 1
+    public func tryPop() -> BoundaryRecord? {
+        let headValue = head.load(ordering: .relaxed)
+        let tailValue = tail.load(ordering: .acquiring)
+        guard headValue != tailValue else { return nil }
+        let record = storage[Int(headValue % UInt64(storage.count))]
+        head.store(headValue &+ 1, ordering: .releasing)
         return record
     }
 }

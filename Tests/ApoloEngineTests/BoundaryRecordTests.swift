@@ -20,7 +20,7 @@ final class BoundaryRecordTests: XCTestCase {
     }
 
     func testRingIsFIFOAndBounded() {
-        var ring = BoundaryRecordRing(capacity: 2)
+        let ring = BoundaryRecordRing(capacity: 2)
         let first = makeRecord(end: 1_000, start: 1_240)
         let second = makeRecord(end: 2_000, start: 2_240)
         let third = makeRecord(end: 3_000, start: 3_240)
@@ -38,7 +38,7 @@ final class BoundaryRecordTests: XCTestCase {
     }
 
     func testRingCapacityIsAtLeastOne() {
-        var ring = BoundaryRecordRing(capacity: 0)
+        let ring = BoundaryRecordRing(capacity: 0)
         XCTAssertEqual(ring.capacity, 1)
         XCTAssertTrue(ring.tryPush(makeRecord(end: 0, start: 0)))
         XCTAssertFalse(ring.tryPush(makeRecord(end: 0, start: 0)))
