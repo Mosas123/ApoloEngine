@@ -44,6 +44,13 @@ final class BoundaryRecordTests: XCTestCase {
         XCTAssertFalse(ring.tryPush(makeRecord(end: 0, start: 0)))
     }
 
+    func testEmergencyDSPUnavailableFlag() {
+        var flags: BoundaryFlags = []
+        flags.insert(.emergencyDSPUnavailable)
+        XCTAssertTrue(flags.contains(.emergencyDSPUnavailable))
+        XCTAssertFalse(flags.contains(.reloadRequired))
+    }
+
     func testInertSinkAcceptsRecordWithoutSideEffects() {
         let sink = InertBoundaryRecordSink()
         sink.record(makeRecord(end: 10, start: 20))

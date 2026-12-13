@@ -129,6 +129,9 @@ public struct BoundaryFlags: OptionSet, Sendable {
     public static let truePeakRequired = BoundaryFlags(rawValue: 1 << 1)
     public static let preparedNextSurvivedUpgrade = BoundaryFlags(rawValue: 1 << 2)
     public static let useNCC = BoundaryFlags(rawValue: 1 << 3)
+    /// R6.2c-a: the plan asked for emergencyMicrofade DSP, but the current
+    /// AVSampleBuffer renderer cannot modify the already-enqueued tail.
+    public static let emergencyDSPUnavailable = BoundaryFlags(rawValue: 1 << 4)
 }
 
 /// R6.1 SPSC ring: one producer and one consumer, fixed capacity, no locks

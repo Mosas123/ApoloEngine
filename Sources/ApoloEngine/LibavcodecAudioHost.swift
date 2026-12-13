@@ -2502,6 +2502,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 detectorRejected: false,
                 nextReady: true
             )
+            var flags: BoundaryFlags = decision.reloadRequired ? .reloadRequired : []
+            if decision.policy == .emergencyMicrofade {
+                flags.insert(.emergencyDSPUnavailable)
+            }
             let record = BoundaryRecord(
                 epoch: currentPlaybackEpoch,
                 queueEntryID: 0,
@@ -2515,7 +2519,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 incomingRate: UInt32(incomingFormat.sampleRate),
                 outgoingChannels: UInt8(clamping: outgoingFormat.channels),
                 incomingChannels: UInt8(clamping: incomingFormat.channels),
-                flags: decision.reloadRequired ? .reloadRequired : []
+                flags: flags
             )
             boundarySink.record(record)
         }
