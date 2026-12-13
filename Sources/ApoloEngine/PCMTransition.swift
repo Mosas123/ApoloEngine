@@ -31,7 +31,7 @@ public final class PCMTransitionRing: @unchecked Sendable {
     public init(format: PCMTransitionFormat, capacityFrames: Int) {
         precondition(format.isValid, "invalid PCM format")
         self.format = format
-        capacityFrames = max(1, capacityFrames)
+        self.capacityFrames = max(1, capacityFrames)
         storage = UnsafeMutableBufferPointer<Float>.allocate(
             capacity: self.capacityFrames * format.channels
         )
