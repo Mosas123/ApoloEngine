@@ -727,7 +727,20 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private var started = false
     private var isLive = false
     private var didFinish = false
-    private var wantsToPlay = false
+    private let wantsToPlayLock = NSLock()
+    private var storedWantsToPlay = false
+    private var wantsToPlay: Bool {
+        get {
+            wantsToPlayLock.lock()
+            defer { wantsToPlayLock.unlock() }
+            return storedWantsToPlay
+        }
+        set {
+            wantsToPlayLock.lock()
+            storedWantsToPlay = newValue
+            wantsToPlayLock.unlock()
+        }
+    }
     private var equalizer = EqualizerSettings.flat
     private var limiterEnabled = true
     private var trackGainDB: Double = 0
@@ -1206,6 +1219,15 @@ final class LibavcodecAudioHost: @unchecked Sendable {
 
     func pause() {
         let lifetime = submittedSnapshot()
+        // Control must not wait behind a blocking decoder/HTTP read on `queue`.
+        // Stop the acoustic clock immediately; the serial queue still owns the
+        // authoritative state transition once it is free.
+        wantsToPlay = false
+        synchronizer.setRate(0, time: synchronizer.currentTime())
+        publish(.paused)
+        diagnostics.emit(
+            "renderer.controlPause immediate=true epoch=\(currentPlaybackEpoch)"
+        )
         queue.async { [weak self] in
             guard let self, self.acceptsControl(lifetime: lifetime) else { return }
             guard !self.recoveredFailed else { return }
@@ -1220,6 +1242,12 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     func seek(to seconds: TimeInterval) {
         let lifetime = advanceRecoveredControlGeneration()
         let observed = publicationSnapshot().stamp
+        // Do not keep playing the pre-seek audio while the serial queue is
+        // blocked in I/O; the queued seek still performs the real flush/seek.
+        synchronizer.setRate(0, time: synchronizer.currentTime())
+        diagnostics.emit(
+            "renderer.controlSeek immediate=true epoch=\(currentPlaybackEpoch)"
+        )
         // During initial load there may not yet be a published stamp. The
         // submitted lifetime still identifies that queued source. Once a
         // stamp exists, a relative seek belongs to that exact track.
