@@ -2506,6 +2506,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             if decision.policy == .emergencyMicrofade {
                 flags.insert(.emergencyDSPUnavailable)
             }
+            if decision.reloadRequired || decision.policy == .emergencyMicrofade {
+                flags.insert(.advisoryOnly)
+            }
             let record = BoundaryRecord(
                 epoch: currentPlaybackEpoch,
                 queueEntryID: 0,

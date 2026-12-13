@@ -132,6 +132,9 @@ public struct BoundaryFlags: OptionSet, Sendable {
     /// R6.2c-a: the plan asked for emergencyMicrofade DSP, but the current
     /// AVSampleBuffer renderer cannot modify the already-enqueued tail.
     public static let emergencyDSPUnavailable = BoundaryFlags(rawValue: 1 << 4)
+    /// The record is advisory: the active handoff still uses G4, so the
+    /// recorded policy was not applied. Set for reload/emergency decisions.
+    public static let advisoryOnly = BoundaryFlags(rawValue: 1 << 5)
 }
 
 /// R6.1 SPSC ring: one producer and one consumer, fixed capacity, no locks
