@@ -76,7 +76,8 @@ final class BoundaryRecordTests: XCTestCase {
         XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
         XCTAssertEqual(popped.value, total)
         XCTAssertTrue(ring.isEmpty)
-        XCTAssertEqual(ring.dropped, 0)
+        // Producer retries full pushes, so `dropped` counts rejected attempts,
+        // not lost records. A retry that later succeeds is not a lost record.
     }
 
     private final class Counter: @unchecked Sendable {
