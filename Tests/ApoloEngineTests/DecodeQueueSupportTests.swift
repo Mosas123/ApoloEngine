@@ -2,10 +2,11 @@ import XCTest
 @testable import ApoloEngine
 
 final class DecodeQueueSupportTests: XCTestCase {
-    func testConfigurationDefaultsToInert() {
+    func testConfigurationDefaultsToDedicatedAndInertRollsBack() {
         let config = PlaybackStabilityConfiguration()
-        XCTAssertFalse(config.dedicatedDecodeQueueEnabled)
-        XCTAssertEqual(config, .inert)
+        XCTAssertTrue(config.dedicatedDecodeQueueEnabled)
+        XCTAssertEqual(config, .standard)
+        XCTAssertFalse(PlaybackStabilityConfiguration.inert.dedicatedDecodeQueueEnabled)
     }
 
     func testRingIsBoundedFIFOAndCountsRejectedPushes() {
