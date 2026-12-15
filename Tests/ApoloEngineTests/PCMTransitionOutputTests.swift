@@ -25,20 +25,12 @@ final class PCMTransitionOutputTests: XCTestCase {
     }
 
     func testOutputMovesDecodedSamplesIntoRenderer() throws {
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("apolo-output-\\(UUID().uuidString).wav")
-        let wav = makeToneWAV(sampleRate: 48_000, seconds: 0.05)
-        try wav.write(to: url)
-        defer { try? FileManager.default.removeItem(at: url) }
-        let decoder = AudioDecoder()
-        try decoder.open(url: url, httpHeaders: [:])
-        defer { decoder.close() }
-        let buffer = try XCTUnwrap(try decoder.readNextBuffer())
-        let expected = CMSampleBufferGetNumSamples(buffer)
+        let samples: [Float] = [0.25, -0.25, 0.5, -0.5]
+        let buffer = try makePCMBuffer(samples: samples)
         let renderer = FakeRenderer()
         let output = PCMTransitionOutput(renderer: renderer)
-        XCTAssertEqual(output.accept(buffer), expected)
-        XCTAssertEqual(renderer.enqueued.count, expected * 2)
+        XCTAssertEqual(output.accept(buffer), 2)
+        XCTAssertEqual(renderer.enqueued, samples)
         XCTAssertEqual(output.ring.countFrames, 0)
         output.play()
         XCTAssertTrue(renderer.isPlaying)
