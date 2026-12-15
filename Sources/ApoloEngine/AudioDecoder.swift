@@ -25,6 +25,9 @@ final class AudioDecoder: @unchecked Sendable {
     private var frame: UnsafeMutablePointer<AVFrame>?
     private var readyBuffers: [CMSampleBuffer] = []
     private var resampler: OpaquePointer?
+    private var resamplerInputRate: Int32 = 0
+    private var resamplerInputFormat: Int32 = -1
+    private var resamplerInputChannels: Int32 = 0
     private var streamIndex: Int32 = -1
     private var timeBase = AVRational(num: 1, den: 1)
     private var sampleRate: Int32 = 48_000
@@ -536,6 +539,11 @@ final class AudioDecoder: @unchecked Sendable {
             limiterEnabled: limiterEnabled,
             trackGainDB: trackGainDB
         )
+        resamplerInputRate = frame.pointee.sample_rate > 0
+            ? frame.pointee.sample_rate : sampleRate
+        resamplerInputFormat = frame.pointee.format
+        resamplerInputChannels = frame.pointee.ch_layout.nb_channels > 0
+            ? frame.pointee.ch_layout.nb_channels : channels
         return true
     }
 
@@ -569,6 +577,21 @@ final class AudioDecoder: @unchecked Sendable {
             let skipSeconds = max(0, targetSeconds - start)
             leadingTrimSamples = Int(ceil(skipSeconds * Double(sampleRate)))
             trimTargetActive = true
+        }
+        if resampler != nil {
+            let rate = frame.pointee.sample_rate > 0
+                ? frame.pointee.sample_rate : sampleRate
+            let layoutChannels = frame.pointee.ch_layout.nb_channels > 0
+                ? frame.pointee.ch_layout.nb_channels : channels
+            if rate != resamplerInputRate
+                || frame.pointee.format != resamplerInputFormat
+                || layoutChannels != resamplerInputChannels {
+                flushResampler()
+                swr_free(&resampler)
+                resampler = nil
+                processingChain = nil
+                resamplerFlushed = false
+            }
         }
         guard let resampler else { return }
 
