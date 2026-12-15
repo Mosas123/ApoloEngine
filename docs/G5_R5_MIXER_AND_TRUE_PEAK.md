@@ -32,7 +32,8 @@ Metrics from the reference run:
 - BS.1770 validation is a 6-case matrix vs ffmpeg, not an official conformance suite.
 - Per-track EQ is not executed; only per-track gain is in the ordering.
 - 5.1 explicit map is not defined; non-identity layouts are rejected.
-- Swift mirror/parity and golden mixer vectors are pending.
+- Golden mixer vectors added: `Tests/ReferenceVectors/gapless_mixer_r5_v1.json` + `g5_mixer_vector_runner.py` (20 cases PASS).
+- Swift mirror/parity of the mixer/limiter still pending.
 - No realtime callback, no bounded SPSC, no `BOUNDARY_DIAG` emission (R6).
 
 ## Reference
