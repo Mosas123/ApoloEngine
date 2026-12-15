@@ -762,6 +762,18 @@ public final class ApoloEngine {
               reservationGeneration == upcomingGeneration,
               reservationRoute == route,
               !Task.isCancelled else { return }
+        guard PreparedGaplessPolicy.canPrepareInActiveHost(
+            route: route,
+            requiresFFmpeg: requiresFFmpeg,
+            isRemote: isRemote(track.url),
+            isExoticRemote: isRemote(track.url)
+                && isExoticRemote(track.url, hint: track.sourceMIMEType)
+        ) else {
+            diagnostics.emit(
+                "gapless.routeChangeDeclined epoch=\(loadEpoch) next=\(track.externalID ?? "unknown")"
+            )
+            return
+        }
         switch route {
         case .avPlayer:
             await host.enqueueNext(prepared)
