@@ -770,6 +770,14 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private var trackStart: TimeInterval = 0
     private let timelineLock = NSLock()
     private var finishToken: UInt64 = 0
+    private struct PendingFinish {
+        let token: UInt64
+        let epoch: UInt64
+        let finite: FiniteReadCancellation?
+        let reason: String
+    }
+    private var pendingFinish: PendingFinish?
+    private var finishPollToken: UInt64 = 0
 
     private enum DedicatedReadOutcome: @unchecked Sendable {
         case buffer(PCMBufferBox)
@@ -1249,6 +1257,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 self.publish(.playing)
             }
             self.startRequesting()
+            self.resumeFinishPollIfNeeded()
         }
     }
 
@@ -1583,47 +1592,94 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         readInFlight = false
     }
 
-    /// Publishes `.finished` after the queued tail has had time to play.
-    /// Used by decoder EOF and by an automatic flush at the final boundary.
+    /// Publishes `.finished` only after the renderer clock actually reaches the
+    /// queued tail. A paused clock suspends the poll; resuming re-arms it.
     private func finishFiniteAtEnd(reason: String) {
         requesting = false
         renderer.stopRequestingMediaData()
-        let remaining = max(
-            0,
-            timelineEnd - synchronizer.currentTime().seconds
-        )
         finishToken &+= 1
         let token = finishToken
         let finiteAtEOF = finiteCancellation
         let epochAtEOF = currentPlaybackEpoch
+        pendingFinish = PendingFinish(
+            token: token,
+            epoch: epochAtEOF,
+            finite: finiteAtEOF,
+            reason: reason
+        )
+        finishPollToken = 0
         diagnostics.emit(
             "renderer.finishScheduled epoch=\(currentPlaybackEpoch) "
-                + "remaining=\(String(format: "%.3f", remaining)) "
-                + "token=\(token) reason=\(reason)"
+                + "clock=\(String(format: "%.3f", synchronizer.currentTime().seconds)) "
+                + "timelineEnd=\(String(format: "%.3f", timelineEnd)) "
+                + "token=\(token) reason=\(reason) clockAware=true"
         )
-        queue.asyncAfter(deadline: .now() + remaining + 0.3) { [weak self] in
-            guard let self, self.finishToken == token,
-                  self.currentPlaybackEpoch == epochAtEOF,
-                  self.finiteCancellation === finiteAtEOF,
-                  finiteAtEOF?.isCancelled != true else { return }
-            self.diagnostics.emit(
-                "renderer.finishFired epoch=\(self.currentPlaybackEpoch) "
-                    + "clock=\(String(format: "%.3f", self.synchronizer.currentTime().seconds)) "
-                    + "timelineEnd=\(String(format: "%.3f", self.timelineEnd)) "
-                    + "ahead=\(String(format: "%.3f", max(0, self.timelineEnd - self.synchronizer.currentTime().seconds))) "
-                    + "wantsPlay=\(self.wantsToPlay) reason=\(reason)"
-            )
-            if let finiteAtEOF {
-                let clock = self.synchronizer.currentTime()
-                guard finiteAtEOF.beginActive() else { return }
-                self.synchronizer.setRate(0, time: clock)
-                finiteAtEOF.endActive()
-            } else {
-                self.synchronizer.setRate(0, time: self.synchronizer.currentTime())
+        scheduleFinishPoll()
+    }
+
+    private func scheduleFinishPoll() {
+        guard let pending = pendingFinish,
+              pending.token == finishToken else { return }
+        let token = pending.token
+        if finishPollToken == token { return }
+        let epoch = pending.epoch
+        let finite = pending.finite
+        finishPollToken = token
+        queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let self else { return }
+            if self.finishPollToken == token { self.finishPollToken = 0 }
+            guard self.finishToken == token,
+                  self.currentPlaybackEpoch == epoch,
+                  self.finiteCancellation === finite,
+                  finite?.isCancelled != true,
+                  !self.didFinish else { return }
+            guard let pending = self.pendingFinish, pending.token == token else { return }
+            if !self.wantsToPlay || self.synchronizer.rate == 0 {
+                self.diagnostics.emit(
+                    "renderer.finishPollSuspended epoch=\(epoch) "
+                        + "clock=\(String(format: "%.3f", self.synchronizer.currentTime().seconds)) "
+                        + "timelineEnd=\(String(format: "%.3f", self.timelineEnd))"
+                )
+                return
             }
-            self.didFinish = true
-            self.publish(.finished)
+            let clock = self.synchronizer.currentTime().seconds
+            if self.timelineEnd <= 0 || clock >= self.timelineEnd - 0.02 {
+                self.fireFinish(pending, clock: clock)
+            } else {
+                self.scheduleFinishPoll()
+            }
         }
+    }
+
+    private func resumeFinishPollIfNeeded() {
+        guard pendingFinish != nil, !didFinish else { return }
+        scheduleFinishPoll()
+    }
+
+    private func fireFinish(_ pending: PendingFinish, clock: TimeInterval) {
+        guard pending.token == finishToken,
+              pending.epoch == currentPlaybackEpoch,
+              finiteCancellation === pending.finite,
+              pending.finite?.isCancelled != true else { return }
+        diagnostics.emit(
+            "renderer.finishFired epoch=\(currentPlaybackEpoch) "
+                + "clock=\(String(format: "%.3f", synchronizer.currentTime().seconds)) "
+                + "timelineEnd=\(String(format: "%.3f", timelineEnd)) "
+                + "ahead=\(String(format: "%.3f", max(0, timelineEnd - synchronizer.currentTime().seconds))) "
+                + "wantsPlay=\(wantsToPlay) reason=\(pending.reason)"
+        )
+        if let finite = pending.finite {
+            let time = synchronizer.currentTime()
+            guard finite.beginActive() else { return }
+            synchronizer.setRate(0, time: time)
+            finite.endActive()
+        } else {
+            synchronizer.setRate(0, time: synchronizer.currentTime())
+        }
+        pendingFinish = nil
+        finishPollToken = 0
+        didFinish = true
+        publish(.finished)
     }
 
     private func enqueueDecoded(_ buffer: CMSampleBuffer) {
@@ -1700,14 +1756,16 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         if first {
             started = true
             lastPCMRouteWasExternal = external
-            let beforeRate = DispatchTime.now().uptimeNanoseconds
-            synchronizer.setRate(wantsToPlay ? 1 : 0, time: start)
-            rateNs = DispatchTime.now().uptimeNanoseconds - beforeRate
         }
         timelineEnd = max(timelineEnd, end)
         let beforeEnqueue = measured ? DispatchTime.now().uptimeNanoseconds : 0
         renderer.enqueue(buffer)
         let afterEnqueue = measured ? DispatchTime.now().uptimeNanoseconds : 0
+        if first {
+            let beforeRate = DispatchTime.now().uptimeNanoseconds
+            synchronizer.setRate(wantsToPlay ? 1 : 0, time: start)
+            rateNs = DispatchTime.now().uptimeNanoseconds - beforeRate
+        }
         if let frames = finiteCommittedOriginFrames {
             let (sum, overflow) = frames.addingReportingOverflow(Int64(CMSampleBufferGetNumSamples(buffer)))
             finiteCommittedOriginFrames = overflow ? nil : sum
