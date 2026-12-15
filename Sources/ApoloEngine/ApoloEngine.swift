@@ -58,6 +58,7 @@ public final class ApoloEngine {
     @ObservationIgnored var finiteAsyncReplacementEnabled = false
     @ObservationIgnored var finitePrefetchEnabled = false
     private let expandedRemotePrefetch: Bool
+    public let playbackStabilityConfiguration: PlaybackStabilityConfiguration
     @ObservationIgnored var finiteBoundedReceiveEnabled = false
     @ObservationIgnored var finiteCommittedPrefixEnabled = false
     @ObservationIgnored var finiteSourceRenewal: ((ApoloTrack) -> FiniteSourceRenewal?)?
@@ -92,10 +93,12 @@ public final class ApoloEngine {
         managesAudioSession: Bool = true,
         requiresFFmpeg: Bool = false,
         prefetchRemoteRanges: Bool = false,
-        expandedRemotePrefetch: Bool = false
+        expandedRemotePrefetch: Bool = false,
+        playbackStabilityConfiguration: PlaybackStabilityConfiguration = .inert
     ) {
         self.managesSystemMediaControls = managesSystemMediaControls
         self.requiresFFmpeg = requiresFFmpeg
+        self.playbackStabilityConfiguration = playbackStabilityConfiguration
         finitePrefetchEnabled = prefetchRemoteRanges
         let useExpandedPrefetch = prefetchRemoteRanges && expandedRemotePrefetch
         self.expandedRemotePrefetch = useExpandedPrefetch
