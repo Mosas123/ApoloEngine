@@ -555,13 +555,20 @@ final class AudioDecoder: @unchecked Sendable {
     }
 
     private func append(_ frame: UnsafeMutablePointer<AVFrame>) {
+        var leadingTrimSamples = 0
+        var trimTargetActive = false
         if let target = seekTargetTicks, frame.pointee.pts != Int64.min {
             let rate = Double(timeBase.num) / Double(timeBase.den)
             let start = Double(frame.pointee.pts) * rate
             let duration = Double(max(0, frame.pointee.nb_samples)) / Double(max(1, sampleRate))
             let targetSeconds = Double(target) * rate
             if start + duration <= targetSeconds { return }
-            seekTargetTicks = nil
+            // The frame straddles the seek target. Translate the remaining
+            // distance into output samples and trim it after swr_convert so
+            // the first emitted sample is at/after the requested target.
+            let skipSeconds = max(0, targetSeconds - start)
+            leadingTrimSamples = Int(ceil(skipSeconds * Double(sampleRate)))
+            trimTargetActive = true
         }
         guard let resampler else { return }
 
@@ -594,12 +601,23 @@ final class AudioDecoder: @unchecked Sendable {
             free(memory)
             return
         }
+        let skipSamples = trimTargetActive
+            ? min(max(leadingTrimSamples, 0), max(0, Int(converted) - 1))
+            : 0
+        if skipSamples > 0 {
+            let dropBytes = skipSamples * bytesPerFrame
+            memmove(memory, memory + dropBytes, (Int(converted) - skipSamples) * bytesPerFrame)
+        }
+        if trimTargetActive || skipSamples > 0 {
+            seekTargetTicks = nil
+        }
+        let effectiveConverted = Int(converted) - skipSamples
 
-        processIfNeeded(memory, frames: Int(converted))
+        processIfNeeded(memory, frames: effectiveConverted)
         if seekRampFrames > 0, seekRampConsumedFrames < seekRampFrames {
             SeekTransientRamp.apply(
                 interleaved: memory.assumingMemoryBound(to: Float.self),
-                frames: Int(converted),
+                frames: effectiveConverted,
                 channels: Int(channels),
                 fadeFrames: seekRampFrames,
                 consumedFrames: &seekRampConsumedFrames
@@ -623,14 +641,15 @@ final class AudioDecoder: @unchecked Sendable {
                 AVRational(num: 1, den: Int32(sampleRate))
             )
         }
-        runningSamples += Int64(converted)
-        let emitted = max(ticks, lastEmittedPTSTicks ?? ticks)
+        let emittedTicks = ticks + Int64(skipSamples)
+        runningSamples += Int64(effectiveConverted)
+        let emitted = max(emittedTicks, lastEmittedPTSTicks ?? emittedTicks)
         lastEmittedPTSTicks = emitted
 
         if let buffer = makeSampleBuffer(
             memory: memory,
-            byteCount: Int(converted) * bytesPerFrame,
-            samples: Int(converted),
+            byteCount: effectiveConverted * bytesPerFrame,
+            samples: effectiveConverted,
             startTicks: emitted
         ) {
             readyBuffers.append(buffer)
