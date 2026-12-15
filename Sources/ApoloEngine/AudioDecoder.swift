@@ -12,7 +12,7 @@ import AetherLibswresample
 ///
 /// All members are meant to be used from a single serial queue; the owning
 /// host guarantees that.
-final class AudioDecoder {
+final class AudioDecoder: @unchecked Sendable {
     private var formatContext: UnsafeMutablePointer<AVFormatContext>?
     private var transport: (any AudioTransport)?
 

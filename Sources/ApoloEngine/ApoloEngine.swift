@@ -217,7 +217,8 @@ public final class ApoloEngine {
                     self.advance(to: track)
                 }
             },
-            diagnostics: diagnosticEvents
+            diagnostics: diagnosticEvents,
+            playbackStabilityConfiguration: playbackStabilityConfiguration
         )
     }
 

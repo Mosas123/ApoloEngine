@@ -756,12 +756,38 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         label: "com.apoloengine.decoder-preload",
         qos: .userInitiated
     )
+    private let playbackStabilityConfiguration: PlaybackStabilityConfiguration
+    private let decodeQueue = DispatchQueue(
+        label: "com.apoloengine.decode",
+        qos: .userInitiated
+    )
+    private var readInFlight = false
+    private var readGeneration: UInt64 = 0
+    private var pendingDedicatedRead: PendingDedicatedRead?
     private var timelineEnd: TimeInterval = 0
     /// Absolute synchronizer position where the current track starts. The
     /// public time is always relative to it, even after gapless switches.
     private var trackStart: TimeInterval = 0
     private let timelineLock = NSLock()
     private var finishToken: UInt64 = 0
+
+    private enum DedicatedReadOutcome: @unchecked Sendable {
+        case buffer(PCMBufferBox)
+        case eof
+        case failure(Error)
+    }
+
+    private struct PendingDedicatedRead {
+        let outcome: DedicatedReadOutcome
+        let readStarted: UInt64
+        let beforeClock: TimeInterval
+        let beforeAhead: TimeInterval
+    }
+
+    private var dedicatedDecodeEnabled: Bool {
+        playbackStabilityConfiguration.dedicatedDecodeQueueEnabled
+            && !isLive && recoveredOwner == nil && !recoveredSession
+    }
 
     convenience init(
         onState: @escaping @Sendable (PlaybackState, UInt64) -> Void,
@@ -779,12 +805,14 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         onState: @escaping @Sendable (PlaybackState, UInt64, FinitePublicationStamp?) -> Void,
         onTime: @escaping @Sendable (TimeInterval, UInt64, FinitePublicationStamp?) -> Void,
         onTrackChange: @escaping @Sendable (ApoloTrack, UInt64, FinitePublicationStamp?) -> Void,
-        diagnostics: AudioDiagnostics = AudioDiagnostics()
+        diagnostics: AudioDiagnostics = AudioDiagnostics(),
+        playbackStabilityConfiguration: PlaybackStabilityConfiguration = .inert
     ) {
         self.onState = onState
         self.onTime = onTime
         self.onTrackChange = onTrackChange
         self.diagnostics = diagnostics
+        self.playbackStabilityConfiguration = playbackStabilityConfiguration
         synchronizer.addRenderer(renderer)
         // Delay the initial rate change until AVFoundation has buffered enough
         // audio for a reliable start. Without this, the media clock can run
@@ -1267,6 +1295,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 return
             }
             guard let decoder = self.decoder else { return }
+            self.cancelDedicatedReadIfNeeded()
             do {
                 let relativeTarget = max(0, seconds)
                 let target = self.currentTrackStart + relativeTarget
@@ -1325,6 +1354,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             self.equalizer = equalizer
             self.limiterEnabled = limiterEnabled
             self.trackGainDB = trackGainDB
+            self.cancelDedicatedReadIfNeeded()
             self.decoder?.updateProcessing(
                 settings: equalizer,
                 limiterEnabled: limiterEnabled,
@@ -1371,41 +1401,53 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             return
         }
 
+        if dedicatedDecodeEnabled, pendingDedicatedRead == nil {
+            guard !readInFlight else { return }
+            startDedicatedRead()
+            return
+        }
+
+        var readStarted = DispatchTime.now().uptimeNanoseconds
+        var beforeClock = synchronizer.currentTime().seconds
+        var beforeAhead = max(0, timelineEnd - beforeClock)
         let buffer: CMSampleBuffer?
-        let readStarted = DispatchTime.now().uptimeNanoseconds
-        let beforeClock = synchronizer.currentTime().seconds
-        let beforeAhead = max(0, timelineEnd - beforeClock)
-        do {
-            if let owner = recoveredOwner {
-                let snapshot = publicationSnapshot()
-                guard let stamp = snapshot.stamp else { throw CancellationError() }
-                buffer = try owner.read(stamp: stamp, epoch: snapshot.epoch)
-            } else {
-                buffer = try decoder?.readNextBuffer()
-            }
-        } catch {
-            if stopCancelledFiniteRead() { return }
-            if recoveredSession {
-                failRecoveredRefill(Self.describe(error))
+        if let pending = pendingDedicatedRead {
+            pendingDedicatedRead = nil
+            readStarted = pending.readStarted
+            beforeClock = pending.beforeClock
+            beforeAhead = pending.beforeAhead
+            switch pending.outcome {
+            case .buffer(let box):
+                buffer = box.buffer
+            case .eof:
+                buffer = nil
+            case .failure(let error):
+                handleDecodeFailure(
+                    error,
+                    readStarted: readStarted,
+                    beforeClock: beforeClock,
+                    beforeAhead: beforeAhead
+                )
                 return
             }
-            if let fault = error as? ApoloError, case .readFailed = fault {
-                failedOriginRead = committedOriginProof != nil
+        } else {
+            do {
+                if let owner = recoveredOwner {
+                    let snapshot = publicationSnapshot()
+                    guard let stamp = snapshot.stamp else { throw CancellationError() }
+                    buffer = try owner.read(stamp: stamp, epoch: snapshot.epoch)
+                } else {
+                    buffer = try decoder?.readNextBuffer()
+                }
+            } catch {
+                handleDecodeFailure(
+                    error,
+                    readStarted: readStarted,
+                    beforeClock: beforeClock,
+                    beforeAhead: beforeAhead
+                )
+                return
             }
-            diagnostics.emit(
-                "renderer.decodeFailure epoch=\(currentPlaybackEpoch) "
-                    + "readMs=\(AudioDiagnostics.elapsedMs(since: readStarted)) "
-                    + "clock=\(String(format: "%.3f", beforeClock)) "
-                    + "ahead=\(String(format: "%.3f", beforeAhead))"
-            )
-            requesting = false
-            renderer.stopRequestingMediaData()
-            synchronizer.setRate(0, time: synchronizer.currentTime())
-            let reason = Self.describe(error)
-            if !beginFiniteSourceRenewal(failure: reason) {
-                publish(.failed(reason))
-            }
-            return
         }
 
         if stopCancelledFiniteRead() { return }
@@ -1460,6 +1502,85 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 + "wantsPlay=\(wantsToPlay)"
         )
         finishFiniteAtEnd(reason: "decoderEOF")
+    }
+
+    private func startDedicatedRead() {
+        guard let decoder else {
+            requesting = false
+            return
+        }
+        readInFlight = true
+        let generation = readGeneration
+        let readStarted = DispatchTime.now().uptimeNanoseconds
+        let beforeClock = synchronizer.currentTime().seconds
+        let beforeAhead = max(0, timelineEnd - beforeClock)
+        decodeQueue.async { [weak self] in
+            let outcome: DedicatedReadOutcome
+            do {
+                if let buffer = try decoder.readNextBuffer() {
+                    outcome = .buffer(PCMBufferBox(buffer))
+                } else {
+                    outcome = .eof
+                }
+            } catch {
+                outcome = .failure(error)
+            }
+            self?.queue.async { [weak self] in
+                guard let self, self.readGeneration == generation else { return }
+                self.readInFlight = false
+                self.pendingDedicatedRead = PendingDedicatedRead(
+                    outcome: outcome,
+                    readStarted: readStarted,
+                    beforeClock: beforeClock,
+                    beforeAhead: beforeAhead
+                )
+                if self.renderer.isReadyForMoreMediaData {
+                    self.provideMoreMedia()
+                }
+            }
+        }
+    }
+
+    private func handleDecodeFailure(
+        _ error: Error,
+        readStarted: UInt64,
+        beforeClock: TimeInterval,
+        beforeAhead: TimeInterval
+    ) {
+        if stopCancelledFiniteRead() { return }
+        if recoveredSession {
+            failRecoveredRefill(Self.describe(error))
+            return
+        }
+        if let fault = error as? ApoloError, case .readFailed = fault {
+            failedOriginRead = committedOriginProof != nil
+        }
+        diagnostics.emit(
+            "renderer.decodeFailure epoch=\(currentPlaybackEpoch) "
+                + "readMs=\(AudioDiagnostics.elapsedMs(since: readStarted)) "
+                + "clock=\(String(format: "%.3f", beforeClock)) "
+                + "ahead=\(String(format: "%.3f", beforeAhead))"
+        )
+        requesting = false
+        renderer.stopRequestingMediaData()
+        synchronizer.setRate(0, time: synchronizer.currentTime())
+        let reason = Self.describe(error)
+        if !beginFiniteSourceRenewal(failure: reason) {
+            publish(.failed(reason))
+        }
+    }
+
+    /// Called on the host queue before any control/decoder operation. It wakes
+    /// and drains a dedicated read so the decoder can be touched exclusively
+    /// by the host queue for seek/close/update.
+    private func cancelDedicatedReadIfNeeded() {
+        guard playbackStabilityConfiguration.dedicatedDecodeQueueEnabled else { return }
+        readGeneration &+= 1
+        pendingDedicatedRead = nil
+        guard readInFlight else { return }
+        decoder?.cancelPendingRead()
+        decodeQueue.sync {}
+        readInFlight = false
     }
 
     /// Publishes `.finished` after the queued tail has had time to play.
@@ -2493,6 +2614,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     /// timeline position the previous track ended at. Returns false when the
     /// source cannot be opened.
     private func start(next track: ApoloTrack, reservation: FiniteReadCancellation) -> Bool {
+        cancelDedicatedReadIfNeeded()
         guard let lifetime = finiteLifetime, lifetime.isPending(reservation) else {
             closePreparedNext()
             return false
@@ -2578,6 +2700,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         let epoch = measured ? currentPlaybackEpoch : 0
         let hadDecoder = decoder != nil
         let begin = measured ? DispatchTime.now().uptimeNanoseconds : 0
+        cancelDedicatedReadIfNeeded()
         isLive = false
         requesting = false
         renderer.stopRequestingMediaData()
