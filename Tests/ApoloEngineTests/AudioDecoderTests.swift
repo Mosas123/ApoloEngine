@@ -175,6 +175,25 @@ final class AudioDecoderTests: XCTestCase {
         XCTAssertTrue(EAC3Passthrough.isMP4MuxerAvailable())
     }
 
+    func testSeekTrimsLeadingSamplesOfStraddlingFrame() throws {
+        let sampleRate = 44_100
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("apolo-seek-trim-\(UUID().uuidString).wav")
+        try makeToneWAV(sampleRate: sampleRate, seconds: 0.25).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let decoder = AudioDecoder()
+        try decoder.open(url: url, httpHeaders: [:])
+        defer { decoder.close() }
+
+        let target = 0.10
+        try decoder.seek(to: target)
+        let first = try XCTUnwrap(try decoder.readNextBuffer())
+        let pts = CMSampleBufferGetPresentationTimeStamp(first).seconds
+        XCTAssertGreaterThanOrEqual(pts, target - 1.0 / Double(sampleRate))
+        XCTAssertLessThan(pts, target + 0.02)
+    }
+
     private func makeToneWAV(
         sampleRate: Int = 44_100,
         seconds: Double = 0.25,
