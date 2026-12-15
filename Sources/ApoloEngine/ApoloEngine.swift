@@ -769,7 +769,7 @@ public final class ApoloEngine {
             isExoticRemote: isRemote(track.url)
                 && isExoticRemote(track.url, hint: track.sourceMIMEType)
         ) else {
-            diagnostics.emit(
+            diagnosticEvents.emit(
                 "gapless.routeChangeDeclined epoch=\(loadEpoch) next=\(track.externalID ?? "unknown")"
             )
             return
