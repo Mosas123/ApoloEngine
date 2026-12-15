@@ -44,7 +44,8 @@ final class PCMTransitionOutput: @unchecked Sendable {
     func pump() -> Int {
         var total = 0
         while ring.countFrames > 0 {
-            let frames = ring.tryRead(into: scratch, maxFrames: maxPumpFrames)
+            guard renderer.canAccept else { break }
+            let frames = ring.tryRead(into: scratch, maxPumpFrames: maxPumpFrames)
             guard frames > 0 else { break }
             let samples = UnsafeBufferPointer(
                 start: scratch.baseAddress!,

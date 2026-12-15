@@ -8,6 +8,7 @@ final class PCMTransitionOutputTests: XCTestCase {
         var isPlaying = false
         var enqueued: [Float] = []
         var refused = false
+        var canAccept: Bool { !refused }
 
         init(format: PCMTransitionFormat = .stereo48k) { self.format = format }
 
@@ -51,7 +52,7 @@ final class PCMTransitionOutputTests: XCTestCase {
         let samples: [Float] = [0.1, 0.2, 0.3, 0.4]
         let buffer = try makePCMBuffer(samples: samples)
         XCTAssertEqual(output.accept(buffer), 2)
-        XCTAssertEqual(output.ring.countFrames, 0) // consumed on failed enqueue in scaffold
+        XCTAssertEqual(output.ring.countFrames, 2)
     }
 
     private func makePCMBuffer(samples: [Float]) throws -> CMSampleBuffer {

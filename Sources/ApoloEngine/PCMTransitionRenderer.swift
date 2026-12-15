@@ -7,6 +7,7 @@ import Foundation
 protocol PCMTransitionRendering: AnyObject, Sendable {
     var format: PCMTransitionFormat { get }
     var isPlaying: Bool { get }
+    var canAccept: Bool { get }
     func prepare() throws
     @discardableResult
     func enqueue(_ samples: UnsafeBufferPointer<Float>) -> Bool
@@ -37,6 +38,7 @@ final class AVAudioEnginePCMRenderer: PCMTransitionRendering, @unchecked Sendabl
     }
 
     var isPlaying: Bool { player.isPlaying }
+    var canAccept: Bool { true }
 
     func prepare() throws {
         lock.lock()
