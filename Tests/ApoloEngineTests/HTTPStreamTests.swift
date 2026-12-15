@@ -934,6 +934,74 @@ final class HTTPStreamTests: XCTestCase {
     }
 
     @MainActor
+    func testDedicatedDecodeQueueSeekWakesBlockedRead() async throws {
+        let gate = CancellationReadGate()
+        let payload = makeWAV(sampleRate: 48000, seconds: 8)
+        BlockingReadURLProtocol.install(gate: gate, payload: payload)
+        defer { BlockingReadURLProtocol.remove() }
+        let events = DiagnosticEvents()
+        let config = PlaybackStabilityConfiguration(dedicatedDecodeQueueEnabled: true)
+        let engine = ApoloEngine(
+            managesSystemMediaControls: false,
+            managesAudioSession: false,
+            playbackStabilityConfiguration: config
+        )
+        engine.finiteHTTPConfiguration = makeCancellationConfiguration()
+        engine.volume = 0
+        engine.setDiagnosticHandler { events.append($0) }
+        defer { engine.stop(); engine.setDiagnosticHandler(nil) }
+        let url = URL(string: "https://block.local/dedicated-seek-\(UUID().uuidString).wav")!
+        try await engine.load(url: url, sourceMIMEType: "audio/flac")
+        let epoch = engine.loadEpoch
+        guard await Self.awaitCancellationGate(seconds: 10, ready: {
+            events.snapshot().contains { $0.hasPrefix("renderer.firstPCM epoch=\(epoch) ") }
+        }), await Self.awaitCancellationGate(seconds: 10, ready: { gate.requests() > 0 }) else {
+            XCTFail("Dedicated read never reached blocked second range: \(events.snapshot())")
+            return
+        }
+        await engine.seek(to: 0.5)
+        guard await Self.awaitCancellationGate(seconds: 10, ready: {
+            events.snapshot().contains { $0.hasPrefix("renderer.seek epoch=\(epoch) ") }
+        }) else {
+            XCTFail("Seek did not complete while dedicated read was blocked: \(events.snapshot())")
+            return
+        }
+        XCTAssertEqual(gate.requests(), 1)
+    }
+
+    @MainActor
+    func testDedicatedDecodeQueueStopWakesBlockedRead() async throws {
+        let gate = CancellationReadGate()
+        let payload = makeWAV(sampleRate: 48000, seconds: 8)
+        BlockingReadURLProtocol.install(gate: gate, payload: payload)
+        defer { BlockingReadURLProtocol.remove() }
+        let events = DiagnosticEvents()
+        let config = PlaybackStabilityConfiguration(dedicatedDecodeQueueEnabled: true)
+        let engine = ApoloEngine(
+            managesSystemMediaControls: false,
+            managesAudioSession: false,
+            playbackStabilityConfiguration: config
+        )
+        engine.finiteHTTPConfiguration = makeCancellationConfiguration()
+        engine.volume = 0
+        engine.setDiagnosticHandler { events.append($0) }
+        defer { engine.stop(); engine.setDiagnosticHandler(nil) }
+        let url = URL(string: "https://block.local/dedicated-stop-\(UUID().uuidString).wav")!
+        try await engine.load(url: url, sourceMIMEType: "audio/flac")
+        guard await Self.awaitCancellationGate(seconds: 10, ready: { gate.requests() > 0 }) else {
+            XCTFail("Dedicated read never reached blocked second range: \(events.snapshot())")
+            return
+        }
+        engine.stop()
+        let deadline = DispatchTime.now().uptimeNanoseconds + 10_000_000_000
+        while engine.state != .idle && DispatchTime.now().uptimeNanoseconds < deadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(engine.state, .idle)
+        XCTAssertEqual(gate.requests(), 1)
+    }
+
+    @MainActor
     func testFiniteSuccessorPromotesAndCommitsPCM() async throws {
         MockURLProtocol.supportsRange = true
         MockURLProtocol.payload = makeWAV(sampleRate: 48000, seconds: 0.25)
@@ -3722,6 +3790,70 @@ private final class DiagnosticEvents: @unchecked Sendable {
         defer { lock.unlock() }
         return events
     }
+}
+
+// Serves the first 1 MiB window and withholds a later Range until cancelled.
+// Used to prove the dedicated decode queue keeps seek/stop responsive while a
+// read is blocked on the network.
+private final class BlockingReadURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var gate: CancellationReadGate?
+    nonisolated(unsafe) private static var payload = Data()
+    private static let window = 1 << 20
+
+    static func install(gate: CancellationReadGate, payload: Data) {
+        lock.lock()
+        self.gate = gate
+        self.payload = payload
+        lock.unlock()
+    }
+
+    static func remove() {
+        lock.lock()
+        gate = nil
+        payload = Data()
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host == "block.local"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        Self.lock.lock()
+        let data = Self.payload
+        let gate = Self.gate
+        Self.lock.unlock()
+        let range = request.value(forHTTPHeaderField: "Range") ?? ""
+        let start = range.split(separator: "=").last?
+            .split(separator: "-").first.flatMap { Int($0) } ?? 0
+        guard start == 0 else {
+            gate?.requestStarted()
+            return
+        }
+        let end = min(data.count - 1, Self.window - 1)
+        let body = data.subdata(in: start ..< (end + 1))
+        let response = HTTPURLResponse(
+            url: url,
+            statusCode: 206,
+            httpVersion: "HTTP/1.1",
+            headerFields: [
+                "Content-Range": "bytes \(start)-\(end)/\(data.count)",
+                "Content-Length": "\(body.count)",
+                "Accept-Ranges": "bytes"
+            ]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 private final class MockURLProtocol: URLProtocol {
