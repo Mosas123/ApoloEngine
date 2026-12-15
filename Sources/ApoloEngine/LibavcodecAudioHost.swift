@@ -1561,8 +1561,16 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             failRecoveredRefill(Self.describe(error))
             return
         }
-        if let fault = error as? ApoloError, case .readFailed = fault {
-            failedOriginRead = committedOriginProof != nil
+        if let fault = error as? ApoloError {
+            switch fault {
+            case .readFailed, .decodeFailed:
+                // A truncated/refused range can surface as a decoder error
+                // before av_read_frame reports the transport failure. Both
+                // are source-read failures for finite renewal eligibility.
+                failedOriginRead = committedOriginProof != nil
+            default:
+                break
+            }
         }
         diagnostics.emit(
             "renderer.decodeFailure epoch=\(currentPlaybackEpoch) "
