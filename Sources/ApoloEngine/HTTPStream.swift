@@ -14,16 +14,16 @@ import AetherLibavutil
 /// `FiniteReadCancellation`, which retires the whole source lifetime.
 final class InFlightReadCancellation: @unchecked Sendable {
     private let lock = NSLock()
-    private var current: (id: UInt64, task: URLSessionDataTask, waiter: DispatchSemaphore)?
+    private var current: (id: UInt64, task: URLSessionDataTask, wake: @Sendable () -> Void)?
     private var cancelledIDs: Set<UInt64> = []
     private var nextID: UInt64 = 0
     private var generation: UInt64 = 0
 
-    func register(task: URLSessionDataTask, waiter: DispatchSemaphore) -> UInt64 {
+    func register(task: URLSessionDataTask, wake: @escaping @Sendable () -> Void) -> UInt64 {
         lock.lock()
         nextID &+= 1
         let id = nextID
-        current = (id, task, waiter)
+        current = (id, task, wake)
         lock.unlock()
         return id
     }
@@ -57,7 +57,7 @@ final class InFlightReadCancellation: @unchecked Sendable {
         cancelledIDs.insert(active.id)
         generation &+= 1
         lock.unlock()
-        active.waiter.signal()
+        active.wake()
         active.task.cancel()
     }
 }
@@ -602,8 +602,13 @@ final class HTTPStream: @unchecked Sendable {
             return false
         }
         prefetched = nil
-        let waiter = slot.result.speculativeWake ?? slot.waiter
-        let readTicket = readCancellation.register(task: slot.task, waiter: waiter)
+        let readTicket = readCancellation.register(task: slot.task) {
+            if let speculative = slot.result.speculativeWake {
+                speculative.signal()
+            } else {
+                slot.waiter.signal()
+            }
+        }
         defer { readCancellation.finish(readTicket) }
         cancellation.tracePhase("prefetch.beforeWait")
         let deadline = DispatchTime.now() + 5
@@ -672,7 +677,9 @@ final class HTTPStream: @unchecked Sendable {
         from start: Int64, through end: Int64
     ) -> Result<(HTTPURLResponse, Data, B06DiskSpool?), Error> {
         let (task, result, semaphore) = makeRangeFetch(start: start, end: end, speculative: false)
-        let readTicket = readCancellation.register(task: task, waiter: semaphore)
+        let readTicket = readCancellation.register(task: task) {
+            semaphore.signal()
+        }
         defer { readCancellation.finish(readTicket) }
         if let cancellation {
             guard cancellation.start(task, waiter: semaphore) else {
