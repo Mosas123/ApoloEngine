@@ -601,13 +601,9 @@ final class AudioDecoder: @unchecked Sendable {
             free(memory)
             return
         }
-        let skipSamples = min(max(leadingTrimSamples, 0), Int(converted))
-        if skipSamples >= Int(converted) {
-            // Entire converted frame precedes the target; keep the target
-            // armed for the next frame.
-            free(memory)
-            return
-        }
+        let skipSamples = trimTargetActive
+            ? min(max(leadingTrimSamples, 0), max(0, Int(converted) - 1))
+            : 0
         if skipSamples > 0 {
             let dropBytes = skipSamples * bytesPerFrame
             memmove(memory, memory + dropBytes, (Int(converted) - skipSamples) * bytesPerFrame)
