@@ -182,6 +182,8 @@ final class AudioDecoder: @unchecked Sendable {
     }
 
     private static let avErrorEOF: Int32 = -541_478_725
+    // Darwin EAGAIN = 35; FFmpeg returns AVERROR(EAGAIN) = -35.
+    private static let avErrorAgain: Int32 = -35
 
     /// Returns the next buffer, decoded or compressed, or nil at end of stream.
     /// Real demux errors throw instead of looking like EOF.
@@ -208,8 +210,11 @@ final class AudioDecoder: @unchecked Sendable {
             if reachedEnd {
                 if !decoderDrained {
                     decoderDrained = true
-                    _ = avcodec_send_packet(codecContext, nil)
-                    drain(codecContext)
+                    let flushCode = avcodec_send_packet(codecContext, nil)
+                    if flushCode < 0 && flushCode != Self.avErrorEOF && flushCode != Self.avErrorAgain {
+                        throw ApoloError.decodeFailed(code: flushCode)
+                    }
+                    try drain(codecContext)
                     if !readyBuffers.isEmpty { continue }
                 }
                 if !resamplerFlushed {
@@ -233,10 +238,13 @@ final class AudioDecoder: @unchecked Sendable {
                 continue
             }
 
-            let accepted = send(packet, to: codecContext)
-            av_packet_unref(packet)
-            if !accepted {
-                continue
+            do {
+                let accepted = try send(packet, to: codecContext)
+                av_packet_unref(packet)
+                if !accepted { continue }
+            } catch {
+                av_packet_unref(packet)
+                throw error
             }
         }
     }
@@ -246,19 +254,28 @@ final class AudioDecoder: @unchecked Sendable {
     private func send(
         _ packet: UnsafePointer<AVPacket>,
         to context: UnsafeMutablePointer<AVCodecContext>
-    ) -> Bool {
+    ) throws -> Bool {
         let first = avcodec_send_packet(context, packet)
         if first >= 0 {
-            drain(context)
+            try drain(context)
             return true
         }
-
-        drain(context)
-        let second = avcodec_send_packet(context, packet)
-        if second < 0 {
-            return false
+        guard first == Self.avErrorAgain else {
+            throw ApoloError.decodeFailed(code: first)
         }
-        drain(context)
+
+        // A full decoder must be drained, then the same packet retried. A
+        // second EAGAIN means the decoder did not release capacity; never
+        // silently drop the packet or turn the loss into EOF.
+        try drain(context)
+        let second = avcodec_send_packet(context, packet)
+        if second == Self.avErrorAgain {
+            throw ApoloError.decodeFailed(code: second)
+        }
+        guard second >= 0 else {
+            throw ApoloError.decodeFailed(code: second)
+        }
+        try drain(context)
         return true
     }
 
@@ -315,10 +332,15 @@ final class AudioDecoder: @unchecked Sendable {
                     passthroughMode = .passthrough
                 } else {
                     passthroughMode = .decode
-                    let accepted = send(packet, to: codecContext)
-                    av_packet_unref(packet)
-                    if accepted, !readyBuffers.isEmpty {
-                        return readyBuffers.removeFirst()
+                    do {
+                        let accepted = try send(packet, to: codecContext)
+                        av_packet_unref(packet)
+                        if accepted, !readyBuffers.isEmpty {
+                            return readyBuffers.removeFirst()
+                        }
+                    } catch {
+                        av_packet_unref(packet)
+                        throw error
                     }
                     return try readDecodedBuffer()
                 }
@@ -442,14 +464,22 @@ final class AudioDecoder: @unchecked Sendable {
         resamplerFlushed = false
     }
 
-    private func drain(_ context: UnsafeMutablePointer<AVCodecContext>) {
+    private func drain(_ context: UnsafeMutablePointer<AVCodecContext>) throws {
         guard let frame = ensureFrame() else { return }
 
-        while avcodec_receive_frame(context, frame) >= 0 {
-            if resampler == nil, !makeResampler(from: frame) {
+        while true {
+            let received = avcodec_receive_frame(context, frame)
+            if received >= 0 {
+                if resampler == nil, !makeResampler(from: frame) {
+                    continue
+                }
+                append(frame)
                 continue
             }
-            append(frame)
+            if received == Self.avErrorAgain || received == Self.avErrorEOF {
+                return
+            }
+            throw ApoloError.decodeFailed(code: received)
         }
     }
 

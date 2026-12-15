@@ -2833,6 +2833,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 return "Could not open the stream (\(code))"
             case .readFailed(let code):
                 return "Could not read the stream (\(code))"
+            case .decodeFailed(let code):
+                return "Could not decode audio (\(code))"
             case .unsupportedFormat:
                 return "Unsupported audio format"
             case .noAudioTrack:
