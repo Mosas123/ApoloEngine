@@ -72,6 +72,7 @@ final class AudioDecoder: @unchecked Sendable {
     private var runningSamples: Int64 = 0
     private var lastValidPTSTicks: Int64?
     private var lastEmittedPTSTicks: Int64?
+    private var lastEmittedEndTicks: Int64?
     private var decoderDrained = false
     private var resamplerFlushed = false
     /// Only a discontinuous user seek gets a short 3 ms PCM de-click ramp.
@@ -428,6 +429,7 @@ final class AudioDecoder: @unchecked Sendable {
         runningSamples = 0
         lastValidPTSTicks = nil
         lastEmittedPTSTicks = nil
+        lastEmittedEndTicks = nil
         seekTargetTicks = target
         readyBuffers.removeAll()
         seekRampFrames = SeekTransientRamp.frameCount(sampleRate: sampleRate)
@@ -463,6 +465,7 @@ final class AudioDecoder: @unchecked Sendable {
         passthroughMode = .decode
         lastValidPTSTicks = nil
         lastEmittedPTSTicks = nil
+        lastEmittedEndTicks = nil
         decoderDrained = false
         resamplerFlushed = false
     }
@@ -668,6 +671,7 @@ final class AudioDecoder: @unchecked Sendable {
         runningSamples += Int64(effectiveConverted)
         let emitted = max(emittedTicks, lastEmittedPTSTicks ?? emittedTicks)
         lastEmittedPTSTicks = emitted
+        lastEmittedEndTicks = emitted + Int64(effectiveConverted)
 
         if let buffer = makeSampleBuffer(
             memory: memory,
@@ -711,16 +715,15 @@ final class AudioDecoder: @unchecked Sendable {
 
         processIfNeeded(memory, frames: Int(converted))
 
-        let durationTicks = av_rescale_q(
-            Int64(converted),
-            AVRational(num: 1, den: Int32(sampleRate)),
-            timeBase
-        )
-        let continued = lastValidPTSTicks.map { $0 + durationTicks } ?? runningSamples
-        let ticks = max(runningSamples, continued)
-        runningSamples += Int64(converted)
+        // Continue exactly where the last emitted buffer ended; falling back
+        // to lastValidPTS + tail length is wrong (that is the tail's own
+        // duration, not the previous frame's end).
+        let fallbackTicks = lastValidPTSTicks.map { $0 + Int64(converted) } ?? runningSamples
+        let ticks = max(runningSamples, lastEmittedEndTicks ?? fallbackTicks)
+        runningSamples = ticks + Int64(converted)
         let emitted = max(ticks, lastEmittedPTSTicks ?? ticks)
         lastEmittedPTSTicks = emitted
+        lastEmittedEndTicks = emitted + Int64(converted)
 
         if let buffer = makeSampleBuffer(
             memory: memory,
