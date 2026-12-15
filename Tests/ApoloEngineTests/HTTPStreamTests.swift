@@ -915,7 +915,7 @@ final class HTTPStreamTests: XCTestCase {
             XCTFail("Dedicated decode queue never produced PCM: \(events.snapshot())")
             return
         }
-        engine.seek(to: 0.1)
+        await engine.seek(to: 0.1)
         guard await Self.awaitCancellationGate(seconds: 10, ready: {
             events.snapshot().contains { $0.hasPrefix("renderer.seek epoch=\(epoch) ") }
                 && events.snapshot().filter {
