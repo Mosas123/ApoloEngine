@@ -946,7 +946,9 @@ final class HTTPStreamTests: XCTestCase {
             managesAudioSession: false,
             playbackStabilityConfiguration: config
         )
-        engine.finiteHTTPConfiguration = makeCancellationConfiguration()
+        let blockingConfiguration = URLSessionConfiguration.ephemeral
+        blockingConfiguration.protocolClasses = [BlockingReadURLProtocol.self, MockURLProtocol.self]
+        engine.finiteHTTPConfiguration = blockingConfiguration
         engine.volume = 0
         engine.setDiagnosticHandler { events.append($0) }
         defer { engine.stop(); engine.setDiagnosticHandler(nil) }
@@ -982,7 +984,9 @@ final class HTTPStreamTests: XCTestCase {
             managesAudioSession: false,
             playbackStabilityConfiguration: config
         )
-        engine.finiteHTTPConfiguration = makeCancellationConfiguration()
+        let blockingConfiguration = URLSessionConfiguration.ephemeral
+        blockingConfiguration.protocolClasses = [BlockingReadURLProtocol.self, MockURLProtocol.self]
+        engine.finiteHTTPConfiguration = blockingConfiguration
         engine.volume = 0
         engine.setDiagnosticHandler { events.append($0) }
         defer { engine.stop(); engine.setDiagnosticHandler(nil) }
