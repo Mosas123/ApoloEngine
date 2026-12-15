@@ -351,6 +351,8 @@ def self_test() -> None:
     _check("mono stereo power", abs(stereo[0] ** 2 + stereo[2] ** 2 - 0.0625) < 1e-9)
     back = channel_map([0.5, 0.5], "stereo", "mono")
     _check("stereo mono", back == [0.5], str(back))
+    identity51 = channel_map([0.1, 0.2, 0.3, 0.4, 0.5, 0.6], "5.1", "5.1")
+    _check("5.1 identity", identity51[0] == 0.1 and identity51[-1] == 0.6)
     try:
         channel_map([0.0] * 6, "5.1", "stereo")
     except ValueError:
