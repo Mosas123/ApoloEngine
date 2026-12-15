@@ -102,7 +102,9 @@ public final class ApoloEngine {
         finitePrefetchEnabled = prefetchRemoteRanges
         let useExpandedPrefetch = prefetchRemoteRanges && expandedRemotePrefetch
         self.expandedRemotePrefetch = useExpandedPrefetch
-        finiteBoundedReceiveEnabled = useExpandedPrefetch
+        // B06: cap/spool full-body HTTP 200 responses and bound transfer for
+        // finite remote reads by default; prefetch itself stays opt-in.
+        finiteBoundedReceiveEnabled = true
         self.session = AudioSessionController(
             managesSession: managesAudioSession
         )

@@ -9,7 +9,7 @@ final class G1ConsolidationTests: XCTestCase {
             managesAudioSession: false
         )
         XCTAssertFalse(base.finitePrefetchEnabled)
-        XCTAssertFalse(base.finiteBoundedReceiveEnabled)
+        XCTAssertTrue(base.finiteBoundedReceiveEnabled)
 
         let prefetchOnly = ApoloEngine(
             managesSystemMediaControls: false,
@@ -17,7 +17,7 @@ final class G1ConsolidationTests: XCTestCase {
             prefetchRemoteRanges: true
         )
         XCTAssertTrue(prefetchOnly.finitePrefetchEnabled)
-        XCTAssertFalse(prefetchOnly.finiteBoundedReceiveEnabled)
+        XCTAssertTrue(prefetchOnly.finiteBoundedReceiveEnabled)
 
         let expandedAlone = ApoloEngine(
             managesSystemMediaControls: false,
@@ -25,7 +25,7 @@ final class G1ConsolidationTests: XCTestCase {
             expandedRemotePrefetch: true
         )
         XCTAssertFalse(expandedAlone.finitePrefetchEnabled)
-        XCTAssertFalse(expandedAlone.finiteBoundedReceiveEnabled)
+        XCTAssertTrue(expandedAlone.finiteBoundedReceiveEnabled)
 
         let expanded = ApoloEngine(
             managesSystemMediaControls: false,
