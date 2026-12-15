@@ -892,6 +892,44 @@ final class HTTPStreamTests: XCTestCase {
     }
 
     @MainActor
+    func testDedicatedDecodeQueuePlaysAndSeeks() async throws {
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = makeWAV(sampleRate: 48000, seconds: 0.5)
+        let events = DiagnosticEvents()
+        let config = PlaybackStabilityConfiguration(dedicatedDecodeQueueEnabled: true)
+        let engine = ApoloEngine(
+            managesSystemMediaControls: false,
+            managesAudioSession: false,
+            playbackStabilityConfiguration: config
+        )
+        engine.finiteHTTPConfiguration = makeConfiguration()
+        engine.volume = 0
+        engine.setDiagnosticHandler { events.append($0) }
+        defer { engine.stop(); engine.setDiagnosticHandler(nil) }
+        let url = URL(string: "https://mock.local/dedicated-\(UUID().uuidString).flac")!
+        try await engine.load(url: url, sourceMIMEType: "audio/flac")
+        let epoch = engine.loadEpoch
+        guard await Self.awaitCancellationGate(seconds: 10, ready: {
+            events.snapshot().contains { $0.hasPrefix("renderer.firstPCM epoch=\(epoch) ") }
+        }) else {
+            XCTFail("Dedicated decode queue never produced PCM: \(events.snapshot())")
+            return
+        }
+        engine.seek(to: 0.1)
+        guard await Self.awaitCancellationGate(seconds: 10, ready: {
+            events.snapshot().contains { $0.hasPrefix("renderer.seek epoch=\(epoch) ") }
+                && events.snapshot().filter {
+                    $0.hasPrefix("renderer.firstPCM epoch=\(epoch) ")
+                }.count >= 2
+        }) else {
+            XCTFail("Dedicated decode queue seek never produced PCM: \(events.snapshot())")
+            return
+        }
+        engine.pause()
+        XCTAssertEqual(engine.state, .paused)
+    }
+
+    @MainActor
     func testFiniteSuccessorPromotesAndCommitsPCM() async throws {
         MockURLProtocol.supportsRange = true
         MockURLProtocol.payload = makeWAV(sampleRate: 48000, seconds: 0.25)
