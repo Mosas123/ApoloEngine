@@ -2580,6 +2580,11 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         queue.async { [weak self] in self?.finiteCommitObserver = observer }
     }
 
+    /// FFmpeg JOC passthrough decision for the active finite decoder.
+    var eac3JOCPassthrough: Bool {
+        queue.sync { decoder?.eac3JOCPassthrough ?? false }
+    }
+
     /// True when the successor decoder is already open and ready to promote.
     /// A pending preload is intentionally not reported as prepared.
     var hasPreparedNext: Bool {

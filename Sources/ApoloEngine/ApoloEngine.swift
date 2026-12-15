@@ -271,6 +271,8 @@ public final class ApoloEngine {
             sampleRate: track?.sampleRate,
             channels: track?.channels,
             isAtmos: track?.isAtmos ?? false,
+            eac3JOCPassthrough: route == .libavcodec
+                ? (libavHost?.eac3JOCPassthrough ?? false) : nil,
             duration: duration,
             state: state
         )
