@@ -194,6 +194,21 @@ final class AudioDecoderTests: XCTestCase {
         XCTAssertLessThan(pts, target + 0.02)
     }
 
+    func testDecodedPCMCopiesIntoTransitionRing() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("apolo-ring-bridge-\(UUID().uuidString).wav")
+        try makeToneWAV(sampleRate: 48_000, seconds: 0.05).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let decoder = AudioDecoder()
+        try decoder.open(url: url, httpHeaders: [:])
+        defer { decoder.close() }
+        let buffer = try XCTUnwrap(try decoder.readNextBuffer())
+        let ring = PCMTransitionRing(format: .stereo48k, capacityFrames: 4096)
+        let written = PCMTransitionSampleBridge.copy(from: buffer, into: ring)
+        XCTAssertEqual(written, CMSampleBufferGetNumSamples(buffer))
+        XCTAssertEqual(ring.countFrames, written)
+    }
+
     private func makeToneWAV(
         sampleRate: Int = 44_100,
         seconds: Double = 0.25,
