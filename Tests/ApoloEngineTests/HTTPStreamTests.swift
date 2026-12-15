@@ -926,6 +926,10 @@ final class HTTPStreamTests: XCTestCase {
             return
         }
         engine.pause()
+        let pauseDeadline = DispatchTime.now().uptimeNanoseconds + 10_000_000_000
+        while engine.state != .paused && DispatchTime.now().uptimeNanoseconds < pauseDeadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
         XCTAssertEqual(engine.state, .paused)
     }
 
