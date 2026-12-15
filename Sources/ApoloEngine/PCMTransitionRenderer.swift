@@ -85,7 +85,7 @@ final class AVAudioEnginePCMRenderer: PCMTransitionRendering, @unchecked Sendabl
     }
 
     func currentTimeSeconds() -> TimeInterval {
-        guard let nodeTime = player.lastRenderTime,
+        guard prepared, let nodeTime = player.lastRenderTime,
               let playerTime = player.playerTime(forNodeTime: nodeTime) else {
             return 0
         }
