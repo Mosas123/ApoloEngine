@@ -61,4 +61,122 @@ enum G5MixerReference {
               ) else { return nil }
         return zip(a, b).map { gains.a * $0 + gains.b * polarityB * $1 }
     }
+
+    // MARK: - True peak and envelope limiter (Swift mirror; execution pending R6 lab)
+
+    static let truePeakOversample = 4
+    static let truePeakTaps = 32
+
+    private static func sinc(_ x: Double) -> Double {
+        if abs(x) < 1e-12 { return 1 }
+        return sin(Double.pi * x) / (Double.pi * x)
+    }
+
+    private static let phaseFilters: [[Double]] = {
+        let half = truePeakTaps / 2
+        var filters: [[Double]] = []
+        for phase in 1 ..< truePeakOversample {
+            let fraction = Double(phase) / Double(truePeakOversample)
+            var taps = [Double](repeating: 0, count: truePeakTaps)
+            for k in 0 ..< truePeakTaps {
+                let x = Double(k - half) - fraction
+                let window = 0.5 - 0.5 * cos(2 * Double.pi * Double(k) / Double(truePeakTaps - 1))
+                taps[k] = sinc(x) * window
+            }
+            let total = taps.reduce(0, +)
+            filters.append(taps.map { $0 / total })
+        }
+        return filters
+    }()
+
+    static func truePeak(_ samples: [Double]) -> Double {
+        guard !samples.isEmpty else { return 0 }
+        var peak = samples.map { abs($0) }.max() ?? 0
+        let half = truePeakTaps / 2
+        let count = samples.count
+        for taps in phaseFilters {
+            for index in 0 ..< count {
+                var acc = 0.0
+                for (k, tap) in taps.enumerated() {
+                    let source = index + k - half
+                    if source >= 0, source < count {
+                        acc += samples[source] * tap
+                    }
+                }
+                peak = max(peak, abs(acc))
+            }
+        }
+        return peak
+    }
+
+    static func truePeakDB(_ samples: [Double]) -> Double {
+        let peak = max(truePeak(samples), 1e-12)
+        return 20 * log10(peak)
+    }
+
+    static func envelopeLimiter(
+        _ samples: [Double],
+        targetDB: Double = -1.0,
+        attackMs: Double = 5.0,
+        releaseMs: Double = 50.0,
+        block: Int = 64,
+        lookaheadBlocks: Int = 1
+    ) -> (samples: [Double], reductionDB: Double) {
+        guard !samples.isEmpty else { return ([], 0) }
+        let count = samples.count
+        let blocks = (count + block - 1) / block
+        let target = pow(10.0, targetDB / 20.0)
+        var desired = [Double](repeating: 1, count: blocks)
+        for b in 0 ..< blocks {
+            let start = b * block
+            let end = min(count, start + block)
+            let peak = truePeak(Array(samples[start ..< end]))
+            if peak > target { desired[b] = target / peak }
+        }
+        let attack = exp(-1.0 / max(1.0, attackMs * Double(sampleRate) / 1000.0))
+        let release = exp(-1.0 / max(1.0, releaseMs * Double(sampleRate) / 1000.0))
+        var gains = [Double](repeating: 1, count: count)
+        var gain = 1.0
+        var maxReduction = 0.0
+        for index in 0 ..< count {
+            let look = min(blocks - 1, index / block + lookaheadBlocks)
+            let targetGain = desired[look]
+            let coefficient = targetGain < gain ? attack : release
+            gain = coefficient * gain + (1 - coefficient) * targetGain
+            gains[index] = gain
+            maxReduction = max(maxReduction, 1 - gain)
+        }
+        var limited = samples.enumerated().map { $0.element * gains[$0.offset] }
+        let finalTP = truePeakDB(limited)
+        if finalTP > targetDB + 0.1 {
+            let trimDB = targetDB - finalTP
+            let trim = pow(10.0, trimDB / 20.0)
+            limited = limited.map { $0 * trim }
+            maxReduction = 1 - (1 - maxReduction) * trim
+        }
+        let reduction = maxReduction > 0 ? -20 * log10(max(1 - maxReduction, 1e-12)) : 0
+        return (limited, reduction)
+    }
+
+    static func processTransition(
+        a: [Double],
+        b: [Double],
+        progress: Double,
+        correlation: Double,
+        perTrackGainADB: Double = 0,
+        perTrackGainBDB: Double = 0,
+        polarityB: Double = 1
+    ) -> [Double]? {
+        let ga = pow(10.0, perTrackGainADB / 20.0)
+        let gb = pow(10.0, perTrackGainBDB / 20.0)
+        guard let mixed = mix(
+            a: a.map { $0 * ga },
+            b: b.map { $0 * gb },
+            progress: progress,
+            correlation: correlation,
+            polarityB: polarityB
+        ) else { return nil }
+        return envelopeLimiter(mixed).samples
+    }
 }
+

@@ -371,9 +371,9 @@ def self_test() -> None:
     max_error = 0.0
     if subprocess.run(["which", "ffmpeg"], capture_output=True).returncode == 0:
         with tempfile.TemporaryDirectory() as directory:
-            for frequency in (997.0, 12_000.0, 15_000.0):
-                for amplitude in (0.2, 0.9):
-                    signal = sine(frequency, amplitude, seconds=0.5, phase=0.37)
+            for frequency in (440.0, 997.0, 5_000.0, 12_000.0, 15_000.0, 18_000.0):
+                for amplitude in (0.1, 0.35, 0.9):
+                    signal = sine(frequency, amplitude, seconds=0.35, phase=0.37)
                     path = os.path.join(directory, f"{int(frequency)}_{int(amplitude*100)}.wav")
                     write_wav(path, signal)
                     external = ffmpeg_true_peak_db(path)
