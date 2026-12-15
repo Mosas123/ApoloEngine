@@ -94,7 +94,7 @@ public final class ApoloEngine {
         requiresFFmpeg: Bool = false,
         prefetchRemoteRanges: Bool = false,
         expandedRemotePrefetch: Bool = false,
-        playbackStabilityConfiguration: PlaybackStabilityConfiguration = .inert
+        playbackStabilityConfiguration: PlaybackStabilityConfiguration = .standard
     ) {
         self.managesSystemMediaControls = managesSystemMediaControls
         self.requiresFFmpeg = requiresFFmpeg

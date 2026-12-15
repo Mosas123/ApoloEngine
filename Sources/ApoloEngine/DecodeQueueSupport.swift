@@ -7,11 +7,17 @@ import Synchronization
 public struct PlaybackStabilityConfiguration: Sendable, Equatable {
     public var dedicatedDecodeQueueEnabled: Bool
 
-    public init(dedicatedDecodeQueueEnabled: Bool = false) {
+    public init(dedicatedDecodeQueueEnabled: Bool = true) {
         self.dedicatedDecodeQueueEnabled = dedicatedDecodeQueueEnabled
     }
 
-    public static let inert = PlaybackStabilityConfiguration()
+    /// Explicit rollback path for A/B or recovery.
+    public static let inert = PlaybackStabilityConfiguration(
+        dedicatedDecodeQueueEnabled: false
+    )
+
+    /// Default production configuration: dedicated decode queue enabled.
+    public static let standard = PlaybackStabilityConfiguration()
 }
 
 /// Ownership wrapper for a decoded CMSampleBuffer crossing from the decode
