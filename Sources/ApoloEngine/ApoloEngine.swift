@@ -114,7 +114,12 @@ public final class ApoloEngine {
             self.apply(state)
         }
         host.onTime = { [weak self] time in
-            self?.elapsed = time
+            Task { @MainActor [weak self] in
+                // A late AVPlayer tick must never overwrite the FFmpeg route
+                // after a route switch (B07).
+                guard let self, self.route == .avPlayer else { return }
+                self.elapsed = time
+            }
         }
         host.onNativeEndEvidence = { [weak self] evidence in
             guard let self, self.route == .avPlayer else { return }
