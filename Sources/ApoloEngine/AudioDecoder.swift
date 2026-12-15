@@ -363,6 +363,12 @@ final class AudioDecoder {
         )
     }
 
+    /// Cancels only an in-flight transport read. Called from the host queue
+    /// before a seek/stop while the decode queue owns `readNextBuffer`.
+    func cancelPendingRead() {
+        transport?.cancelPendingRead()
+    }
+
     func seek(to seconds: TimeInterval) throws {
         guard let formatContext, let codecContext else { return }
         guard timeBase.num > 0, timeBase.den > 0 else {
