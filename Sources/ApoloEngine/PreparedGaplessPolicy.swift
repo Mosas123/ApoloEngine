@@ -19,4 +19,21 @@ struct PreparedGaplessPolicy {
             return libavPrepared
         }
     }
+
+    /// A successor may only be inserted into the active host when that host
+    /// can decode it. A route change must fall back to a fresh load instead of
+    /// promising cross-host gapless continuity (B08).
+    static func canPrepareInActiveHost(
+        route: AudioRoute,
+        requiresFFmpeg: Bool,
+        isRemote: Bool,
+        isExoticRemote: Bool
+    ) -> Bool {
+        switch route {
+        case .avPlayer:
+            return !requiresFFmpeg && (!isRemote || !isExoticRemote)
+        case .libavcodec:
+            return true
+        }
+    }
 }

@@ -53,3 +53,20 @@ final class PreparedGaplessPolicyTests: XCTestCase {
         ))
     }
 }
+
+extension PreparedGaplessPolicyTests {
+    func testCrossHostSuccessorIsDeclinedForAVPlayer() {
+        XCTAssertTrue(PreparedGaplessPolicy.canPrepareInActiveHost(
+            route: .avPlayer, requiresFFmpeg: false, isRemote: true, isExoticRemote: false
+        ))
+        XCTAssertFalse(PreparedGaplessPolicy.canPrepareInActiveHost(
+            route: .avPlayer, requiresFFmpeg: false, isRemote: true, isExoticRemote: true
+        ))
+        XCTAssertFalse(PreparedGaplessPolicy.canPrepareInActiveHost(
+            route: .avPlayer, requiresFFmpeg: true, isRemote: false, isExoticRemote: false
+        ))
+        XCTAssertTrue(PreparedGaplessPolicy.canPrepareInActiveHost(
+            route: .libavcodec, requiresFFmpeg: false, isRemote: true, isExoticRemote: true
+        ))
+    }
+}
