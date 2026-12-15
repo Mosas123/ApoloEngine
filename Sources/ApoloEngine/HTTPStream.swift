@@ -10,6 +10,60 @@ import AetherLibavutil
 /// time, so FFmpeg can start after the first chunk instead of waiting for the
 /// whole file. Servers that ignore `Range` (200 with the full body) are
 /// served from memory. Live/segmented streams are out of scope.
+/// Cancels only the active range fetch. It is intentionally separate from
+/// `FiniteReadCancellation`, which retires the whole source lifetime.
+final class InFlightReadCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: (id: UInt64, task: URLSessionDataTask, waiter: DispatchSemaphore)?
+    private var cancelledIDs: Set<UInt64> = []
+    private var nextID: UInt64 = 0
+    private var generation: UInt64 = 0
+
+    func register(task: URLSessionDataTask, waiter: DispatchSemaphore) -> UInt64 {
+        lock.lock()
+        nextID &+= 1
+        let id = nextID
+        current = (id, task, waiter)
+        lock.unlock()
+        return id
+    }
+
+    func finish(_ id: UInt64) {
+        lock.lock()
+        if current?.id == id { current = nil }
+        cancelledIDs.remove(id)
+        lock.unlock()
+    }
+
+    func isCancelled(_ id: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelledIDs.contains(id)
+    }
+
+    var currentGeneration: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation
+    }
+
+    func cancelCurrent() {
+        lock.lock()
+        guard let active = current else {
+            lock.unlock()
+            return
+        }
+        current = nil
+        cancelledIDs.insert(active.id)
+        generation &+= 1
+        lock.unlock()
+        active.waiter.signal()
+        active.task.cancel()
+    }
+}
+
+private struct HTTPReadCancelled: Error {}
+
 final class HTTPStream: @unchecked Sendable {
     private let url: URL
     private let headers: [String: String]
@@ -19,6 +73,7 @@ final class HTTPStream: @unchecked Sendable {
     private let transferBudget: B06TransferBudget
     private let diagnostics: AudioDiagnostics?
     private let cancellation: FiniteReadCancellation?
+    private let readCancellation = InFlightReadCancellation()
     private let chunkSize = 1 << 20
     private let lock = NSLock()
 
@@ -110,6 +165,12 @@ final class HTTPStream: @unchecked Sendable {
     deinit {
         discardPrefetch()
         session.invalidateAndCancel()
+    }
+
+    /// Cancels only the in-flight range fetch; the source remains open and
+    /// reusable for a subsequent seek/read.
+    func cancelInFlightRead() {
+        readCancellation.cancelCurrent()
     }
 
     /// True when the transport failed (as opposed to a clean end of file).
@@ -297,7 +358,9 @@ final class HTTPStream: @unchecked Sendable {
     private static let maxTransientRetries = 2
 
     private func fetch(from start: Int64) -> Bool {
+        let prefetchGeneration = readCancellation.currentGeneration
         if promotePrefetch(at: start) { return true }
+        if readCancellation.currentGeneration != prefetchGeneration { return false }
         if cancellation?.isCancelled == true {
             fail(URLError(.cancelled))
             return false
@@ -325,6 +388,10 @@ final class HTTPStream: @unchecked Sendable {
             let requestStarted = DispatchTime.now().uptimeNanoseconds
             switch requestRange(from: start, through: end) {
             case .failure(let error):
+                if error is HTTPReadCancelled {
+                    diagnostics?.emit("http.range.cancelled start=\(start)")
+                    return false
+                }
                 cancellation?.tracePhase("fetch.failure.enter")
                 diagnostics?.emit(
                     "http.range start=\(start) status=networkError "
@@ -535,11 +602,19 @@ final class HTTPStream: @unchecked Sendable {
             return false
         }
         prefetched = nil
+        let waiter = slot.result.speculativeWake ?? slot.waiter
+        let readTicket = readCancellation.register(task: slot.task, waiter: waiter)
+        defer { readCancellation.finish(readTicket) }
         cancellation.tracePhase("prefetch.beforeWait")
         let deadline = DispatchTime.now() + 5
         let ready = (slot.result.speculativeWake?.wait(timeout: deadline)
                      ?? slot.waiter.wait(timeout: deadline)) == .success
         cancellation.tracePhase("prefetch.afterWait")
+        if readCancellation.isCancelled(readTicket) {
+            cancellation.finish(slot.task)
+            removeRangeFetch(slot.task, result: slot.result, abort: URLError(.cancelled))
+            return false
+        }
         // The token owns Foundation cancellation when it retires the source.
         // Do not call task.cancel() again on the awakened AVIO reader.
         // An independent speculative timeout still retires its own task.
@@ -597,6 +672,8 @@ final class HTTPStream: @unchecked Sendable {
         from start: Int64, through end: Int64
     ) -> Result<(HTTPURLResponse, Data, B06DiskSpool?), Error> {
         let (task, result, semaphore) = makeRangeFetch(start: start, end: end, speculative: false)
+        let readTicket = readCancellation.register(task: task, waiter: semaphore)
+        defer { readCancellation.finish(readTicket) }
         if let cancellation {
             guard cancellation.start(task, waiter: semaphore) else {
                 removeRangeFetch(task, result: result, abort: URLError(.cancelled))
@@ -615,6 +692,12 @@ final class HTTPStream: @unchecked Sendable {
         cancellation?.tracePhase("request.beforeWait")
         let wait = semaphore.wait(timeout: .now() + 60)
         cancellation?.tracePhase("request.afterWait")
+        // A per-read cancellation wakes the waiter without retiring the
+        // lifetime token. The caller (seek/stop) owns the retry/seek decision.
+        if readCancellation.isCancelled(readTicket) {
+            removeRangeFetch(task, result: result, abort: URLError(.cancelled))
+            return .failure(HTTPReadCancelled())
+        }
         // Cancellation wakes the waiter directly, even if Foundation has not
         // delivered completion. A late result is private to this request.
         if cancellation?.isCancelled == true {
@@ -1332,6 +1415,10 @@ final class HTTPTransport: @unchecked Sendable {
 
     var originalRepresentationMetadata: HTTPStream.OriginalRepresentation? {
         stream?.originalRepresentationMetadata
+    }
+
+    func cancelPendingRead() {
+        stream?.cancelInFlightRead()
     }
 
     func close() {
