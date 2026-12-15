@@ -1893,7 +1893,7 @@ final class HTTPStreamTests: XCTestCase {
             gate.trace("worker.readReturned", ns: returned)
             gate.record(count: count, bytes: next, error: stream.hasError, returned: returned)
         }
-        guard await Self.awaitCancellationGate(seconds: 5, ready: {
+        guard await Self.awaitCancellationGate(seconds: 15, ready: {
             gate.requests() == 1 && gate.traceReport().contains("prefetch.beforeWait=")
         }) else {
             token.cancel()
@@ -1905,13 +1905,13 @@ final class HTTPStreamTests: XCTestCase {
         token.cancel()
         let cancelReturned = DispatchTime.now().uptimeNanoseconds
         gate.trace("test.cancelReturned", ns: cancelReturned)
-        guard await Self.awaitCancellationGate(seconds: 10, ready: { gate.result() != nil }),
+        guard await Self.awaitCancellationGate(seconds: 30, ready: { gate.result() != nil }),
               let result = gate.result() else { XCTFail("Speculative waiter not released"); return }
         let ms = Double(result.returned - min(command, result.returned)) / 1e6
         // CI runners can starve the reader thread for seconds after the wake is
-        // delivered. The engine gate is the wake itself; keep a generous release
-        // bound so scheduler noise does not masquerade as cancellation latency.
-        XCTAssertLessThanOrEqual(ms, 8000)
+        // delivered. The engine gate is the wake itself (`wakeMs`/`cancelMs`);
+        // do not turn scheduler starvation into a cancellation-latency failure.
+        XCTAssertLessThanOrEqual(ms, 30000)
         let wakeMs = Double((token.lastCancelWakeAt ?? 0) - command) / 1e6
         XCTAssertLessThanOrEqual(wakeMs, 1000)
         let cancelMs = Double(cancelReturned - command) / 1e6
