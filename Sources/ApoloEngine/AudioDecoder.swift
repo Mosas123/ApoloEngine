@@ -60,6 +60,7 @@ final class AudioDecoder: @unchecked Sendable {
 
     private var passthroughMode: PassthroughMode = .decode
     private var passthroughFormat: CMAudioFormatDescription?
+    private(set) var eac3JOCPassthrough = false
     private var processingChain: AudioProcessingChain?
 
     var processingSettings: EqualizerSettings = .flat
@@ -334,8 +335,10 @@ final class AudioDecoder: @unchecked Sendable {
                    entry.carriesJOC {
                     passthroughFormat = entry.description
                     passthroughMode = .passthrough
+                    eac3JOCPassthrough = true
                 } else {
                     passthroughMode = .decode
+                    eac3JOCPassthrough = false
                     do {
                         let accepted = try send(packet, to: codecContext)
                         av_packet_unref(packet)
@@ -459,6 +462,7 @@ final class AudioDecoder: @unchecked Sendable {
         formatDescription = nil
         replayPCMFormat = nil
         passthroughFormat = nil
+        eac3JOCPassthrough = false
         processingChain = nil
         seekRampFrames = 0
         seekRampConsumedFrames = 0

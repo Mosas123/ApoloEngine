@@ -114,6 +114,9 @@ public struct PlaybackDiagnostics: Sendable, Equatable {
     public let sampleRate: Int?
     public let channels: Int?
     public let isAtmos: Bool
+    /// FFmpeg route only: true when E-AC-3 was passed through with dec3 JOC.
+    /// nil on AVPlayer (system chooses the output) and non-Atmos routes.
+    public let eac3JOCPassthrough: Bool?
     public let duration: TimeInterval
     public let state: PlaybackState
 
@@ -124,6 +127,7 @@ public struct PlaybackDiagnostics: Sendable, Equatable {
         sampleRate: Int?,
         channels: Int?,
         isAtmos: Bool,
+        eac3JOCPassthrough: Bool? = nil,
         duration: TimeInterval,
         state: PlaybackState
     ) {
@@ -133,6 +137,7 @@ public struct PlaybackDiagnostics: Sendable, Equatable {
         self.sampleRate = sampleRate
         self.channels = channels
         self.isAtmos = isAtmos
+        self.eac3JOCPassthrough = eac3JOCPassthrough
         self.duration = duration
         self.state = state
     }
