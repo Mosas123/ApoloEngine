@@ -6,6 +6,11 @@ import AetherLibavutil
 protocol AudioTransport: AnyObject, Sendable {
     var context: UnsafeMutablePointer<AVIOContext>? { get }
     func close()
+    func cancelPendingRead()
+}
+
+extension AudioTransport {
+    func cancelPendingRead() {}
 }
 
 extension HTTPTransport: AudioTransport {}

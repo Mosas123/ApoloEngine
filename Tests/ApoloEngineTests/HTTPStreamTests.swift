@@ -681,6 +681,41 @@ final class HTTPStreamTests: XCTestCase {
         // replacement for the absolute HTTP deadline above.
     }
 
+    func testPerReadCancellationWakesBlockedRangeWithoutRetiringLifetime() async {
+        let gate = CancellationReadGate()
+        let token = FiniteReadCancellation()
+        defer { token.cancel() }
+        CancellationURLProtocol.install(gate)
+        defer { CancellationURLProtocol.remove(gate) }
+        let stream = HTTPStream(url: URL(string: "https://cancel.local/blocked")!,
+                                headers: [:], configuration: makeCancellationConfiguration(),
+                                cancellation: token)
+        let reader = DispatchQueue(label: "g21.per-read-cancel", qos: .userInitiated)
+        reader.async {
+            var bytes = [UInt8](repeating: 0xee, count: 4)
+            let count = bytes.withUnsafeMutableBufferPointer {
+                stream.read(into: $0.baseAddress!, count: $0.count)
+            }
+            gate.record(count: count, bytes: bytes, error: stream.hasError,
+                        returned: DispatchTime.now().uptimeNanoseconds)
+        }
+        guard await Self.awaitCancellationGate(seconds: 5, ready: { gate.requests() > 0 }) else {
+            XCTFail("Blocked Range did not start")
+            return
+        }
+        stream.cancelInFlightRead()
+        guard await Self.awaitCancellationGate(seconds: 10, ready: { gate.result() != nil }),
+              let result = gate.result() else {
+            XCTFail("Per-read cancel did not wake blocked Range")
+            return
+        }
+        XCTAssertEqual(result.count, 0)
+        XCTAssertEqual(result.bytes, [0xee, 0xee, 0xee, 0xee])
+        XCTAssertFalse(result.error, "per-read cancel must not fail the source")
+        XCTAssertFalse(token.isCancelled)
+        XCTAssertEqual(gate.requests(), 1)
+    }
+
     @MainActor
     func testFiniteEngineStopDuringColdProbe() async throws {
         try await exerciseFiniteEngineCancellation(cached: false, replace: false)
