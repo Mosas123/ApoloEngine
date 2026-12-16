@@ -27,9 +27,9 @@ final class PCMTransitionBoundaryTests: XCTestCase {
         ))
         XCTAssertEqual(joined.count, (frames * 2) * 2)
         // Last sample of the outgoing part is faded to ~zero.
-        XCTAssertEqual(abs(joined[(frames * 2 - 1) * 2]), 0, accuracy: 0.02)
+        XCTAssertEqual(abs(joined[(frames * 2) - 1]), 0, accuracy: 0.02)
         // First sample of incoming is faded from zero.
-        XCTAssertEqual(abs(joined[frames * 2 * 2]), 0, accuracy: 0.001)
+        XCTAssertEqual(abs(joined[frames * 2]), 0, accuracy: 0.001)
     }
 
     func testEmergencyRejectsOutOfRangeFade() {
