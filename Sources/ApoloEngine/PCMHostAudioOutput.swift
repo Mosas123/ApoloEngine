@@ -13,6 +13,9 @@ final class PCMHostAudioOutput: HostAudioOutput, @unchecked Sendable {
     private var requestQueue: DispatchQueue?
     private var timeObservers: [UUID: DispatchSourceTimer] = [:]
     private var volumeValue: Float = 1
+    private var fallback: AVSampleBufferHostOutput?
+    private var flushHandler: (@Sendable (Double?) -> Void)?
+    private var fallbackFlushObserver: NSObjectProtocol?
 
     init(format: PCMTransitionFormat = .stereo48k) {
         self.format = format
@@ -20,40 +23,94 @@ final class PCMHostAudioOutput: HostAudioOutput, @unchecked Sendable {
         self.output = PCMTransitionOutput(format: format, renderer: renderer)
     }
 
-    var isReadyForMoreMediaData: Bool { renderer.canAccept }
+    var isReadyForMoreMediaData: Bool {
+        if let fallback { return fallback.isReadyForMoreMediaData }
+        return renderer.canAccept
+    }
 
     var volume: Float {
         get { lock.lock(); defer { lock.unlock() }; return volumeValue }
         set {
             lock.lock()
             volumeValue = newValue
+            let activeFallback = fallback
             lock.unlock()
             renderer.volume = newValue
+            activeFallback?.volume = newValue
         }
     }
 
-    var rate: Float { renderer.isPlaying ? 1 : 0 }
+    var rate: Float {
+        if let fallback { return fallback.rate }
+        return renderer.isPlaying ? 1 : 0
+    }
 
     var delaysRateChangeUntilHasSufficientMediaData: Bool {
-        get { false }
-        set { _ = newValue }
+        get { fallback?.delaysRateChangeUntilHasSufficientMediaData ?? false }
+        set {
+            let activeFallback = fallback
+            activeFallback?.delaysRateChangeUntilHasSufficientMediaData = newValue
+        }
+    }
+
+    private func bufferMatchesFormat(_ buffer: CMSampleBuffer) -> Bool {
+        guard let description = CMSampleBufferGetFormatDescription(buffer),
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee
+        else { return false }
+        return Int(asbd.mSampleRate) == format.sampleRate
+            && Int(asbd.mChannelsPerFrame) == format.channels
+    }
+
+    private func ensureFallback() -> AVSampleBufferHostOutput {
+        lock.lock()
+        if let fallback {
+            lock.unlock()
+            return fallback
+        }
+        let created = AVSampleBufferHostOutput()
+        created.volume = volumeValue
+        let handler = flushHandler
+        fallback = created
+        lock.unlock()
+        if let handler {
+            let observer = created.observeAutomaticFlushes(handler)
+            lock.lock()
+            fallbackFlushObserver = observer
+            lock.unlock()
+        }
+        return created
     }
 
     func enqueue(_ buffer: CMSampleBuffer) {
-        guard let description = CMSampleBufferGetFormatDescription(buffer),
-              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
-              Int(asbd.mSampleRate) == format.sampleRate,
-              Int(asbd.mChannelsPerFrame) == format.channels else { return }
+        guard bufferMatchesFormat(buffer) else {
+            // R6.2 safe fallback: a format outside the currently supported
+            // PCM profile goes back to AVSampleBuffer instead of silently
+            // dropping audio.
+            ensureFallback().enqueue(buffer)
+            requestNextIfNeeded()
+            return
+        }
         guard output.accept(buffer) > 0 else { return }
         requestNextIfNeeded()
     }
 
     func flush() {
+        if let fallback {
+            fallback.flush()
+            return
+        }
         output.flush()
         renderer.stop()
     }
 
     func requestMediaDataWhenReady(on queue: DispatchQueue, using block: @escaping () -> Void) {
+        let activeFallback: AVSampleBufferHostOutput? = {
+            lock.lock(); defer { lock.unlock() }; return fallback
+        }()
+        if let activeFallback {
+            activeFallback.requestMediaDataWhenReady(on: queue, using: block)
+            return
+        }
         lock.lock()
         requestBlock = block
         requestQueue = queue
@@ -65,7 +122,9 @@ final class PCMHostAudioOutput: HostAudioOutput, @unchecked Sendable {
         lock.lock()
         requestBlock = nil
         requestQueue = nil
+        let activeFallback = fallback
         lock.unlock()
+        activeFallback?.stopRequestingMediaData()
     }
 
     private func requestNextIfNeeded() {
@@ -79,10 +138,15 @@ final class PCMHostAudioOutput: HostAudioOutput, @unchecked Sendable {
     }
 
     func currentTime() -> CMTime {
-        CMTime(seconds: renderer.currentTimeSeconds(), preferredTimescale: 600)
+        if let fallback { return fallback.currentTime() }
+        return CMTime(seconds: renderer.currentTimeSeconds(), preferredTimescale: 600)
     }
 
     func setRate(_ rate: Float, time: CMTime) {
+        if let fallback {
+            fallback.setRate(rate, time: time)
+            return
+        }
         if rate > 0 {
             renderer.play()
         } else {
@@ -119,6 +183,16 @@ final class PCMHostAudioOutput: HostAudioOutput, @unchecked Sendable {
     }
 
     func observeAutomaticFlushes(_ handler: @escaping @Sendable (Double?) -> Void) -> NSObjectProtocol? {
-        nil
+        lock.lock()
+        flushHandler = handler
+        let activeFallback = fallback
+        lock.unlock()
+        return activeFallback?.observeAutomaticFlushes(handler)
+    }
+
+    deinit {
+        if let fallbackFlushObserver {
+            NotificationCenter.default.removeObserver(fallbackFlushObserver)
+        }
     }
 }
