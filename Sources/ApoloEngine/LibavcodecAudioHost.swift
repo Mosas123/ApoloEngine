@@ -2801,6 +2801,11 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         recoveredCommittedFrames = 0
         finiteCommittedOriginFrames = nil
         let closed = measured ? DispatchTime.now().uptimeNanoseconds : 0
+        // Retiring a host must also cancel a successor preload reservation
+        // that has not been promoted yet. Leaving that token alive lets a
+        // blocked HTTP open outlive reset/replace and can stall teardown or
+        // the next load (the flaky ReplaceDuringBlockedOpen timeout).
+        finiteLifetime?.invalidate()
         finiteCancellation = nil
         finiteLifetime = nil
         awaitingSuccessorPCM = false
