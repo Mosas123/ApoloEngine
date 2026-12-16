@@ -1102,12 +1102,14 @@ final class HTTPStreamTests: XCTestCase {
         MockURLProtocol.supportsRange = true
         MockURLProtocol.payload = makeWAV(sampleRate: 48_000, seconds: 0.25)
         let events = DiagnosticEvents()
+        let sink = BoundarySinkRecorder()
         let gapless = GaplessTransitionConfiguration(pcmTransitionEnabled: true)
         let engine = ApoloEngine(
             managesSystemMediaControls: false,
             managesAudioSession: false,
             requiresFFmpeg: true,
-            gaplessConfiguration: gapless
+            gaplessConfiguration: gapless,
+            boundaryRecordSink: sink
         )
         engine.finiteHTTPConfiguration = makeConfiguration()
         engine.volume = 0
@@ -1131,6 +1133,8 @@ final class HTTPStreamTests: XCTestCase {
         XCTAssertEqual(engine.currentTrack?.url, next)
         XCTAssertEqual(engine.loadEpoch, epoch)
         XCTAssertTrue(events.snapshot().contains("renderer.finiteSuccessorCommitted epoch=\(epoch)"))
+        XCTAssertEqual(sink.records().count, 1)
+        XCTAssertEqual(sink.records().first?.outgoingRate, 48_000)
     }
 
     @MainActor
@@ -4128,5 +4132,22 @@ private final class MockURLProtocol: URLProtocol {
         let lower = max(0, min(start, total))
         let upper = max(lower, min(end + 1, total))
         return lower..<upper
+    }
+}
+
+private final class BoundarySinkRecorder: BoundaryRecordSink, @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [BoundaryRecord] = []
+
+    func record(_ record: BoundaryRecord) {
+        lock.lock()
+        values.append(record)
+        lock.unlock()
+    }
+
+    func records() -> [BoundaryRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        return values
     }
 }

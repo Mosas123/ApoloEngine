@@ -814,10 +814,11 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         onTrackChange: @escaping @Sendable (ApoloTrack, UInt64, FinitePublicationStamp?) -> Void,
         diagnostics: AudioDiagnostics = AudioDiagnostics(),
         playbackStabilityConfiguration: PlaybackStabilityConfiguration = .inert,
-        gaplessConfiguration: GaplessTransitionConfiguration = .inert
+        gaplessConfiguration: GaplessTransitionConfiguration = .inert,
+        boundaryRecordSink: BoundaryRecordSink = InertBoundaryRecordSink()
     ) {
         self.audioOutput = gaplessConfiguration.pcmTransitionEnabled
-            ? PCMHostAudioOutput()
+            ? PCMHostAudioOutput(boundarySink: boundaryRecordSink)
             : AVSampleBufferHostOutput()
         self.onState = onState
         self.onTime = onTime

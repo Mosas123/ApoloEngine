@@ -60,6 +60,7 @@ public final class ApoloEngine {
     private let expandedRemotePrefetch: Bool
     public let playbackStabilityConfiguration: PlaybackStabilityConfiguration
     public let gaplessConfiguration: GaplessTransitionConfiguration
+    public let boundaryRecordSink: BoundaryRecordSink
     @ObservationIgnored var finiteBoundedReceiveEnabled = false
     @ObservationIgnored var finiteCommittedPrefixEnabled = false
     @ObservationIgnored var finiteSourceRenewal: ((ApoloTrack) -> FiniteSourceRenewal?)?
@@ -96,12 +97,14 @@ public final class ApoloEngine {
         prefetchRemoteRanges: Bool = false,
         expandedRemotePrefetch: Bool = false,
         playbackStabilityConfiguration: PlaybackStabilityConfiguration = .standard,
-        gaplessConfiguration: GaplessTransitionConfiguration = .inert
+        gaplessConfiguration: GaplessTransitionConfiguration = .inert,
+        boundaryRecordSink: BoundaryRecordSink = InertBoundaryRecordSink()
     ) {
         self.managesSystemMediaControls = managesSystemMediaControls
         self.requiresFFmpeg = requiresFFmpeg
         self.playbackStabilityConfiguration = playbackStabilityConfiguration
         self.gaplessConfiguration = gaplessConfiguration
+        self.boundaryRecordSink = boundaryRecordSink
         finitePrefetchEnabled = prefetchRemoteRanges
         let useExpandedPrefetch = prefetchRemoteRanges && expandedRemotePrefetch
         self.expandedRemotePrefetch = useExpandedPrefetch
@@ -229,7 +232,8 @@ public final class ApoloEngine {
             },
             diagnostics: diagnosticEvents,
             playbackStabilityConfiguration: playbackStabilityConfiguration,
-            gaplessConfiguration: gaplessConfiguration
+            gaplessConfiguration: gaplessConfiguration,
+            boundaryRecordSink: boundaryRecordSink
         )
     }
 

@@ -19,12 +19,19 @@ final class PCMHostAudioOutput: HostAudioOutput, @unchecked Sendable {
     private var fallback: AVSampleBufferHostOutput?
     private var flushHandler: (@Sendable (Double?) -> Void)?
     private var fallbackFlushObserver: NSObjectProtocol?
+    private let boundarySink: BoundaryRecordSink
+    private var pendingDecision: PCMBoundaryDecision?
+    private var scheduledFrames: Int64 = 0
 
-    init(format: PCMTransitionFormat = .stereo48k) {
+    init(
+        format: PCMTransitionFormat = .stereo48k,
+        boundarySink: BoundaryRecordSink = InertBoundaryRecordSink()
+    ) {
         self.format = format
         self.renderer = AVAudioEnginePCMRenderer(format: format)
         self.output = PCMTransitionOutput(format: format, renderer: renderer)
         self.boundaryBuffer = PCMTransitionBoundaryBuffer(format: format)
+        self.boundarySink = boundarySink
     }
 
     var isReadyForMoreMediaData: Bool {
@@ -97,8 +104,13 @@ final class PCMHostAudioOutput: HostAudioOutput, @unchecked Sendable {
         }
         if let tail = pendingTail {
             pendingTail = nil
+            let decision = pendingDecision
             let policy = pendingPolicy ?? .albumExact
             pendingPolicy = nil
+            pendingDecision = nil
+            if let decision {
+                emitBoundary(decision: decision, tailSamples: tail.count)
+            }
             let headCount = min(tail.count, samples.count)
             let head = Array(samples.prefix(headCount))
             let rest = Array(samples.dropFirst(headCount))
@@ -128,6 +140,32 @@ final class PCMHostAudioOutput: HostAudioOutput, @unchecked Sendable {
     private func enqueuePCM(_ samples: [Float]) {
         guard !samples.isEmpty else { return }
         _ = output.accept(samples: samples)
+        scheduledFrames += Int64(samples.count / format.channels)
+    }
+
+    private func emitBoundary(decision: PCMBoundaryDecision, tailSamples: Int) {
+        let outgoingEnd = scheduledFrames + Int64(tailSamples / format.channels)
+        let incomingStart = outgoingEnd
+            + Int64(decision.gapSamples) - Int64(decision.overlapSamples)
+        var flags: BoundaryFlags = []
+        if decision.reloadRequired { flags.insert(.reloadRequired) }
+        if decision.policy == .emergencyMicrofade { flags.insert(.truePeakRequired) }
+        let record = BoundaryRecord(
+            epoch: 0,
+            queueEntryID: 0,
+            outgoingID: 0,
+            incomingID: 0,
+            outgoingEndSample: outgoingEnd,
+            incomingStartSample: incomingStart,
+            policy: decision.policy,
+            fallback: decision.fallback,
+            outgoingRate: UInt32(format.sampleRate),
+            incomingRate: UInt32(format.sampleRate),
+            outgoingChannels: UInt8(format.channels),
+            incomingChannels: UInt8(format.channels),
+            flags: flags
+        )
+        boundarySink.record(record)
     }
 
     /// Called by the host immediately before the first buffer of a prepared
@@ -139,6 +177,7 @@ final class PCMHostAudioOutput: HostAudioOutput, @unchecked Sendable {
         guard !tail.isEmpty else { return }
         pendingTail = tail
         pendingPolicy = decision.policy
+        pendingDecision = decision
     }
 
     /// Flushes an unpaired outgoing tail at normal EOF (no successor).
@@ -160,6 +199,7 @@ final class PCMHostAudioOutput: HostAudioOutput, @unchecked Sendable {
         boundaryBuffer.clear()
         pendingTail = nil
         pendingPolicy = nil
+        pendingDecision = nil
         output.flush()
         renderer.stop()
     }
