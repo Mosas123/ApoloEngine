@@ -62,6 +62,13 @@ final class PCMTransitionOutput: @unchecked Sendable {
         return total
     }
 
+    func flush() {
+        while ring.countFrames > 0 {
+            let frames = ring.tryRead(into: scratch, maxFrames: maxPumpFrames)
+            if frames <= 0 { break }
+        }
+    }
+
     func play() { renderer.play() }
     func pause() { renderer.pause() }
     func stop() { renderer.stop() }
