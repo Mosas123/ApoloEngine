@@ -933,7 +933,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             audioOutput.setRate(0, time: audioOutput.currentTime())
             audioOutput.stopRequestingMediaData()
             requesting = false
-            renderer.flush()
+            audioOutput.flush()
             started = false
             finishToken &+= 1
             awaitingManualRouteRecovery = true
@@ -964,7 +964,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             guard acceptsControl(lifetime: lifetime) else { return false }
             // Apple recommends an explicit flush on the enqueue queue after
             // an automatic flush to discard any stranded future samples.
-            renderer.flush()
+            audioOutput.flush()
             started = false
             timelineEnd = absolute
             finishToken &+= 1
@@ -1308,7 +1308,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 // the old code resumed rate=1 here, before the first new PCM.
                 // First PCM now re-arms playback with the preroll gate.
                 self.audioOutput.setRate(0, time: self.audioOutput.currentTime())
-                self.renderer.flush()
+                self.audioOutput.flush()
                 self.started = false
                 self.timelineEnd = target
                 self.finishToken &+= 1
@@ -1381,7 +1381,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         audioOutput.stopRequestingMediaData()
         if recoveredSession {
             audioOutput.setRate(0, time: audioOutput.currentTime())
-            renderer.flush()
+            audioOutput.flush()
             finishToken &+= 1
             wantsToPlay = false
             recoveredFailed = true
@@ -2327,7 +2327,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         requesting = false
         audioOutput.stopRequestingMediaData()
         audioOutput.setRate(0, time: audioOutput.currentTime())
-        renderer.flush()
+        audioOutput.flush()
         finishToken &+= 1
         retireRecoveredOwner()
         publish(.failed(reason))
@@ -2767,7 +2767,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         isLive = false
         requesting = false
         audioOutput.stopRequestingMediaData()
-        renderer.flush()
+        audioOutput.flush()
         let flushed = measured ? DispatchTime.now().uptimeNanoseconds : 0
         audioOutput.setRate(0, time: .zero)
         decoder?.close()

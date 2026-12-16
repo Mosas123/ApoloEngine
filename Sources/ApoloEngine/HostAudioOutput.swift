@@ -9,6 +9,7 @@ protocol HostAudioOutput: AnyObject, Sendable {
     var rate: Float { get }
     var delaysRateChangeUntilHasSufficientMediaData: Bool { get set }
     func enqueue(_ buffer: CMSampleBuffer)
+    func flush()
     func requestMediaDataWhenReady(on queue: DispatchQueue, using block: @escaping () -> Void)
     func stopRequestingMediaData()
     func currentTime() -> CMTime
@@ -46,6 +47,10 @@ final class AVSampleBufferHostOutput: HostAudioOutput, @unchecked Sendable {
 
     func enqueue(_ buffer: CMSampleBuffer) {
         renderer.enqueue(buffer)
+    }
+
+    func flush() {
+        renderer.flush()
     }
 
     func requestMediaDataWhenReady(
