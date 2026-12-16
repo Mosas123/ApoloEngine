@@ -648,7 +648,7 @@ enum RendererFlushPolicy {
 }
 
 final class LibavcodecAudioHost: @unchecked Sendable {
-    private let audioOutput: any HostAudioOutput = AVSampleBufferHostOutput()
+    private let audioOutput: any HostAudioOutput
     private let queue = DispatchQueue(
         label: "com.apolo.engine.audio",
         qos: .userInitiated
@@ -813,8 +813,12 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         onTime: @escaping @Sendable (TimeInterval, UInt64, FinitePublicationStamp?) -> Void,
         onTrackChange: @escaping @Sendable (ApoloTrack, UInt64, FinitePublicationStamp?) -> Void,
         diagnostics: AudioDiagnostics = AudioDiagnostics(),
-        playbackStabilityConfiguration: PlaybackStabilityConfiguration = .inert
+        playbackStabilityConfiguration: PlaybackStabilityConfiguration = .inert,
+        gaplessConfiguration: GaplessTransitionConfiguration = .inert
     ) {
+        self.audioOutput = gaplessConfiguration.pcmTransitionEnabled
+            ? PCMHostAudioOutput()
+            : AVSampleBufferHostOutput()
         self.onState = onState
         self.onTime = onTime
         self.onTrackChange = onTrackChange
