@@ -37,6 +37,18 @@ final class PCMTransitionOutputTests: XCTestCase {
         XCTAssertEqual(output.currentTimeSeconds, 1.5)
     }
 
+    func testOutputSoakRepeatedBuffersLeavesNoResidue() throws {
+        let renderer = FakeRenderer()
+        let output = PCMTransitionOutput(renderer: renderer)
+        let samples: [Float] = [0.25, -0.25, 0.5, -0.5]
+        let buffer = try makePCMBuffer(samples: samples)
+        for _ in 0 ..< 200 {
+            XCTAssertEqual(output.accept(buffer), 2)
+            XCTAssertEqual(output.ring.countFrames, 0)
+        }
+        XCTAssertEqual(renderer.enqueued.count, 200 * samples.count)
+    }
+
     func testRefusedRendererLeavesRingBounded() throws {
         let renderer = FakeRenderer()
         renderer.refused = true
