@@ -1584,6 +1584,20 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         }
     }
 
+    /// Reset path: detach the decoder that owns an in-flight dedicated read
+    /// and let decodeQueue close it once the canceled read returns. Host reset
+    /// must never block on decodeQueue.sync while a caller is replacing a
+    /// source.
+    private func detachDedicatedReadForReset() -> AudioDecoder? {
+        guard playbackStabilityConfiguration.dedicatedDecodeQueueEnabled else { return nil }
+        readGeneration &+= 1
+        pendingDedicatedRead = nil
+        guard readInFlight, let decoder else { return nil }
+        decoder.cancelPendingRead()
+        readInFlight = false
+        return decoder
+    }
+
     /// Called on the host queue before any control/decoder operation. It wakes
     /// and drains a dedicated read so the decoder can be touched exclusively
     /// by the host queue for seek/close/update.
@@ -2785,14 +2799,18 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         let epoch = measured ? currentPlaybackEpoch : 0
         let hadDecoder = decoder != nil
         let begin = measured ? DispatchTime.now().uptimeNanoseconds : 0
-        cancelDedicatedReadIfNeeded()
+        let retiringDecoder = detachDedicatedReadForReset()
         isLive = false
         requesting = false
         audioOutput.stopRequestingMediaData()
         audioOutput.flush()
         let flushed = measured ? DispatchTime.now().uptimeNanoseconds : 0
         audioOutput.setRate(0, time: .zero)
-        decoder?.close()
+        if let retiringDecoder {
+            decodeQueue.async { retiringDecoder.close() }
+        } else {
+            decoder?.close()
+        }
         decoder = nil
         retireRecoveredOwner()
         recoveredSession = false
