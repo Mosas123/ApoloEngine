@@ -36,6 +36,7 @@ jobs:
           set -o pipefail
           xcodebuild test \
             -scheme ApoloEngine \
+            -parallel-testing-enabled NO \
             -destination "platform=iOS Simulator,name=${{ steps.sim.outputs.name }}" \
             -derivedDataPath .build/DerivedData-ASan \
             ARCHS=arm64 \
@@ -74,6 +75,7 @@ jobs:
           set -o pipefail
           xcodebuild test \
             -scheme ApoloEngine \
+            -parallel-testing-enabled NO \
             -destination "platform=iOS Simulator,name=${{ steps.sim.outputs.name }}" \
             -derivedDataPath .build/DerivedData-TSan \
             ARCHS=arm64 \
