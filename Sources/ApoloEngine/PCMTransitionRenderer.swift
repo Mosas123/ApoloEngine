@@ -39,6 +39,10 @@ final class AVAudioEnginePCMRenderer: PCMTransitionRendering, @unchecked Sendabl
 
     var isPlaying: Bool { player.isPlaying }
     var canAccept: Bool { true }
+    var volume: Float {
+        get { player.volume }
+        set { player.volume = newValue }
+    }
 
     func prepare() throws {
         lock.lock()
