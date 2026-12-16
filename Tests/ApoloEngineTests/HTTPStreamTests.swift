@@ -1098,6 +1098,42 @@ final class HTTPStreamTests: XCTestCase {
     }
 
     @MainActor
+    func testPCMHostSuccessorPromotesWithFlagOn() async throws {
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = makeWAV(sampleRate: 48_000, seconds: 0.25)
+        let events = DiagnosticEvents()
+        let gapless = GaplessTransitionConfiguration(pcmTransitionEnabled: true)
+        let engine = ApoloEngine(
+            managesSystemMediaControls: false,
+            managesAudioSession: false,
+            requiresFFmpeg: true,
+            gaplessConfiguration: gapless
+        )
+        engine.finiteHTTPConfiguration = makeConfiguration()
+        engine.volume = 0
+        engine.setDiagnosticHandler { events.append($0) }
+        defer { engine.stop(); engine.setDiagnosticHandler(nil) }
+        let first = URL(string: "https://mock.local/pcm-first-\(UUID().uuidString).flac")!
+        let next = URL(string: "https://mock.local/pcm-next-\(UUID().uuidString).flac")!
+        try await engine.load(url: first, sourceMIMEType: "audio/flac")
+        let epoch = engine.loadEpoch
+        await engine.enqueueNext(ApoloTrack(url: next, sourceMIMEType: "audio/flac"))
+        guard await Self.awaitCancellationGate(seconds: 10, ready: {
+            events.snapshot().contains("renderer.finiteSuccessorFirstPCM epoch=\(epoch)")
+        }) else {
+            XCTFail("PCM successor never committed PCM: \(events.snapshot())")
+            return
+        }
+        let deadline = DispatchTime.now().uptimeNanoseconds + 10_000_000_000
+        while engine.currentTrack?.url != next && DispatchTime.now().uptimeNanoseconds < deadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(engine.currentTrack?.url, next)
+        XCTAssertEqual(engine.loadEpoch, epoch)
+        XCTAssertTrue(events.snapshot().contains("renderer.finiteSuccessorCommitted epoch=\(epoch)"))
+    }
+
+    @MainActor
     func testFiniteSuccessorStopDuringBlockedOpen() async throws {
         try await exerciseBlockedSuccessor(replace: false)
     }
