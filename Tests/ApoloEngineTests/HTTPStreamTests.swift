@@ -1039,6 +1039,33 @@ final class HTTPStreamTests: XCTestCase {
     }
 
     @MainActor
+    func testPCMTransitionHostFallsBackForUnsupportedRate() async throws {
+        MockURLProtocol.supportsRange = true
+        MockURLProtocol.payload = makeWAV(sampleRate: 44_100, seconds: 0.25)
+        let events = DiagnosticEvents()
+        let gapless = GaplessTransitionConfiguration(pcmTransitionEnabled: true)
+        let engine = ApoloEngine(
+            managesSystemMediaControls: false,
+            managesAudioSession: false,
+            requiresFFmpeg: true,
+            gaplessConfiguration: gapless
+        )
+        engine.finiteHTTPConfiguration = makeConfiguration()
+        engine.volume = 0
+        engine.setDiagnosticHandler { events.append($0) }
+        defer { engine.stop(); engine.setDiagnosticHandler(nil) }
+        let url = URL(string: "https://mock.local/pcm-fallback-\(UUID().uuidString).wav")!
+        try await engine.load(url: url, sourceMIMEType: "audio/flac")
+        let epoch = engine.loadEpoch
+        guard await Self.awaitCancellationGate(seconds: 10, ready: {
+            events.snapshot().contains { $0.hasPrefix("renderer.firstPCM epoch=\(epoch) ") }
+        }) else {
+            XCTFail("PCM fallback did not produce firstPCM: \(events.snapshot())")
+            return
+        }
+    }
+
+    @MainActor
     func testFiniteSuccessorPromotesAndCommitsPCM() async throws {
         MockURLProtocol.supportsRange = true
         MockURLProtocol.payload = makeWAV(sampleRate: 48000, seconds: 0.25)
