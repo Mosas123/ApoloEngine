@@ -33,4 +33,30 @@ final class PCMTransitionBoundaryBufferTests: XCTestCase {
         XCTAssertEqual(abs(result.outgoingTail[tail.count - 1]), 0, accuracy: 0.02)
         XCTAssertEqual(abs(result.incomingHead[0]), 0, accuracy: 0.001)
     }
+
+    func testRepeatedBoundariesNeverLoseFrames() {
+        let buffer = PCMTransitionBoundaryBuffer(format: .stereo48k, tailMilliseconds: 1)
+        var totalIn = 0
+        var totalOut = 0
+        for cycle in 0 ..< 50 {
+            let samples = (0 ..< 240).flatMap { _ in
+                [Float(cycle) * 0.001, Float(cycle) * -0.001]
+            }
+            let safe = samples.withUnsafeBufferPointer { buffer.pushOutgoing($0) }
+            totalIn += samples.count
+            totalOut += safe.count
+            let tail = buffer.takeTail()
+            totalOut += tail.count
+            let head = [Float](repeating: 0.25, count: tail.count)
+            let applied = buffer.apply(
+                tail: tail,
+                incomingHead: head,
+                policy: cycle % 2 == 0 ? .albumExact : .emergencyMicrofade
+            )
+            XCTAssertNotNil(applied)
+            totalOut += applied?.incomingHead.count ?? 0
+            totalIn += head.count
+        }
+        XCTAssertEqual(totalOut, totalIn)
+    }
 }
