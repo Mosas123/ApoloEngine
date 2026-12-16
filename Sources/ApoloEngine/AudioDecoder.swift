@@ -61,6 +61,10 @@ final class AudioDecoder: @unchecked Sendable {
     private var passthroughMode: PassthroughMode = .decode
     private var passthroughFormat: CMAudioFormatDescription?
     private(set) var eac3JOCPassthrough = false
+
+    var pcmFormat: PCMTransitionFormat {
+        PCMTransitionFormat(sampleRate: Int(sampleRate), channels: Int(channels))
+    }
     private var processingChain: AudioProcessingChain?
 
     var processingSettings: EqualizerSettings = .flat
