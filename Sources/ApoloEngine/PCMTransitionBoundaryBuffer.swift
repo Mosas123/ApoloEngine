@@ -38,6 +38,10 @@ final class PCMTransitionBoundaryBuffer {
         return tail
     }
 
+    func clear() {
+        held = []
+    }
+
     /// Applies the selected boundary operation to the held tail and the first
     /// input head. Returns the outgoing tail and incoming head after edits.
     func apply(

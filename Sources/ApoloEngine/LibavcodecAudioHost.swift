@@ -1601,6 +1601,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private func finishFiniteAtEnd(reason: String) {
         requesting = false
         audioOutput.stopRequestingMediaData()
+        (audioOutput as? PCMHostAudioOutput)?.finishOutgoing()
         finishToken &+= 1
         let token = finishToken
         let finiteAtEOF = finiteCancellation
@@ -2738,6 +2739,22 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         } catch {
             decoder.close()
             return false
+        }
+
+        if let pcmOutput = audioOutput as? PCMHostAudioOutput {
+            let outgoingFormat = self.decoder?.pcmFormat ?? .stereo48k
+            let incomingFormat = decoder.pcmFormat
+            let rate = Int32(max(1, min(outgoingFormat.sampleRate, incomingFormat.sampleRate)))
+            let outgoingEnd = Int64((timelineEnd * Double(rate)).rounded())
+            let incomingStart = Int64((decoder.startOffsetSeconds * Double(rate)).rounded())
+            let decision = PCMBoundaryPlanner.decide(
+                outgoing: outgoingFormat,
+                incoming: incomingFormat,
+                deltaSamples: Int(incomingStart - outgoingEnd),
+                detectorRejected: false,
+                nextReady: true
+            )
+            pcmOutput.prepareBoundary(decision)
         }
 
         guard lifetime.promote(reservation) else {

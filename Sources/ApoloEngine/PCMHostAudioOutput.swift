@@ -8,6 +8,9 @@ final class PCMHostAudioOutput: HostAudioOutput, @unchecked Sendable {
     let format: PCMTransitionFormat
     private let renderer: AVAudioEnginePCMRenderer
     private let output: PCMTransitionOutput
+    private let boundaryBuffer: PCMTransitionBoundaryBuffer
+    private var pendingTail: [Float]?
+    private var pendingPolicy: BoundaryPolicy?
     private let lock = NSLock()
     private var requestBlock: (() -> Void)?
     private var requestQueue: DispatchQueue?
@@ -21,6 +24,7 @@ final class PCMHostAudioOutput: HostAudioOutput, @unchecked Sendable {
         self.format = format
         self.renderer = AVAudioEnginePCMRenderer(format: format)
         self.output = PCMTransitionOutput(format: format, renderer: renderer)
+        self.boundaryBuffer = PCMTransitionBoundaryBuffer(format: format)
     }
 
     var isReadyForMoreMediaData: Bool {
@@ -82,7 +86,8 @@ final class PCMHostAudioOutput: HostAudioOutput, @unchecked Sendable {
     }
 
     func enqueue(_ buffer: CMSampleBuffer) {
-        guard bufferMatchesFormat(buffer) else {
+        guard bufferMatchesFormat(buffer),
+              let samples = PCMTransitionSampleBridge.extractSamples(from: buffer) else {
             // R6.2 safe fallback: a format outside the currently supported
             // PCM profile goes back to AVSampleBuffer instead of silently
             // dropping audio.
@@ -90,8 +95,61 @@ final class PCMHostAudioOutput: HostAudioOutput, @unchecked Sendable {
             requestNextIfNeeded()
             return
         }
-        guard output.accept(buffer) > 0 else { return }
+        if let tail = pendingTail {
+            pendingTail = nil
+            let policy = pendingPolicy ?? .albumExact
+            pendingPolicy = nil
+            let headCount = min(tail.count, samples.count)
+            let head = Array(samples.prefix(headCount))
+            let rest = Array(samples.dropFirst(headCount))
+            if let applied = boundaryBuffer.apply(
+                tail: tail,
+                incomingHead: head,
+                policy: policy
+            ) {
+                enqueuePCM(applied.outgoingTail)
+                let combined = applied.incomingHead + rest
+                let safe = combined.withUnsafeBufferPointer {
+                    boundaryBuffer.pushOutgoing($0)
+                }
+                enqueuePCM(safe)
+            } else {
+                enqueuePCM(tail)
+                let safe = boundaryBuffer.pushOutgoing(samples.withUnsafeBufferPointer { $0 })
+                enqueuePCM(safe)
+            }
+        } else {
+            let safe = boundaryBuffer.pushOutgoing(samples.withUnsafeBufferPointer { $0 })
+            enqueuePCM(safe)
+        }
         requestNextIfNeeded()
+    }
+
+    private func enqueuePCM(_ samples: [Float]) {
+        guard !samples.isEmpty else { return }
+        _ = output.accept(samples: samples)
+    }
+
+    /// Called by the host immediately before the first buffer of a prepared
+    /// successor is enqueued. The held outgoing tail is applied with the
+    /// planner policy when that first buffer arrives.
+    func prepareBoundary(_ decision: PCMBoundaryDecision) {
+        guard fallback == nil else { return }
+        let tail = boundaryBuffer.takeTail()
+        guard !tail.isEmpty else { return }
+        pendingTail = tail
+        pendingPolicy = decision.policy
+    }
+
+    /// Flushes an unpaired outgoing tail at normal EOF (no successor).
+    func finishOutgoing() {
+        if let tail = pendingTail {
+            pendingTail = nil
+            pendingPolicy = nil
+            enqueuePCM(tail)
+        }
+        let tail = boundaryBuffer.takeTail()
+        enqueuePCM(tail)
     }
 
     func flush() {
@@ -99,6 +157,9 @@ final class PCMHostAudioOutput: HostAudioOutput, @unchecked Sendable {
             fallback.flush()
             return
         }
+        boundaryBuffer.clear()
+        pendingTail = nil
+        pendingPolicy = nil
         output.flush()
         renderer.stop()
     }

@@ -38,6 +38,13 @@ final class PCMTransitionOutput: @unchecked Sendable {
         return written
     }
 
+    @discardableResult
+    func accept(samples: [Float]) -> Int {
+        let written = samples.withUnsafeBufferPointer { ring.tryWrite($0) }
+        if written > 0 { pump() }
+        return written
+    }
+
     /// Moves as many whole frames as the renderer accepts. Returns frames
     /// actually handed to the renderer.
     @discardableResult
