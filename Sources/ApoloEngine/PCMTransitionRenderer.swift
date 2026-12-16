@@ -69,6 +69,10 @@ final class AVAudioEnginePCMRenderer: PCMTransitionRendering, @unchecked Sendabl
 
     @discardableResult
     func enqueue(_ samples: UnsafeBufferPointer<Float>) -> Bool {
+        // AVAudioPlayerNode requires the engine graph to exist before the
+        // first scheduled buffer, including when the host enqueues PCM before
+        // the first play/setRate call.
+        try? prepare()
         let channels = format.channels
         guard samples.count > 0, samples.count % channels == 0 else { return false }
         let frames = samples.count / channels
