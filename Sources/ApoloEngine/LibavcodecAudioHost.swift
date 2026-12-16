@@ -648,8 +648,7 @@ enum RendererFlushPolicy {
 }
 
 final class LibavcodecAudioHost: @unchecked Sendable {
-    private let renderer = AVSampleBufferAudioRenderer()
-    private let synchronizer = AVSampleBufferRenderSynchronizer()
+    private let audioOutput: any HostAudioOutput = AVSampleBufferHostOutput()
     private let queue = DispatchQueue(
         label: "com.apolo.engine.audio",
         qos: .userInitiated
@@ -821,23 +820,16 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         self.onTrackChange = onTrackChange
         self.diagnostics = diagnostics
         self.playbackStabilityConfiguration = playbackStabilityConfiguration
-        synchronizer.addRenderer(renderer)
         // Delay the initial rate change until AVFoundation has buffered enough
         // audio for a reliable start. Without this, the media clock can run
         // ahead of the very first PCM and make the intro sound clipped.
         // This applies to resumed/seeking playback too, without adding
         // synthetic silence or changing sample timestamps.
-        synchronizer.delaysRateChangeUntilHasSufficientMediaData = true
+        audioOutput.delaysRateChangeUntilHasSufficientMediaData = true
         // Apple can automatically flush queued samples during rate changes.
         // Observe without changing playback yet; the iPhone A/B logs can show
         // whether a flush is correlated with the clipped initial transient.
-        automaticFlushObserver = NotificationCenter.default.addObserver(
-            forName: .AVSampleBufferAudioRendererWasFlushedAutomatically,
-            object: renderer,
-            queue: nil
-        ) { [weak self] notification in
-            let seconds = (notification.userInfo?[AVSampleBufferAudioRendererFlushTimeKey]
-                as? NSValue)?.timeValue.seconds
+        automaticFlushObserver = audioOutput.observeAutomaticFlushes { [weak self] seconds in
             let observed = self?.publicationSnapshot()
             self?.queue.async { [weak self] in
                 guard let self else { return }
@@ -859,7 +851,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 )
             }
         }
-        timeObserver = synchronizer.addPeriodicTimeObserver(
+        timeObserver = audioOutput.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
             queue: .main
         ) { [weak self] time in
@@ -868,7 +860,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             // A queued periodic tick may have been generated before a gapless
             // switch. For finite sources sample the current clock after the
             // identity snapshot, then reject if that identity retired.
-            let seconds = snapshot.stamp == nil ? time.seconds : self.synchronizer.currentTime().seconds
+            let seconds = snapshot.stamp == nil ? time.seconds : self.audioOutput.currentTime().seconds
             guard seconds.isFinite, snapshot.stamp?.isCurrent != false else { return }
             self.onTime(max(0, seconds - self.currentTrackStart), snapshot.epoch, snapshot.stamp)
         }
@@ -896,7 +888,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
               publicationSnapshot().stamp?.isCurrent != false,
               !isLive, decoder != nil, started else { return }
 
-        let clock = synchronizer.currentTime().seconds
+        let clock = audioOutput.currentTime().seconds
         guard RendererFlushPolicy.shouldReprime(
             clock: clock,
             timelineEnd: timelineEnd,
@@ -938,10 +930,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         ) {
             // Headphone removal must NOT silently start the phone speaker.
             // Stop the clock and retain the position for the user's next Play.
-            synchronizer.setRate(0, time: synchronizer.currentTime())
-            renderer.stopRequestingMediaData()
+            audioOutput.setRate(0, time: audioOutput.currentTime())
+            audioOutput.stopRequestingMediaData()
             requesting = false
-            renderer.flush()
+            audioOutput.flush()
             started = false
             finishToken &+= 1
             awaitingManualRouteRecovery = true
@@ -959,12 +951,12 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         let lifetime = finiteLifetime
         guard acceptsControl(lifetime: lifetime), !isLive, let decoder,
               let relative = RendererRouteRecoveryPolicy.recoveryPosition(
-                  clock: synchronizer.currentTime().seconds,
+                  clock: audioOutput.currentTime().seconds,
                   trackStart: currentTrackStart
               ) else { return false }
         let absolute = currentTrackStart + relative
-        synchronizer.setRate(0, time: synchronizer.currentTime())
-        renderer.stopRequestingMediaData()
+        audioOutput.setRate(0, time: audioOutput.currentTime())
+        audioOutput.stopRequestingMediaData()
         requesting = false
         do {
             finiteCommittedOriginFrames = nil
@@ -972,11 +964,11 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             guard acceptsControl(lifetime: lifetime) else { return false }
             // Apple recommends an explicit flush on the enqueue queue after
             // an automatic flush to discard any stranded future samples.
-            renderer.flush()
+            audioOutput.flush()
             started = false
             timelineEnd = absolute
             finishToken &+= 1
-            synchronizer.setRate(
+            audioOutput.setRate(
                 0, time: CMTime(seconds: absolute, preferredTimescale: 600)
             )
             awaitingManualRouteRecovery = false
@@ -1112,7 +1104,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     }
 
     var currentTime: TimeInterval {
-        let seconds = synchronizer.currentTime().seconds
+        let seconds = audioOutput.currentTime().seconds
         guard seconds.isFinite else { return 0 }
         return max(0, seconds - currentTrackStart)
     }
@@ -1130,8 +1122,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     }
 
     var volume: Float {
-        get { renderer.volume }
-        set { renderer.volume = newValue }
+        get { audioOutput.volume }
+        set { audioOutput.volume = newValue }
     }
 
     func load(url: URL, httpHeaders: [String: String], epoch: UInt64 = 0,
@@ -1247,7 +1239,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                     return
                 }
             } else if self.started {
-                self.synchronizer.setRate(1, time: self.synchronizer.currentTime())
+                self.audioOutput.setRate(1, time: self.audioOutput.currentTime())
             }
             if PlaybackLivenessPolicy.shouldPublishPlaying(
                 hasPCM: self.started,
@@ -1267,7 +1259,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         // Stop the acoustic clock immediately; the serial queue still owns the
         // authoritative state transition once it is free.
         wantsToPlay = false
-        synchronizer.setRate(0, time: synchronizer.currentTime())
+        audioOutput.setRate(0, time: audioOutput.currentTime())
         publish(.paused)
         diagnostics.emit(
             "renderer.controlPause immediate=true epoch=\(currentPlaybackEpoch)"
@@ -1277,7 +1269,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             guard !self.recoveredFailed else { return }
             self.wantsToPlay = false
             if self.started {
-                self.synchronizer.setRate(0, time: self.synchronizer.currentTime())
+                self.audioOutput.setRate(0, time: self.audioOutput.currentTime())
             }
             self.publish(.paused)
         }
@@ -1288,7 +1280,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         let observed = publicationSnapshot().stamp
         // Do not keep playing the pre-seek audio while the serial queue is
         // blocked in I/O; the queued seek still performs the real flush/seek.
-        synchronizer.setRate(0, time: synchronizer.currentTime())
+        audioOutput.setRate(0, time: audioOutput.currentTime())
         diagnostics.emit(
             "renderer.controlSeek immediate=true epoch=\(currentPlaybackEpoch)"
         )
@@ -1315,12 +1307,12 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 // Never run the synchronizer across an empty flushed renderer:
                 // the old code resumed rate=1 here, before the first new PCM.
                 // First PCM now re-arms playback with the preroll gate.
-                self.synchronizer.setRate(0, time: self.synchronizer.currentTime())
-                self.renderer.flush()
+                self.audioOutput.setRate(0, time: self.audioOutput.currentTime())
+                self.audioOutput.flush()
                 self.started = false
                 self.timelineEnd = target
                 self.finishToken &+= 1
-                self.synchronizer.setRate(
+                self.audioOutput.setRate(
                     0,
                     time: CMTime(seconds: target, preferredTimescale: 600)
                 )
@@ -1376,7 +1368,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         guard !requesting, !recoveredReplacementPending, decoder != nil || recoveredOwner != nil,
               finiteCancellation?.isCancelled != true else { return }
         requesting = true
-        renderer.requestMediaDataWhenReady(on: queue) { [weak self] in
+        audioOutput.requestMediaDataWhenReady(on: queue) { [weak self] in
             self?.provideMoreMedia()
         }
     }
@@ -1386,10 +1378,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     private func stopCancelledFiniteRead() -> Bool {
         guard finiteCancellation?.isCancelled == true else { return false }
         requesting = false
-        renderer.stopRequestingMediaData()
+        audioOutput.stopRequestingMediaData()
         if recoveredSession {
-            synchronizer.setRate(0, time: synchronizer.currentTime())
-            renderer.flush()
+            audioOutput.setRate(0, time: audioOutput.currentTime())
+            audioOutput.flush()
             finishToken &+= 1
             wantsToPlay = false
             recoveredFailed = true
@@ -1404,7 +1396,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         // (pause, seek, load) run between refill steps instead of waiting for
         // a long burst to finish.
         guard !stopCancelledFiniteRead(), !recoveredReplacementPending,
-              renderer.isReadyForMoreMediaData else { return }
+              audioOutput.isReadyForMoreMediaData else { return }
         guard decoder != nil || recoveredOwner != nil else {
             requesting = false
             return
@@ -1417,7 +1409,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         }
 
         var readStarted = DispatchTime.now().uptimeNanoseconds
-        var beforeClock = synchronizer.currentTime().seconds
+        var beforeClock = audioOutput.currentTime().seconds
         var beforeAhead = max(0, timelineEnd - beforeClock)
         let buffer: CMSampleBuffer?
         if let pending = pendingDedicatedRead {
@@ -1462,7 +1454,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         if stopCancelledFiniteRead() { return }
         let readMs = AudioDiagnostics.elapsedMs(since: readStarted)
         if readMs >= 120, !isLive {
-            let afterClock = synchronizer.currentTime().seconds
+            let afterClock = audioOutput.currentTime().seconds
             diagnostics.emit(
                 "renderer.slowDecode epoch=\(currentPlaybackEpoch) ms=\(readMs) "
                     + "aheadBefore=\(String(format: "%.3f", beforeAhead)) "
@@ -1489,8 +1481,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             // Indefinite stations must not complete the track or auto-advance
             // a song queue when a decoder reports EOF.
             requesting = false
-            renderer.stopRequestingMediaData()
-            synchronizer.setRate(0, time: synchronizer.currentTime())
+            audioOutput.stopRequestingMediaData()
+            audioOutput.setRate(0, time: audioOutput.currentTime())
             publish(.failed("Live stream ended"))
             return
         }
@@ -1505,9 +1497,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         if stopCancelledFiniteRead() { return }
         diagnostics.emit(
             "renderer.decoderEOF epoch=\(currentPlaybackEpoch) "
-                + "clock=\(String(format: "%.3f", synchronizer.currentTime().seconds)) "
+                + "clock=\(String(format: "%.3f", audioOutput.currentTime().seconds)) "
                 + "timelineEnd=\(String(format: "%.3f", timelineEnd)) "
-                + "remaining=\(String(format: "%.3f", max(0, timelineEnd - synchronizer.currentTime().seconds))) "
+                + "remaining=\(String(format: "%.3f", max(0, timelineEnd - audioOutput.currentTime().seconds))) "
                 + "wantsPlay=\(wantsToPlay)"
         )
         finishFiniteAtEnd(reason: "decoderEOF")
@@ -1521,7 +1513,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         readInFlight = true
         let generation = readGeneration
         let readStarted = DispatchTime.now().uptimeNanoseconds
-        let beforeClock = synchronizer.currentTime().seconds
+        let beforeClock = audioOutput.currentTime().seconds
         let beforeAhead = max(0, timelineEnd - beforeClock)
         decodeQueue.async { [weak self] in
             let outcome: DedicatedReadOutcome
@@ -1543,7 +1535,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                     beforeClock: beforeClock,
                     beforeAhead: beforeAhead
                 )
-                if self.renderer.isReadyForMoreMediaData {
+                if self.audioOutput.isReadyForMoreMediaData {
                     self.provideMoreMedia()
                 }
             }
@@ -1579,8 +1571,8 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 + "ahead=\(String(format: "%.3f", beforeAhead))"
         )
         requesting = false
-        renderer.stopRequestingMediaData()
-        synchronizer.setRate(0, time: synchronizer.currentTime())
+        audioOutput.stopRequestingMediaData()
+        audioOutput.setRate(0, time: audioOutput.currentTime())
         let reason = Self.describe(error)
         if !beginFiniteSourceRenewal(failure: reason) {
             publish(.failed(reason))
@@ -1604,7 +1596,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
     /// queued tail. A paused clock suspends the poll; resuming re-arms it.
     private func finishFiniteAtEnd(reason: String) {
         requesting = false
-        renderer.stopRequestingMediaData()
+        audioOutput.stopRequestingMediaData()
         finishToken &+= 1
         let token = finishToken
         let finiteAtEOF = finiteCancellation
@@ -1618,7 +1610,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         finishPollToken = 0
         diagnostics.emit(
             "renderer.finishScheduled epoch=\(currentPlaybackEpoch) "
-                + "clock=\(String(format: "%.3f", synchronizer.currentTime().seconds)) "
+                + "clock=\(String(format: "%.3f", audioOutput.currentTime().seconds)) "
                 + "timelineEnd=\(String(format: "%.3f", timelineEnd)) "
                 + "token=\(token) reason=\(reason) clockAware=true"
         )
@@ -1642,15 +1634,15 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                   finite?.isCancelled != true,
                   !self.didFinish else { return }
             guard let pending = self.pendingFinish, pending.token == token else { return }
-            if !self.wantsToPlay || self.synchronizer.rate == 0 {
+            if !self.wantsToPlay || self.audioOutput.rate == 0 {
                 self.diagnostics.emit(
                     "renderer.finishPollSuspended epoch=\(epoch) "
-                        + "clock=\(String(format: "%.3f", self.synchronizer.currentTime().seconds)) "
+                        + "clock=\(String(format: "%.3f", self.audioOutput.currentTime().seconds)) "
                         + "timelineEnd=\(String(format: "%.3f", self.timelineEnd))"
                 )
                 return
             }
-            let clock = self.synchronizer.currentTime().seconds
+            let clock = self.audioOutput.currentTime().seconds
             if self.timelineEnd <= 0 || clock >= self.timelineEnd - 0.02 {
                 self.fireFinish(pending, clock: clock)
             } else {
@@ -1671,18 +1663,18 @@ final class LibavcodecAudioHost: @unchecked Sendable {
               pending.finite?.isCancelled != true else { return }
         diagnostics.emit(
             "renderer.finishFired epoch=\(currentPlaybackEpoch) "
-                + "clock=\(String(format: "%.3f", synchronizer.currentTime().seconds)) "
+                + "clock=\(String(format: "%.3f", audioOutput.currentTime().seconds)) "
                 + "timelineEnd=\(String(format: "%.3f", timelineEnd)) "
-                + "ahead=\(String(format: "%.3f", max(0, timelineEnd - synchronizer.currentTime().seconds))) "
+                + "ahead=\(String(format: "%.3f", max(0, timelineEnd - audioOutput.currentTime().seconds))) "
                 + "wantsPlay=\(wantsToPlay) reason=\(pending.reason)"
         )
         if let finite = pending.finite {
-            let time = synchronizer.currentTime()
+            let time = audioOutput.currentTime()
             guard finite.beginActive() else { return }
-            synchronizer.setRate(0, time: time)
+            audioOutput.setRate(0, time: time)
             finite.endActive()
         } else {
-            synchronizer.setRate(0, time: synchronizer.currentTime())
+            audioOutput.setRate(0, time: audioOutput.currentTime())
         }
         pendingFinish = nil
         finishPollToken = 0
@@ -1708,12 +1700,12 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 diagnostics.emit(
                     "renderer.firstPCM epoch=\(currentPlaybackEpoch) "
                         + "pts=\(String(format: "%.3f", start.seconds)) "
-                        + "clockBefore=\(String(format: "%.3f", synchronizer.currentTime().seconds)) "
+                        + "clockBefore=\(String(format: "%.3f", audioOutput.currentTime().seconds)) "
                         + "wantsPlay=\(wantsToPlay) "
-                        + "prerollGate=\(synchronizer.delaysRateChangeUntilHasSufficientMediaData)"
+                        + "prerollGate=\(audioOutput.delaysRateChangeUntilHasSufficientMediaData)"
                 )
             }
-            synchronizer.setRate(wantsToPlay ? 1 : 0, time: start)
+            audioOutput.setRate(wantsToPlay ? 1 : 0, time: start)
             if PlaybackLivenessPolicy.shouldPublishPlaying(
                 hasPCM: true,
                 wantsPlay: wantsToPlay,
@@ -1723,7 +1715,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             }
         }
         timelineEnd = max(timelineEnd, Self.endSeconds(of: buffer))
-        renderer.enqueue(buffer)
+        audioOutput.enqueue(buffer)
     }
 
     // The source token is the identity owned by this serial decoder queue.
@@ -1745,9 +1737,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
             }
             firstEvent = "renderer.firstPCM epoch=\(epoch) "
                 + "pts=\(String(format: "%.3f", start.seconds)) "
-                + "clockBefore=\(String(format: "%.3f", synchronizer.currentTime().seconds)) "
+                + "clockBefore=\(String(format: "%.3f", audioOutput.currentTime().seconds)) "
                 + "wantsPlay=\(wantsToPlay) "
-                + "prerollGate=\(synchronizer.delaysRateChangeUntilHasSufficientMediaData)"
+                + "prerollGate=\(audioOutput.delaysRateChangeUntilHasSufficientMediaData)"
             // A diagnostic observer may request cancellation here. The gate
             // below, rather than the earlier cooperative check, decides.
             diagnostics.emit("renderer.finitePCMPrepared epoch=\(epoch)")
@@ -1767,11 +1759,11 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         }
         timelineEnd = max(timelineEnd, end)
         let beforeEnqueue = measured ? DispatchTime.now().uptimeNanoseconds : 0
-        renderer.enqueue(buffer)
+        audioOutput.enqueue(buffer)
         let afterEnqueue = measured ? DispatchTime.now().uptimeNanoseconds : 0
         if first {
             let beforeRate = DispatchTime.now().uptimeNanoseconds
-            synchronizer.setRate(wantsToPlay ? 1 : 0, time: start)
+            audioOutput.setRate(wantsToPlay ? 1 : 0, time: start)
             rateNs = DispatchTime.now().uptimeNanoseconds - beforeRate
         }
         if let frames = finiteCommittedOriginFrames {
@@ -1882,7 +1874,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 // Bounded acceptance only: at most two buffers. Do not
                 // introduce a refill loop or interfere with normal playback.
                 for _ in 0..<2 {
-                    guard self.renderer.isReadyForMoreMediaData,
+                    guard self.audioOutput.isReadyForMoreMediaData,
                           let pcm = try? owner.read(stamp: stamp, epoch: epoch) else { break }
                     self.diagnostics.emit("renderer.recoveredPCMPrepared epoch=\(epoch) index=\(committed)")
                     let snapshot = self.publicationSnapshot()
@@ -1891,7 +1883,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                           self.submittedSnapshot() === lifetime else { break }
                     let end = Self.endSeconds(of: pcm)
                     guard fence.commit(pcm, stamp: current, epoch: snapshot.epoch, submit: { buffer in
-                        self.renderer.enqueue(buffer)
+                        self.audioOutput.enqueue(buffer)
                         self.timelineEnd = max(self.timelineEnd, end)
                     }) else { break }
                     committed += 1
@@ -1965,11 +1957,11 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 self.finiteCancellation = token
                 self.setPublicationStamp(stamp)
                 let fence = FiniteDecoderLease.PublicationFence(stamp: stamp, epoch: epoch, rate: rate, boundary: 0)
-                guard self.renderer.isReadyForMoreMediaData,
+                guard self.audioOutput.isReadyForMoreMediaData,
                       let pcm = try? owner.read(stamp: stamp, epoch: epoch),
                       CMSampleBufferGetNumSamples(pcm) == 4096,
                       fence.commit(pcm, stamp: stamp, epoch: epoch, submit: { buffer in
-                          self.renderer.enqueue(buffer)
+                          self.audioOutput.enqueue(buffer)
                           self.timelineEnd = Self.endSeconds(of: buffer)
                       }) else {
                     try? owner.close()
@@ -2009,10 +2001,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                     let current = self.publicationSnapshot()
                     guard self.submittedSnapshot() === lifetime, self.finiteLifetime === lifetime,
                           self.finiteCancellation === token, current.epoch == epoch,
-                          let currentStamp = current.stamp, self.renderer.isReadyForMoreMediaData else { return false }
+                          let currentStamp = current.stamp, self.audioOutput.isReadyForMoreMediaData else { return false }
                     let end = Self.endSeconds(of: pcm)
                     guard fence.commit(pcm, stamp: currentStamp, epoch: current.epoch, submit: { buffer in
-                        self.renderer.enqueue(buffer)
+                        self.audioOutput.enqueue(buffer)
                         self.timelineEnd = end
                     }) else { return false }
                     self.finiteCommitObserver?(pcm, epoch)
@@ -2194,13 +2186,13 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                 self.lastPCMRouteWasExternal = !outputs.isEmpty && outputs.contains {
                     $0.portType != .builtInSpeaker && $0.portType != .builtInReceiver
                 }
-                self.synchronizer.setRate(self.wantsToPlay ? 1 : 0, time: start)
+                self.audioOutput.setRate(self.wantsToPlay ? 1 : 0, time: start)
             }
-            self.renderer.enqueue(buffer)
+            self.audioOutput.enqueue(buffer)
             self.timelineEnd = end
             self.recoveredCommittedFrames += Int64(CMSampleBufferGetNumSamples(buffer))
             if let resumingAt, self.wantsToPlay {
-                self.synchronizer.setRate(1, time: resumingAt)
+                self.audioOutput.setRate(1, time: resumingAt)
             }
         })
         submittedLock.unlock()
@@ -2224,7 +2216,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         let boundary = recoveredCommittedFrames
         recoveredReplacementPending = true
         requesting = false
-        renderer.stopRequestingMediaData()
+        audioOutput.stopRequestingMediaData()
         let producer = FiniteDecoderLease.Producer(availability: plan.formats)
         let deadline = DispatchTime.now() + 2
         let requested = plan.reject ? boundary + 1 : boundary
@@ -2254,7 +2246,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
                     self.failRecoveredRefill("Recovered replacement cleanup failed")
                     return
                 }
-                if let lease, self.renderer.isReadyForMoreMediaData,
+                if let lease, self.audioOutput.isReadyForMoreMediaData,
                    let candidate = try? lease.take(stamp: stamp, epoch: snapshot.epoch,
                          boundary: boundary, rate: plan.rate, deadline: deadline) {
                     if let first = try? candidate.read(stamp: stamp, epoch: snapshot.epoch),
@@ -2333,9 +2325,9 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         recoveredFailed = true
         wantsToPlay = false
         requesting = false
-        renderer.stopRequestingMediaData()
-        synchronizer.setRate(0, time: synchronizer.currentTime())
-        renderer.flush()
+        audioOutput.stopRequestingMediaData()
+        audioOutput.setRate(0, time: audioOutput.currentTime())
+        audioOutput.flush()
         finishToken &+= 1
         retireRecoveredOwner()
         publish(.failed(reason))
@@ -2508,7 +2500,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         generation: UInt64, deadline: DispatchTime
     ) -> Bool {
         guard canRecoverCommittedOrigin(prefix, generation: generation),
-              renderer.isReadyForMoreMediaData,
+              audioOutput.isReadyForMoreMediaData,
               let owner = try? lease.take(stamp: prefix.stamp, epoch: prefix.epoch,
                                           boundary: prefix.frames, rate: prefix.rate, deadline: deadline)
         else { return false }
@@ -2519,7 +2511,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         recoveredGeneration = generation
         recoveredCommittedFrames = prefix.frames
         let frontier = CMTime(value: prefix.frames, timescale: prefix.rate)
-        let clock = synchronizer.currentTime()
+        let clock = audioOutput.currentTime()
         let resumeTime = clock.isNumeric && CMTimeCompare(clock, frontier) < 0 ? clock : frontier
         guard let first = try? owner.read(stamp: prefix.stamp, epoch: prefix.epoch),
               enqueueRecoveredRefill(first, resumingAt: resumeTime) else {
@@ -2725,7 +2717,7 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         }
         decoder.startOffsetSeconds = max(
             timelineEnd,
-            synchronizer.currentTime().seconds
+            audioOutput.currentTime().seconds
         )
 
         // Validate the first buffer before touching the active decoder or
@@ -2774,10 +2766,10 @@ final class LibavcodecAudioHost: @unchecked Sendable {
         cancelDedicatedReadIfNeeded()
         isLive = false
         requesting = false
-        renderer.stopRequestingMediaData()
-        renderer.flush()
+        audioOutput.stopRequestingMediaData()
+        audioOutput.flush()
         let flushed = measured ? DispatchTime.now().uptimeNanoseconds : 0
-        synchronizer.setRate(0, time: .zero)
+        audioOutput.setRate(0, time: .zero)
         decoder?.close()
         decoder = nil
         retireRecoveredOwner()
