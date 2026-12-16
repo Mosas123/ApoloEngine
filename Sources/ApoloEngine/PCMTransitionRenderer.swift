@@ -91,8 +91,14 @@ final class AVAudioEnginePCMRenderer: PCMTransitionRendering, @unchecked Sendabl
         return true
     }
 
+    private func preparedSnapshot() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return prepared
+    }
+
     func play() {
-        if !prepared { try? prepare() }
+        if !preparedSnapshot() { try? prepare() }
         player.play()
     }
 
@@ -103,11 +109,13 @@ final class AVAudioEnginePCMRenderer: PCMTransitionRendering, @unchecked Sendabl
     func stop() {
         player.stop()
         engine.stop()
+        lock.lock()
         prepared = false
+        lock.unlock()
     }
 
     func currentTimeSeconds() -> TimeInterval {
-        guard prepared, let nodeTime = player.lastRenderTime,
+        guard preparedSnapshot(), let nodeTime = player.lastRenderTime,
               let playerTime = player.playerTime(forNodeTime: nodeTime) else {
             return 0
         }
