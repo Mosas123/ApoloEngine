@@ -1155,7 +1155,9 @@ final class HTTPStreamTests: XCTestCase {
         CancellationURLProtocol.install(gate, expectedURL: blocked)
         defer { CancellationURLProtocol.remove(gate) }
         MockURLProtocol.supportsRange = true
-        MockURLProtocol.payload = makeWAV(sampleRate: 48000, seconds: 0.25)
+        // Keep the first source playing well past the replacement point so an
+        // ASan-slowed run cannot hit EOF before engine.load(replacement).
+        MockURLProtocol.payload = makeWAV(sampleRate: 48000, seconds: 5.0)
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [CancellationURLProtocol.self, MockURLProtocol.self]
         let engine = ApoloEngine(managesSystemMediaControls: false, managesAudioSession: false)
