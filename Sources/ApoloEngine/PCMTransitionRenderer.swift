@@ -27,6 +27,7 @@ final class AVAudioEnginePCMRenderer: PCMTransitionRendering, @unchecked Sendabl
     private let audioFormat: AVAudioFormat
     private let lock = NSLock()
     private var prepared = false
+    private var storedVolume: Float = 1
 
     init(format: PCMTransitionFormat = .stereo48k) {
         precondition(format.isValid, "invalid PCM format")
@@ -40,8 +41,18 @@ final class AVAudioEnginePCMRenderer: PCMTransitionRendering, @unchecked Sendabl
     var isPlaying: Bool { player.isPlaying }
     var canAccept: Bool { true }
     var volume: Float {
-        get { player.volume }
-        set { player.volume = newValue }
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return storedVolume
+        }
+        set {
+            lock.lock()
+            storedVolume = newValue
+            let ready = prepared
+            lock.unlock()
+            if ready { player.volume = newValue }
+        }
     }
 
     func prepare() throws {
@@ -50,6 +61,7 @@ final class AVAudioEnginePCMRenderer: PCMTransitionRendering, @unchecked Sendabl
         guard !prepared else { return }
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: audioFormat)
+        player.volume = storedVolume
         engine.prepare()
         try engine.start()
         prepared = true
@@ -57,6 +69,10 @@ final class AVAudioEnginePCMRenderer: PCMTransitionRendering, @unchecked Sendabl
 
     @discardableResult
     func enqueue(_ samples: UnsafeBufferPointer<Float>) -> Bool {
+        // AVAudioPlayerNode requires the engine graph to exist before the
+        // first scheduled buffer, including when the host enqueues PCM before
+        // the first play/setRate call.
+        try? prepare()
         let channels = format.channels
         guard samples.count > 0, samples.count % channels == 0 else { return false }
         let frames = samples.count / channels
