@@ -11,6 +11,31 @@ import Observation
 /// Create one instance and keep it for the app's lifetime.
 @MainActor
 @Observable
+enum ApoloLocalContainer: String {
+    case mp4
+    case ogg
+    case flac
+    case ebml
+    case mp3
+    case adts
+    case unknown
+
+    var requiresFFmpeg: Bool {
+        switch self {
+        case .ogg, .flac, .ebml: return true
+        default: return false
+        }
+    }
+
+    var supportsNative: Bool? {
+        switch self {
+        case .mp4, .mp3, .adts: return true
+        case .ogg, .flac, .ebml: return false
+        case .unknown: return nil
+        }
+    }
+}
+
 public final class ApoloEngine {
     public private(set) var state: PlaybackState = .idle
     public private(set) var media: MediaInfo?
@@ -373,6 +398,11 @@ public final class ApoloEngine {
                 "engine.localSource epoch=\(epoch) exists=\(exists) size=\(size) magic=\(magic)"
             )
         }
+        if local != 0, let kind = Self.sniffLocalContainer(track.url) {
+            diagnosticEvents.emit(
+                "engine.localContainer epoch=\(epoch) kind=\(kind.rawValue) forceFFmpeg=\(kind.requiresFFmpeg ? 1 : 0)"
+            )
+        }
         diagnosticEvents.emit(
             "engine.loadRequest epoch=\(epoch) local=\(local) requiresFFmpeg=\(requiresFFmpeg ? 1 : 0) routeHint=\(track.sourceMIMEType ?? "-")"
         )
@@ -642,7 +672,14 @@ public final class ApoloEngine {
         metadataGainDB = info.trackGainDB
         applyProcessing()
 
-        let codecRoute: AudioRoute = requiresFFmpeg || isRemote(track.url)
+        let localForceFFmpeg = track.url.isFileURL
+            && Self.localContainerRequiresFFmpeg(track.url)
+        if localForceFFmpeg {
+            diagnosticEvents.emit(
+                "engine.routeOverride epoch=\(epoch) reason=container route=libavcodec"
+            )
+        }
+        let codecRoute: AudioRoute = requiresFFmpeg || isRemote(track.url) || localForceFFmpeg
             ? .libavcodec
             : CodecSupport.route(
                 forCodec: audioTrack.codec,
@@ -980,11 +1017,41 @@ public final class ApoloEngine {
     /// Common Apple-playable local formats may go straight to AVPlayer.
     /// Do not guess from duration or a server MIME. Explicit exotic hints
     /// and FLAC always retain the existing FFmpeg decode route.
+    nonisolated static func sniffLocalContainer(_ url: URL) -> ApoloLocalContainer? {
+        guard url.isFileURL,
+              let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: 12), header.count >= 4 else {
+            return nil
+        }
+        let bytes = [UInt8](header)
+        func ascii(_ range: Range<Int>) -> String {
+            String(bytes: bytes[range], encoding: .ascii) ?? ""
+        }
+        if ascii(0 ..< 4) == "OggS" { return .ogg }
+        if ascii(0 ..< 4) == "fLaC" { return .flac }
+        if bytes[0] == 0x1A, bytes[1] == 0x45, bytes[2] == 0xDF, bytes[3] == 0xA3 {
+            return .ebml
+        }
+        if bytes.count >= 8, ascii(4 ..< 8) == "ftyp" { return .mp4 }
+        if bytes[0] == 0x49, bytes[1] == 0x44, bytes[2] == 0x33 { return .mp3 }
+        if bytes[0] == 0xFF, (bytes[1] & 0xF6) == 0xF0 { return .adts }
+        if bytes[0] == 0xFF, (bytes[1] & 0xE0) == 0xE0 { return .mp3 }
+        return .unknown
+    }
+
+    nonisolated static func localContainerRequiresFFmpeg(_ url: URL) -> Bool {
+        sniffLocalContainer(url)?.requiresFFmpeg == true
+    }
+
     nonisolated static func supportsNativeLocal(
         _ url: URL,
         hint: String? = nil
     ) -> Bool {
         guard url.isFileURL else { return false }
+        if let kind = sniffLocalContainer(url), let native = kind.supportsNative {
+            return native
+        }
         let ext = url.pathExtension.lowercased()
         guard ["m4a", "m4b", "mp3", "aac", "mp4"].contains(ext) else {
             return false
