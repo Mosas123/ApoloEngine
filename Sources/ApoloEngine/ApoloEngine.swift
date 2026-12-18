@@ -119,6 +119,9 @@ public final class ApoloEngine {
             guard let self, self.route == .avPlayer else { return }
             self.apply(state)
         }
+        host.onDiagnostic = { [weak diagnosticEvents] line in
+            diagnosticEvents?.emit(line)
+        }
         host.onTime = { [weak self] time in
             Task { @MainActor [weak self] in
                 // A late AVPlayer tick must never overwrite the FFmpeg route
@@ -351,6 +354,30 @@ public final class ApoloEngine {
         )
     }
 
+    private func emitRouteDiagnostics(track: ApoloTrack, epoch: UInt64) {
+        let local = track.url.isFileURL ? 1 : 0
+        if local != 0 {
+            let exists = FileManager.default.fileExists(atPath: track.url.path) ? 1 : 0
+            var size: Int64 = -1
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: track.url.path),
+               let number = attrs[.size] as? NSNumber {
+                size = number.int64Value
+            }
+            var magic = "none"
+            if let handle = try? FileHandle(forReadingFrom: track.url),
+               let data = try? handle.read(upToCount: 12) {
+                magic = data.map { String(format: "%02x", $0) }.joined()
+                try? handle.close()
+            }
+            diagnosticEvents.emit(
+                "engine.localSource epoch=\(epoch) exists=\(exists) size=\(size) magic=\(magic)"
+            )
+        }
+        diagnosticEvents.emit(
+            "engine.loadRequest epoch=\(epoch) local=\(local) requiresFFmpeg=\(requiresFFmpeg ? 1 : 0) routeHint=\(track.sourceMIMEType ?? "-")"
+        )
+    }
+
     private func startPlayback(
         _ track: ApoloTrack, epoch: UInt64,
         renewSource: (@Sendable () async throws -> URL)? = nil
@@ -494,6 +521,7 @@ public final class ApoloEngine {
             return
         }
 
+        emitRouteDiagnostics(track: track, epoch: epoch)
         // Apple-container audio stored inside the app sandbox does not need
         // a libavformat preflight. A file:// FFmpeg probe could fail before
         // AVPlayer was ever given the chance to open an ordinary M4A/MP3,
@@ -512,6 +540,9 @@ public final class ApoloEngine {
             metadataGainDB = nil
             applyProcessing()
             route = .avPlayer
+            diagnosticEvents.emit(
+                "engine.route route=avPlayer epoch=\(epoch) local=\(track.url.isFileURL ? 1 : 0) requiresFFmpeg=\(requiresFFmpeg ? 1 : 0)"
+            )
             libavHost?.stop()
             await host.load(track: track)
             refreshNowPlaying()
@@ -619,11 +650,17 @@ public final class ApoloEngine {
             )
         switch codecRoute {
         case .avPlayer:
+            diagnosticEvents.emit(
+                "engine.route route=avPlayer epoch=\(epoch) local=\(track.url.isFileURL ? 1 : 0) requiresFFmpeg=\(requiresFFmpeg ? 1 : 0)"
+            )
             source?.close()
             route = .avPlayer
             libavHost?.stop()
             await host.load(track: track)
         case .libavcodec:
+            diagnosticEvents.emit(
+                "engine.route route=libavcodec epoch=\(epoch) local=\(track.url.isFileURL ? 1 : 0) requiresFFmpeg=\(requiresFFmpeg ? 1 : 0)"
+            )
             route = .libavcodec
             host.stop()
             let tracksCommittedPrefix = finiteCommittedPrefixEnabled && finiteCancellation != nil

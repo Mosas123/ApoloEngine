@@ -42,6 +42,7 @@ final class AVPlayerHost {
     var onNativeEndEvidence: (@MainActor (NativeEndedItemEvidence) -> Void)?
     var onNativeClockTrace: (@MainActor (NativeClockTrace) -> Void)?
     var onNativeAccessSummary: (@MainActor (TimeInterval?, Int) -> Void)?
+    var onDiagnostic: (@MainActor (String) -> Void)?
 
     init() {
         let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
@@ -113,11 +114,29 @@ final class AVPlayerHost {
 
         let asset = makeAsset(track)
         let item = AVPlayerItem(asset: asset)
-        let audioTrack = try? await asset
-            .loadTracks(withMediaType: .audio)
-            .first
+        let loadStarted = DispatchTime.now().uptimeNanoseconds
+        let audioTrack: AVAssetTrack?
+        do {
+            audioTrack = try await asset
+                .loadTracks(withMediaType: .audio)
+                .first
+        } catch {
+            guard generation == loadGeneration else { return }
+            let ns = error as NSError
+            let elapsed = (DispatchTime.now().uptimeNanoseconds - loadStarted) / 1_000_000
+            onDiagnostic?(
+                "renderer.avPlayerLoadTracks error epoch=\(generation) "
+                    + "ms=\(elapsed) domain=\(ns.domain) code=\(ns.code)"
+            )
+            publish(.failed("Audio track load failed (\(ns.domain) \(ns.code))"))
+            return
+        }
         guard generation == loadGeneration else { return }
         guard let audioTrack else {
+            let elapsed = (DispatchTime.now().uptimeNanoseconds - loadStarted) / 1_000_000
+            onDiagnostic?(
+                "renderer.avPlayerNoAudioTrack epoch=\(generation) ms=\(elapsed)"
+            )
             // Fail fast: the monitor then hands the source to mpv without
             // waiting for the loading timeout.
             publish(.failed("This source has no audio track"))
