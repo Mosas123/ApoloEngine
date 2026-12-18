@@ -15,7 +15,7 @@ let package = Package(
     dependencies: [
         .package(
             url: "https://github.com/Mosas123/ApoloFFmpeg",
-            revision: "67b357747f01659e293a18d9594681b7e6e341b4"
+            revision: "1888b40e32b236b471a87d82595c14e7a9c96287"
         ),
     ],
     targets: [
