@@ -9,8 +9,6 @@ import Observation
 /// stay available on both routes.
 ///
 /// Create one instance and keep it for the app's lifetime.
-@MainActor
-@Observable
 enum ApoloLocalContainer: String {
     case mp4
     case ogg
@@ -36,6 +34,9 @@ enum ApoloLocalContainer: String {
     }
 }
 
+
+@MainActor
+@Observable
 public final class ApoloEngine {
     public private(set) var state: PlaybackState = .idle
     public private(set) var media: MediaInfo?
