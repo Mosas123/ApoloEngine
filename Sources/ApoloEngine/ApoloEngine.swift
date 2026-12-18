@@ -356,7 +356,7 @@ public final class ApoloEngine {
 
     private func emitRouteDiagnostics(track: ApoloTrack, epoch: UInt64) {
         let local = track.url.isFileURL ? 1 : 0
-        if local {
+        if local != 0 {
             let exists = FileManager.default.fileExists(atPath: track.url.path) ? 1 : 0
             var size: Int64 = -1
             if let attrs = try? FileManager.default.attributesOfItem(atPath: track.url.path),
